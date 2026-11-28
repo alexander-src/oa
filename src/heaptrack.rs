@@ -557,10 +557,10 @@ pub fn parse_addr2line_line(
         return None;
     }
     let p = Path::new(file_part);
-    let display_file = if p.is_absolute() {
+    let display_file = if p.is_absolute() || file_part.starts_with('/') {
         let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         if let Ok(rel) = canon.strip_prefix(canon_cwd) {
-            rel.to_string_lossy().to_string()
+            rel.to_string_lossy().replace('\\', "/")
         } else {
             file_part.to_string()
         }
