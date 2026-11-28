@@ -151,6 +151,22 @@ pub fn run_doctor() -> DoctorReport {
                 "taskset not found (util-linux)".to_string()
             },
         });
+
+        let cc = crate::heaptrack::detect_c_compiler();
+        let has_a2l = command_exists("addr2line");
+        checks.push(CheckItem {
+            name: "linux:heaptrack".to_string(),
+            available: cc.is_some(),
+            detail: match (cc, has_a2l) {
+                (Some(c), true) => format!(
+                    "{c} + addr2line available (--heap-track live peak-heap file:line enabled)"
+                ),
+                (Some(c), false) => format!(
+                    "{c} available (--heap-track enabled; install binutils addr2line for file:line)"
+                ),
+                (None, _) => "no C compiler (cc/gcc/clang) found for --heap-track".to_string(),
+            },
+        });
     }
 
     #[cfg(target_os = "macos")]

@@ -212,6 +212,8 @@ pub struct ProfileParams {
     pub diff_from: Option<String>,
     #[serde(default)]
     pub skip_build: bool,
+    #[serde(default)]
+    pub heap_track: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -757,7 +759,7 @@ pub fn profile_session(params: ProfileParams) -> Result<ProfileResponse, String>
             Some(ref p) => PathBuf::from(p),
             None => std::env::current_dir().map_err(|e| format!("failed to get cwd: {e}"))?,
         };
-        let report = profiler::run_profile(cmd, &cwd, mode, top_k)?;
+        let report = profiler::run_profile_with_options(cmd, &cwd, mode, top_k, params.heap_track)?;
         return Ok(ProfileResponse { report, diff: None });
     }
 
@@ -777,7 +779,13 @@ pub fn profile_session(params: ProfileParams) -> Result<ProfileResponse, String>
         }
     }
 
-    let report = profiler::run_profile(&config.profile_cmd, &root, mode, top_k)?;
+    let report = profiler::run_profile_with_options(
+        &config.profile_cmd,
+        &root,
+        mode,
+        top_k,
+        params.heap_track,
+    )?;
 
     let fingerprint = git::working_tree_fingerprint(&root)?;
     let _ = write_json(

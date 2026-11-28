@@ -129,7 +129,8 @@ fn mcp_ndjson_roundtrip_and_tools() {
             "oa_compare",
             "oa_verify",
             "oa_diff",
-            "oa_discover"
+            "oa_discover",
+            "oa_benchgen"
         ]
     );
 

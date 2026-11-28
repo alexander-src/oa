@@ -2085,7 +2085,72 @@ pub fn run_profile(
     mode: &str,
     top_k: usize,
 ) -> Result<ProfileReport, String> {
+    run_profile_with_options(cmd, cwd, mode, top_k, false)
+}
+
+/// Runs the best available profiler adapter for `cmd`, optionally enabling the native
+/// `LD_PRELOAD` peak-live heap interposer (`heap_track = true` or `mode = "heaptrack"`).
+pub fn run_profile_with_options(
+    cmd: &str,
+    cwd: &Path,
+    mode: &str,
+    top_k: usize,
+    heap_track: bool,
+) -> Result<ProfileReport, String> {
     let selected = mode.to_ascii_lowercase();
+    if selected == "heaptrack" {
+        let base = run_command(cmd, cwd, None, true)?;
+        let ht = crate::heaptrack::run_native_heaptrack(cmd, cwd, top_k)?;
+        let top_hint = ht
+            .sites
+            .first()
+            .map(|s| {
+                let fn_part = s
+                    .function
+                    .as_deref()
+                    .map(|f| format!("{f} at "))
+                    .unwrap_or_default();
+                format!(
+                    "Top peak-live heap site: {fn_part}{}:{} ({:.1} KiB, {} allocs).",
+                    s.file, s.line, s.size_kb, s.count
+                )
+            })
+            .unwrap_or_default();
+        return Ok(ProfileReport {
+            profiler: "linux:heaptrack".to_string(),
+            wall_ms: base.wall_ms,
+            user_ms: base.user_ms,
+            sys_ms: base.sys_ms,
+            peak_rss_kb: base.peak_rss_kb,
+            peak_alloc_kb: Some(ht.peak_live_kb),
+            bottleneck_class: if ht.peak_live_kb >= 16_384.0 || ht.total_alloc_kb >= 65_536.0 {
+                "ALLOC_PRESSURE".to_string()
+            } else {
+                "CPU_GENERAL".to_string()
+            },
+            diagnosis: format!(
+                "Native peak live heap {:.2} MiB ({:.2} MiB total churn across {} allocs). {top_hint}",
+                ht.peak_live_kb / 1024.0,
+                ht.total_alloc_kb / 1024.0,
+                ht.total_alloc_count
+            )
+            .trim()
+            .to_string(),
+            counters: None,
+            hotspots: Vec::new(),
+            alloc_sites: ht.sites,
+            struct_padding: Vec::new(),
+            notes: vec![format!(
+                "Native peak-heap tracker ({}): peak live {:.2} MiB, total churn {:.2} MiB across {} allocs, {:.1} KiB live at exit.",
+                ht.exe,
+                ht.peak_live_kb / 1024.0,
+                ht.total_alloc_kb / 1024.0,
+                ht.total_alloc_count,
+                ht.leaked_live_kb
+            )],
+        });
+    }
+
     if selected == "python" || (selected == "auto" && detect_python_invocation(cmd).is_some()) {
         if let Some((py_bin, target_args)) = detect_python_invocation(cmd) {
             return profile_python(&py_bin, &target_args, cwd, top_k);
@@ -2122,7 +2187,35 @@ pub fn run_profile(
     #[cfg(target_os = "linux")]
     {
         if selected == "auto" || selected == "perf" || selected == "native" {
-            return profile_linux_native(cmd, cwd, top_k);
+            let mut report = profile_linux_native(cmd, cwd, top_k)?;
+            if heap_track {
+                match crate::heaptrack::run_native_heaptrack(cmd, cwd, top_k) {
+                    Ok(ht) => {
+                        report.profiler = format!("{}+heaptrack", report.profiler);
+                        report.peak_alloc_kb = Some(ht.peak_live_kb);
+                        if !ht.sites.is_empty() {
+                            report.alloc_sites = ht.sites;
+                        }
+                        report.notes.push(format!(
+                            "Native peak-heap tracker ({}): peak live {:.2} MiB, total churn {:.2} MiB across {} allocs, {:.1} KiB live at exit.",
+                            ht.exe,
+                            ht.peak_live_kb / 1024.0,
+                            ht.total_alloc_kb / 1024.0,
+                            ht.total_alloc_count,
+                            ht.leaked_live_kb
+                        ));
+                        if (ht.peak_live_kb >= 32_768.0 || ht.total_alloc_kb >= 131_072.0)
+                            && report.bottleneck_class == "CPU_GENERAL"
+                        {
+                            report.bottleneck_class = "ALLOC_PRESSURE".to_string();
+                        }
+                    }
+                    Err(e) => {
+                        report.notes.push(format!("--heap-track skipped: {e}"));
+                    }
+                }
+            }
+            return Ok(report);
         }
     }
 

@@ -7,13 +7,14 @@ description: Profile-guided, equivalence-gated, statistically verified performan
 
 Use `oa` whenever a user asks to optimize latency, throughput, CPU usage, or memory footprint (Peak RSS) in any repository. Never guess at bottlenecks, never trust single un-interleaved timings, and never edit locked tests or benchmark harnesses.
 
-## MCP Tools (11 total)
+## MCP Tools (12 total)
 
 | Tool | Purpose |
 | --- | --- |
 | `oa_discover` | Zero-config repo scanner: infer languages, build/test commands, and benchmark candidates |
+| `oa_benchgen` | Generate a deterministic benchmark harness when no benchmark exists in the repo |
 | `oa_init` | Lock test/bench files, snapshot `refs/oa/baseline` and `refs/oa/best`, capture output SHA-256, run initial profile |
-| `oa_profile` | Profile active session or standalone `cmd` (`auto`, `python`, `node`, `go`, `perf`, `sample`, `native`) with source snippets, heap/page-fault allocations, `pahole` struct padding, and `--diff-from` deltas |
+| `oa_profile` | Profile active session or standalone `cmd` (`auto`, `python`, `node`, `go`, `perf`, `sample`, `native`, `heaptrack`) with source snippets, live Linux `--heap-track` peak-live heap attribution, `pahole` struct padding, and `--diff-from` deltas |
 | `oa_evaluate` | Run Cheat Guard -> build -> locked tests -> SHA-256 equivalence -> balanced interleaved A/B pairs (`wall`, `rss`, or `pareto` with `--max-rss-regression` / `--max-wall-regression`) |
 | `oa_checkpoint` | Keep a verified win (`refs/oa/best` advances) or revert to best and log a dead end in `.oa/ledger.jsonl` |
 | `oa_verify` | Fresh end-to-end verification of `HEAD` vs `refs/oa/baseline` (15 interleaved pairs, Cheat Guard, tests, SHA-256 badge) |

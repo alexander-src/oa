@@ -567,6 +567,7 @@ fn standalone_profile_cmd_works_without_session() {
         top_k: Some(5),
         diff_from: None,
         skip_build: false,
+        heap_track: false,
     })
     .expect("standalone profile should run without oa init");
     assert!(res.diff.is_none());
@@ -889,6 +890,7 @@ else:
         pin_core: None,
         allow_dirty: false,
         dry_run: false,
+        heap_track: false,
     })
     .expect("run_autonomous_loop");
     let _ = std::fs::remove_file(&agent_script);
@@ -904,4 +906,116 @@ else:
     assert!(art.join("REPORT.md").is_file());
     assert!(art.join("bench.svg").is_file());
     assert!(art.join("optimization.patch").is_file());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_heaptrack_attributes_peak_live_bytes_to_c_function() {
+    use oa::heaptrack::{detect_c_compiler, run_native_heaptrack};
+
+    let Some(cc) = detect_c_compiler() else {
+        return;
+    };
+    let repo = TempRepo::new("native_heaptrack");
+    repo.write(
+        "alloc_demo.c",
+        r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+__attribute__((noinline))
+static unsigned char *allocate_big_buffer(size_t n) {
+    unsigned char *buf = (unsigned char *)malloc(n);
+    if (!buf) return NULL;
+    memset(buf, 0x5A, n);
+    return buf;
+}
+
+int main(void) {
+    unsigned char *big = allocate_big_buffer(8 * 1024 * 1024);
+    if (!big) return 1;
+    unsigned long sum = big[0] + big[8 * 1024 * 1024 - 1];
+    free(big);
+    printf("sum=%lu\n", sum);
+    return 0;
+}
+"#,
+    );
+    let bin = repo.path.join("alloc_demo");
+    let compile = std::process::Command::new(cc)
+        .args([
+            "-O1",
+            "-g",
+            "-fno-omit-frame-pointer",
+            "-o",
+            &bin.to_string_lossy(),
+            &repo.path.join("alloc_demo.c").to_string_lossy(),
+        ])
+        .output()
+        .expect("compile alloc_demo.c");
+    assert!(
+        compile.status.success(),
+        "compile failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let summary =
+        run_native_heaptrack("./alloc_demo", &repo.path, 8).expect("run_native_heaptrack succeeds");
+    assert!(
+        summary.peak_live_kb >= 8000.0,
+        "expected >= 8000 KiB peak live heap, got {:.1}",
+        summary.peak_live_kb
+    );
+    assert!(
+        !summary.sites.is_empty(),
+        "expected at least one attributed site"
+    );
+    assert!(
+        summary.sites[0].size_kb >= 8000.0,
+        "top site should attribute the 8 MiB allocation, got {:?}",
+        summary.sites
+    );
+    assert!(
+        summary.sites.iter().any(|s| {
+            s.file.contains("alloc_demo.c")
+                || s.function
+                    .as_deref()
+                    .map(|f| f.contains("allocate_big_buffer"))
+                    .unwrap_or(false)
+        }),
+        "expected allocate_big_buffer / alloc_demo.c attribution, got {:?}",
+        summary.sites
+    );
+}
+
+#[test]
+fn pareto_compare_svg_renders_dual_wall_and_rss_sections() {
+    use oa::session::{compare_commands, CompareParams, MetricTarget};
+    use oa::svg::{render_compare_svg, SvgTheme};
+
+    let py = python_bin();
+    let repo = TempRepo::new("pareto_svg");
+    repo.write("a.py", "print(sum(range(50000)))\n");
+    repo.write("b.py", "print(1249975000)\n");
+    let res = compare_commands(CompareParams {
+        path: Some(repo.path_str()),
+        cmd_a: format!("{py} a.py"),
+        cmd_b: format!("{py} b.py"),
+        env_vars: Vec::new(),
+        metric: MetricTarget::Pareto,
+        max_rss_regression: Some(1.25),
+        max_wall_regression: Some(1.25),
+        pairs: 3,
+        warmup: 1,
+        min_speedup: 1.01,
+        alpha: 0.1,
+        pin_core: None,
+        check_output: true,
+    })
+    .expect("compare_commands");
+    let svg = render_compare_svg(&res, SvgTheme::Dark);
+    assert!(svg.contains("<svg "));
+    assert!(svg.contains("WALL TIME (MEDIAN MS, LOWER IS BETTER)"));
+    assert!(svg.contains("PEAK RSS (MIB, LOWER IS BETTER)"));
 }

@@ -307,8 +307,15 @@ pub fn discover_repo(path: Option<&str>) -> Result<DiscoverReport, String> {
     let py_tools = find_files_matching(&root, "tools", 1, |p| {
         p.extension().and_then(|e| e.to_str()) == Some("py")
     });
+    let has_py_files = has_py_manifest
+        || !py_benches.is_empty()
+        || !py_tools.is_empty()
+        || !find_files_matching(&root, "", 1, |p| {
+            p.extension().and_then(|e| e.to_str()) == Some("py")
+        })
+        .is_empty();
 
-    if has_py_manifest || !py_benches.is_empty() || !py_tools.is_empty() {
+    if has_py_files {
         push_unique(&mut languages, "python");
         if build_system.is_none() && has_py_manifest {
             build_system = Some("python".to_string());

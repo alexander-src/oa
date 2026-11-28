@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
 pub mod autorun;
+pub mod benchgen;
 pub mod demo;
 pub mod discover;
 pub mod doctor;
 pub mod git;
 pub mod guard;
+pub mod heaptrack;
 pub mod mcp;
 pub mod profiler;
 pub mod runner;

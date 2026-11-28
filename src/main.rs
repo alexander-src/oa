@@ -5,6 +5,7 @@ use std::fs;
 use std::process::ExitCode;
 
 use oa::autorun::{run_autonomous_loop, AutoRunParams};
+use oa::benchgen::{generate_benchmark, BenchGenParams};
 use oa::demo;
 use oa::discover::discover_repo;
 use oa::doctor;
@@ -30,7 +31,8 @@ USAGE:
 COMMANDS:
   init        Initialize an optimization session (locks tests, snapshots baseline, runs initial profile)
   discover    Zero-config repo scanner: infer languages, build/test commands, and benchmark candidates
-  run         Autonomous optimization loop: discover -> profile -> invoke agent -> evaluate -> keep/revert
+  benchgen    Synthesize and verify a deterministic benchmark harness when a repo has none
+  run         Autonomous optimization loop: discover/benchgen -> profile -> agent -> evaluate -> keep/revert
   profile     Profile current code, classify bottleneck, and optionally diff hotspots
   evaluate    Run Cheat Guard, tests, equivalence check, and interleaved A/B benchmark (alias: bench)
   checkpoint  Keep a verified optimization or revert to best and log a dead end
@@ -55,7 +57,7 @@ fn print_subcommand_help(cmd: &str) {
             "USAGE:\n  oa init --bench <CMD> [OPTIONS]\n\nOPTIONS:\n  --bench <CMD>                  Benchmark command to optimize (required)\n  --test <CMD>                   Test suite command required before keeping changes\n  --build <CMD>                  Build command run before profiling/evaluating\n  --profile-cmd <CMD>            Optional command for profiling (defaults to --bench)\n  --metric <wall|rss|pareto>     Primary metric: wall (ms, default), rss (KiB), or pareto (joint wall+RSS)\n  --max-rss-regression <RATIO>   Reject if peak RSS exceeds RATIO x reference (e.g. 1.05 = +5%)\n  --max-wall-regression <RATIO>  Reject if wall time exceeds RATIO x reference (e.g. 1.05 = +5%)\n  --output-file <PATH>           Output file path whose SHA-256 must match baseline (repeatable)\n  --lock <PATH>                  Extra file locked by Cheat Guard (repeatable)\n  --no-auto-lock                 Disable automatic locking of tracked test/bench files\n  --ignore-line <SUBSTR>         Ignore lines containing substring during equivalence check (repeatable)\n  --oracle <CMD>                 External oracle command used instead of SHA-256 equivalence\n  --min-speedup <RATIO>          Minimum 95% CI lower bound to accept (default 1.03)\n  --alpha <P>                    Mann-Whitney U alpha threshold (default 0.01)\n  --warmup <N>                   Warmup runs/pairs (default 2)\n  --pairs <N>                    Interleaved A/B pairs (default 10)\n  --pin-core <ID>                Pin benchmark runs to Linux CPU core via taskset\n  --allow-dirty                  Allow starting on a dirty working tree\n  --path <DIR>                   Target repository directory\n  --json                         Emit raw JSON output"
         ),
         "profile" => println!(
-            "USAGE:\n  oa profile [OPTIONS]\n\nOPTIONS:\n  --cmd <CMD>                                      Standalone command to profile (no oa init needed)\n  --mode <auto|python|node|go|perf|sample|native>  Profiler backend (default auto)\n  --top <N>                                        Max hotspots (default 10)\n  --diff-from <baseline|best>                      Compare hotspot self-time against baseline or best\n  --skip-build                                     Skip build_cmd before profiling\n  --path <DIR>                                     Target repository directory\n  --json                                           Emit raw JSON output"
+            "USAGE:\n  oa profile [OPTIONS]\n\nOPTIONS:\n  --cmd <CMD>                                                Standalone command to profile (no oa init needed)\n  --mode <auto|python|node|go|perf|sample|native|heaptrack>  Profiler backend (default auto)\n  --heap-track                                               Linux: attach native LD_PRELOAD peak-live heap interposer\n  --top <N>                                                  Max hotspots (default 10)\n  --diff-from <baseline|best>                                Compare hotspot self-time against baseline or best\n  --skip-build                                               Skip build_cmd before profiling\n  --path <DIR>                                               Target repository directory\n  --json                                                     Emit raw JSON output"
         ),
         "evaluate" | "bench" => println!(
             "USAGE:\n  oa evaluate [OPTIONS]\n\nOPTIONS:\n  --against <best|baseline>      Reference worktree to interleave against (default best)\n  --metric <wall|rss|pareto>     Override metric (wall, rss, or pareto)\n  --max-rss-regression <RATIO>   Reject if peak RSS exceeds RATIO x reference (e.g. 1.05)\n  --max-wall-regression <RATIO>  Reject if wall time exceeds RATIO x reference (e.g. 1.05)\n  --pairs <N>                    Override interleaved A/B pairs\n  --warmup <N>                   Override warmup pairs\n  --min-speedup <RATIO>          Override min speedup threshold\n  --alpha <P>                    Override Mann-Whitney alpha\n  --path <DIR>                   Target repository directory\n  --json                         Emit raw JSON output"
@@ -78,8 +80,11 @@ fn print_subcommand_help(cmd: &str) {
         "discover" => println!(
             "USAGE:\n  oa discover [--path <DIR>] [--json]\n\nScans a repository to detect languages, build/test commands, and benchmark candidates."
         ),
+        "benchgen" => println!(
+            "USAGE:\n  oa benchgen [OPTIONS]\n\nOPTIONS:\n  --target-ms <N>   Target workload duration in ms (default 200)\n  --out <PATH>      Optional relative output path for generated harness\n  --force           Generate a fresh harness even if a benchmark already exists\n  --skip-verify     Skip 3-run SHA-256 determinism verification\n  --path <DIR>      Target repository directory\n  --json            Emit raw JSON output"
+        ),
         "run" => println!(
-            "USAGE:\n  oa run [OPTIONS]\n\nOPTIONS:\n  --agent <claude|codex|gemini|opencode|cmd>  Agent CLI adapter (default claude)\n  --agent-cmd <CMD>                           Custom command invoked each iteration (receives OA_PROMPT_FILE, OA_ITER)\n  --bench <CMD>                               Benchmark command (auto-discovered via oa discover if omitted)\n  --test <CMD>                                Test suite command (auto-discovered if omitted)\n  --build <CMD>                               Build command (auto-discovered if omitted)\n  --profile-cmd <CMD>                         Optional profiler command\n  --metric <wall|rss|pareto>                  Objective metric (default pareto)\n  --max-rss-regression <RATIO>                Max allowed peak RSS ratio vs reference (default 1.05 under pareto)\n  --max-wall-regression <RATIO>               Max allowed wall ratio vs reference (default 1.05 under pareto)\n  --max-iters <N>                             Maximum optimization iterations (default 6)\n  --max-stale <N>                             Stop early after N consecutive non-kept iterations (default 2)\n  --pairs <N>                                 Interleaved A/B pairs per evaluation (default 10)\n  --warmup <N>                                Warmup pairs (default 2)\n  --min-speedup <RATIO>                       Minimum 95% CI lower bound to keep (default 1.03)\n  --alpha <P>                                 Mann-Whitney U alpha (default 0.01)\n  --pin-core <ID>                             Pin benchmark runs to Linux CPU core\n  --allow-dirty                               Allow starting on a dirty working tree\n  --dry-run                                   Initialize, profile, and write iteration 1 prompt without invoking the agent\n  --path <DIR>                                Target repository directory\n  --json                                      Emit raw JSON output"
+            "USAGE:\n  oa run [OPTIONS]\n\nOPTIONS:\n  --agent <claude|codex|gemini|opencode|cmd>  Agent CLI adapter (default claude)\n  --agent-cmd <CMD>                           Custom command invoked each iteration (receives OA_PROMPT_FILE, OA_ITER)\n  --bench <CMD>                               Benchmark command (auto-discovered or synthesized via oa benchgen if omitted)\n  --test <CMD>                                Test suite command (auto-discovered if omitted)\n  --build <CMD>                               Build command (auto-discovered if omitted)\n  --profile-cmd <CMD>                         Optional profiler command\n  --heap-track                                Linux: attach native LD_PRELOAD peak-live heap tracker during profiling\n  --metric <wall|rss|pareto>                  Objective metric (default pareto)\n  --max-rss-regression <RATIO>                Max allowed peak RSS ratio vs reference (default 1.05 under pareto)\n  --max-wall-regression <RATIO>               Max allowed wall ratio vs reference (default 1.05 under pareto)\n  --max-iters <N>                             Maximum optimization iterations (default 6)\n  --max-stale <N>                             Stop early after N consecutive non-kept iterations (default 2)\n  --pairs <N>                                 Interleaved A/B pairs per evaluation (default 10)\n  --warmup <N>                                Warmup pairs (default 2)\n  --min-speedup <RATIO>                       Minimum 95% CI lower bound to keep (default 1.03)\n  --alpha <P>                                 Mann-Whitney U alpha (default 0.01)\n  --pin-core <ID>                             Pin benchmark runs to Linux CPU core\n  --allow-dirty                               Allow starting on a dirty working tree\n  --dry-run                                   Initialize, profile, and write iteration 1 prompt without invoking the agent\n  --path <DIR>                                Target repository directory\n  --json                                      Emit raw JSON output"
         ),
         "verify" => println!(
             "USAGE:\n  oa verify [OPTIONS]\n\nOPTIONS:\n  --metric <wall|rss|pareto>     Override metric (wall, rss, or pareto)\n  --max-rss-regression <RATIO>   Reject if peak RSS exceeds RATIO x reference\n  --max-wall-regression <RATIO>  Reject if wall time exceeds RATIO x reference\n  --pairs <N>                    Interleaved A/B pairs vs baseline (default 15)\n  --warmup <N>                   Warmup pairs\n  --min-speedup <RATIO>          Override minimum 95% CI lower bound\n  --alpha <P>                    Override Mann-Whitney alpha\n  --path <DIR>                   Target repository directory\n  --json                         Emit raw JSON output"
@@ -315,6 +320,7 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut top_k = None;
             let mut diff_from = None;
             let mut skip_build = false;
+            let mut heap_track = false;
             let mut path = None;
             let mut as_json = false;
 
@@ -332,6 +338,7 @@ fn run_cli() -> Result<ExitCode, String> {
                     }
                     "--diff-from" => diff_from = Some(next_val(rest, &mut i, "--diff-from")?),
                     "--skip-build" => skip_build = true,
+                    "--heap-track" => heap_track = true,
                     "--path" => path = Some(next_val(rest, &mut i, "--path")?),
                     "--json" => as_json = true,
                     other => return Err(format!("unknown option '{other}' for profile")),
@@ -346,6 +353,7 @@ fn run_cli() -> Result<ExitCode, String> {
                 top_k,
                 diff_from,
                 skip_build,
+                heap_track,
             })?;
             if as_json {
                 println!(
@@ -1230,6 +1238,76 @@ fn run_cli() -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        "benchgen" => {
+            let mut path = None;
+            let mut target_ms = None;
+            let mut out_path = None;
+            let mut force = false;
+            let mut skip_verify = false;
+            let mut as_json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--target-ms" => {
+                        let v = next_val(rest, &mut i, "--target-ms")?;
+                        target_ms = Some(
+                            v.parse()
+                                .map_err(|_| format!("invalid --target-ms value '{v}'"))?,
+                        );
+                    }
+                    "--out" => out_path = Some(next_val(rest, &mut i, "--out")?),
+                    "--force" => force = true,
+                    "--skip-verify" => skip_verify = true,
+                    "--path" => path = Some(next_val(rest, &mut i, "--path")?),
+                    "--json" => as_json = true,
+                    other => return Err(format!("unknown option '{other}' for benchgen")),
+                }
+                i += 1;
+            }
+            let rep = generate_benchmark(BenchGenParams {
+                path,
+                target_ms,
+                out_path,
+                force,
+                skip_verify,
+            })?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Generated benchmark ({}, strategy: {})",
+                    rep.language, rep.strategy
+                );
+                if let Some(ref hp) = rep.harness_path {
+                    println!("  Harness     : {hp}");
+                }
+                println!("  Bench cmd   : {}", rep.bench_cmd);
+                if rep.verified {
+                    println!(
+                        "  Verified    : {} | median {:.2} ms | peak RSS {:?} KiB | SHA-256 {}",
+                        if rep.deterministic {
+                            "deterministic (3/3)"
+                        } else {
+                            "non-deterministic"
+                        },
+                        rep.median_ms.unwrap_or(0.0),
+                        rep.peak_rss_kb,
+                        rep.stdout_sha256
+                            .as_deref()
+                            .map(|s| &s[..16.min(s.len())])
+                            .unwrap_or("-")
+                    );
+                }
+                println!("  Next        : {}", rep.recommended_run_cmd);
+                for n in &rep.notes {
+                    println!("  Note: {n}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         "run" => {
             let mut agent = "claude".to_string();
             let mut agent_cmd = None;
@@ -1249,6 +1327,7 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut pin_core = None;
             let mut allow_dirty = false;
             let mut dry_run = false;
+            let mut heap_track = false;
             let mut path = None;
             let mut as_json = false;
 
@@ -1324,6 +1403,7 @@ fn run_cli() -> Result<ExitCode, String> {
                     }
                     "--allow-dirty" => allow_dirty = true,
                     "--dry-run" => dry_run = true,
+                    "--heap-track" => heap_track = true,
                     "--path" => path = Some(next_val(rest, &mut i, "--path")?),
                     "--json" => as_json = true,
                     other => return Err(format!("unknown option '{other}' for run")),
@@ -1351,6 +1431,7 @@ fn run_cli() -> Result<ExitCode, String> {
                 pin_core,
                 allow_dirty,
                 dry_run,
+                heap_track,
             })?;
 
             if as_json {
