@@ -2,11 +2,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::profiler::AllocSite;
+#[cfg(target_os = "linux")]
 use crate::sha256::sha256_hex;
 
+#[cfg(target_os = "linux")]
 static HT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "linux")]

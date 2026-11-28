@@ -2097,6 +2097,7 @@ pub fn run_profile_with_options(
     top_k: usize,
     heap_track: bool,
 ) -> Result<ProfileReport, String> {
+    let _ = heap_track;
     let selected = mode.to_ascii_lowercase();
     if selected == "heaptrack" {
         let base = run_command(cmd, cwd, None, true)?;
