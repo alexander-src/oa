@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::benchgen::{generate_benchmark, BenchGenParams};
 use crate::discover::discover_repo;
 use crate::git;
 use crate::guard::EquivalencePolicy;
@@ -37,6 +38,7 @@ pub struct AutoRunParams {
     pub pin_core: Option<usize>,
     pub allow_dirty: bool,
     pub dry_run: bool,
+    pub heap_track: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,22 +234,36 @@ pub fn run_autonomous_loop(params: AutoRunParams) -> Result<AutoRunReport, Strin
     let root = git::repo_root(&start)?;
     let root_str = root.to_string_lossy().to_string();
 
-    // Auto-discover commands if --bench was omitted.
+    // Auto-discover commands if --bench was omitted (falling back to oa benchgen).
     let (bench_cmd, test_cmd, build_cmd) = if let Some(b) = params.bench_cmd.clone() {
         (b, params.test_cmd.clone(), params.build_cmd.clone())
     } else {
         let disc = discover_repo(Some(&root_str))?;
-        let candidate = disc.bench_candidates.first().ok_or_else(|| {
-            format!(
-                "oa discover found no benchmark candidate in {}; pass --bench <CMD> explicitly",
-                disc.repo_root
+        if let Some(candidate) = disc
+            .bench_candidates
+            .iter()
+            .find(|c| c.confidence != "low")
+            .or_else(|| disc.bench_candidates.first())
+        {
+            (
+                candidate.cmd.clone(),
+                params.test_cmd.clone().or(disc.suggested_test_cmd),
+                params.build_cmd.clone().or(disc.suggested_build_cmd),
             )
-        })?;
-        (
-            candidate.cmd.clone(),
-            params.test_cmd.clone().or(disc.suggested_test_cmd),
-            params.build_cmd.clone().or(disc.suggested_build_cmd),
-        )
+        } else {
+            let gen = generate_benchmark(BenchGenParams {
+                path: Some(root_str.clone()),
+                target_ms: Some(200),
+                out_path: None,
+                force: false,
+                skip_verify: false,
+            })?;
+            (
+                gen.bench_cmd,
+                params.test_cmd.clone().or(gen.test_cmd),
+                params.build_cmd.clone().or(gen.build_cmd),
+            )
+        }
     };
 
     let oa_config = root.join(".oa").join("config.json");
@@ -293,6 +309,7 @@ pub fn run_autonomous_loop(params: AutoRunParams) -> Result<AutoRunReport, Strin
             top_k: Some(10),
             diff_from,
             skip_build: false,
+            heap_track: params.heap_track,
         })?;
         let ledger = get_ledger(Some(&root_str))?;
 

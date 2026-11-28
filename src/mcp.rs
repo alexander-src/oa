@@ -2,6 +2,7 @@ use std::io::{self, BufRead, BufReader, Write};
 
 use serde_json::{json, Value};
 
+use crate::benchgen::{generate_benchmark, BenchGenParams};
 use crate::discover::discover_repo;
 use crate::guard::EquivalencePolicy;
 use crate::session::{
@@ -122,10 +123,11 @@ fn tool_schemas() -> Value {
                 "properties": {
                     "path": { "type": "string" },
                     "cmd": { "type": "string", "description": "Optional standalone command to profile without initializing a session." },
-                    "mode": { "type": "string", "enum": ["auto", "python", "node", "go", "perf", "sample", "native"] },
+                    "mode": { "type": "string", "enum": ["auto", "python", "node", "go", "perf", "sample", "native", "heaptrack"] },
                     "top_k": { "type": "integer", "description": "Maximum number of hotspots to return (default 10)." },
                     "diff_from": { "type": "string", "enum": ["baseline", "best"], "description": "Optional baseline or best profile to diff hotspots against." },
-                    "skip_build": { "type": "boolean" }
+                    "skip_build": { "type": "boolean" },
+                    "heap_track": { "type": "boolean", "description": "Linux only: attach native LD_PRELOAD peak-live heap interposer for exact file:line allocation attribution." }
                 }
             }
         },
@@ -258,6 +260,20 @@ fn tool_schemas() -> Value {
                     "path": { "type": "string", "description": "Repository path (defaults to current working directory)." }
                 }
             }
+        },
+        {
+            "name": "oa_benchgen",
+            "description": "Synthesize a deterministic, output-hashed benchmark harness under .oa/ when a repository has no benchmark script, and verify 3-run SHA-256 stability.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Repository path (defaults to current working directory)." },
+                    "target_ms": { "type": "integer", "description": "Target workload duration in milliseconds (default 200)." },
+                    "out_path": { "type": "string", "description": "Optional relative path for the generated harness." },
+                    "force": { "type": "boolean", "description": "Generate a fresh harness even if an existing benchmark was discovered." },
+                    "skip_verify": { "type": "boolean", "description": "Skip 3-run determinism verification." }
+                }
+            }
         }
     ])
 }
@@ -351,6 +367,10 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 diff_from: str_arg(args, "diff_from"),
                 skip_build: args
                     .get("skip_build")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                heap_track: args
+                    .get("heap_track")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
             };
@@ -554,6 +574,20 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
         "oa_discover" => {
             let path = str_arg(args, "path");
             let res = discover_repo(path.as_deref())?;
+            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+        }
+        "oa_benchgen" => {
+            let params = BenchGenParams {
+                path: str_arg(args, "path"),
+                target_ms: args.get("target_ms").and_then(|v| v.as_u64()),
+                out_path: str_arg(args, "out_path"),
+                force: args.get("force").and_then(|v| v.as_bool()).unwrap_or(false),
+                skip_verify: args
+                    .get("skip_verify")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            };
+            let res = generate_benchmark(params)?;
             serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
         }
         other => Err(format!("unknown tool '{other}'")),

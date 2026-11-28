@@ -16,7 +16,7 @@
 
 Coding agents are good at rewriting code and bad at proving it got faster. Left to run ad-hoc `time` commands, they guess at bottlenecks, keep changes inside run-to-run noise, drop edge-case handling, or quietly loosen assertions to make a benchmark pass.
 
-`oa` is a single Rust binary (`1.5 MB`, `#![forbid(unsafe_code)]`, 2 direct dependencies) that runs as a local CLI, a stdio MCP server, and a reusable GitHub Action. It locks your tests and benchmark scripts with SHA-256 hashes, profiles Python, Node.js, Go, Linux `perf` (with ELF `file:line` source snippets), and macOS `sample`, verifies exact output equivalence, runs balanced interleaved A/B pairs against a detached git shadow worktree of your baseline, tracks wall time and peak RSS on Linux, macOS, and Windows, and exports PR-ready patches, Markdown tables, and SVG charts.
+`oa` is a single Rust binary (`1.6 MB`, `#![forbid(unsafe_code)]`, 2 direct dependencies) that runs as a local CLI, a stdio MCP server, and a reusable GitHub Action. It locks your tests and benchmark scripts with SHA-256 hashes, profiles Python, Node.js, Go, Linux `perf` (with ELF `file:line` source snippets and optional live `LD_PRELOAD` peak-heap attribution via `--heap-track`), and macOS `sample`, synthesizes deterministic benchmarks when none exist (`oa benchgen`), verifies exact output equivalence, runs balanced interleaved A/B pairs against a detached git shadow worktree of your baseline, tracks wall time and peak RSS jointly (`--metric pareto`) on Linux, macOS, and Windows, and exports PR-ready patches, Markdown tables, and dual-axis SVG charts.
 
 ## Quick start
 
@@ -103,15 +103,19 @@ oa compare --git main --bench "cargo run --release" --build "cargo build --relea
 # Compare any two shell commands
 oa compare "python3 old.py" "python3 new.py" --env PYTHONOPTIMIZE=1 --pairs 15 --check-output --markdown
 
-# One-shot profile with source snippets (no oa init required)
+# One-shot profile with source snippets and live Linux peak-heap attribution (no oa init required)
 oa profile --cmd "python3 bench.py" --top 10
+oa profile --cmd "./target/release/app input.dat" --heap-track
+
+# Generate a deterministic benchmark harness automatically if the repo has none
+oa benchgen --out .oa/generated_bench.py
 ```
 
-To reduce memory footprint instead of latency, pass `--metric rss` to `oa init`, `oa evaluate`, `oa verify`, or `oa compare` (supported on Linux, macOS, and Windows). Bundled walkthroughs live under [`examples/slow_log_parser`](examples/slow_log_parser) (`--metric wall`) and [`examples/ram_aggregator`](examples/ram_aggregator) (`--metric rss`).
+To optimize memory footprint or both latency and memory together, pass `--metric rss` or `--metric pareto` (with optional `--max-rss-regression 1.05` / `--max-wall-regression 1.05`) to `oa init`, `oa evaluate`, `oa verify`, `oa run`, or `oa compare`. Bundled walkthroughs live under [`examples/slow_log_parser`](examples/slow_log_parser) (`--metric wall`) and [`examples/ram_aggregator`](examples/ram_aggregator) (`--metric rss`).
 
 ## Showcases
 
-Full session ledgers, profile diffs, hardware counters, rejected dead ends, and apply-ready patches across Python, Rust, C (`-O3`), and TypeScript/Node.js:
+Verified upstream pull requests and full session ledgers (profile diffs, hardware counters, rejected dead ends, and apply-ready patches) across C, C++20, Rust, Python, and TypeScript/Node.js:
 
 <table>
   <thead>
@@ -119,10 +123,22 @@ Full session ledgers, profile diffs, hardware counters, rejected dead ends, and 
       <th>Target</th>
       <th>Verified result</th>
       <th>Verification</th>
-      <th>Patch</th>
+      <th>Patch / PR</th>
     </tr>
   </thead>
   <tbody>
+    <tr>
+      <td><a href="https://github.com/jqlang/jq/pull/3768"><strong>jqlang/jq</strong></a><br><sub>C (<code>-O2</code>) · 32k+ stars · <code>linux:perf+heaptrack</code></sub></td>
+      <td><strong>124.36x</strong> array diff numbers (<code>535.6&nbsp;→&nbsp;4.3&nbsp;ms</code>)<br><strong>69.76x</strong> strings · <strong>25.29x</strong> objects · <code>-0.8%</code> RSS · <code>p=0.0000</code></td>
+      <td>9/9 test suites pass<br>ASan/LSan/UBSan clean · exact SHA-256</td>
+      <td><a href="https://github.com/jqlang/jq/pull/3768"><code>PR #3768</code></a></td>
+    </tr>
+    <tr>
+      <td><a href="https://github.com/boykopovar/AnyPS5/pull/28125"><strong>boykopovar/AnyPS5</strong></a><br><sub>C++20 · PS5 binary relinker · <code>linux:perf</code></sub></td>
+      <td><strong>3.26x–5.03x</strong> rewrite pass (<code>617.3&nbsp;→&nbsp;122.6&nbsp;ms</code>)<br><strong>-67.0% to -67.5% peak RSS</strong> (<code>164.9&nbsp;→&nbsp;54.4&nbsp;MiB</code>)</td>
+      <td>36/36 CTests + conventions pass<br>2 approvals · exact byte output</td>
+      <td><a href="https://github.com/boykopovar/AnyPS5/pull/28125"><code>PR #28125</code></a></td>
+    </tr>
     <tr>
       <td><a href="docs/showcases/rich.md"><strong>Textualize/rich</strong></a><br><sub>Python · 57k+ stars · <code>cProfile</code></sub></td>
       <td><strong>3.69x</strong> Table render (<code>1047.8&nbsp;→&nbsp;283.6&nbsp;ms</code>)<br><strong>2.49x</strong> CLI · <strong>-20.3% peak RSS</strong> · <code>p=0.0000</code></td>
@@ -168,7 +184,17 @@ Full session ledgers, profile diffs, hardware counters, rejected dead ends, and 
   </tbody>
 </table>
 
-Running `oa report --format svg --theme dark` on the `Keats/tera` session produces this chart automatically:
+Running `oa compare --svg` with wall time and Peak RSS produces a dual-axis Pareto comparison card automatically (shown here from [`jqlang/jq#3768`](https://github.com/jqlang/jq/pull/3768)):
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/oa-pareto-compare-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/oa-pareto-compare-light.svg">
+    <img alt="Auto-generated oa compare dual-axis wall time and Peak RSS SVG chart" src="docs/assets/oa-pareto-compare-dark.svg" width="820">
+  </picture>
+</p>
+
+Running `oa report --format svg --theme dark` on a multi-step session (such as `Keats/tera`) plots the full experiment trajectory:
 
 <p align="center">
   <picture>
@@ -204,9 +230,10 @@ Running `oa report --format svg --theme dark` on the `Keats/tera` session produc
 | Automatic test and benchmark Cheat Guard locks | Yes | No | No | No |
 | Byte-level output SHA-256 equivalence gate | Yes | No | No | No |
 | Built-in cross-language profiler + source snippets | Yes | No | No | No |
-| Peak RSS (`--metric rss`) on Linux, macOS, Windows | Yes | No | Partial | No |
-| Stdio MCP server + `SKILL.md` for coding agents | Yes (10 tools) | No | No | No |
-| PR-ready Markdown, dark/light SVG, and git patch export | Yes | Markdown only | HTML / JSON | No |
+| Peak RSS (`--metric rss` / `pareto`) on Linux, macOS, Windows | Yes | No | Partial | No |
+| Native Linux peak-live heap attribution (`--heap-track`) | Yes | No | No | No |
+| Stdio MCP server + `SKILL.md` for coding agents | Yes (12 tools) | No | No | No |
+| PR-ready Markdown, dual-axis dark/light SVG, and git patch export | Yes | Markdown only | HTML / JSON | No |
 
 ### Supported profiler backends
 
@@ -215,15 +242,15 @@ Running `oa report --format svg --theme dark` on the `Keats/tera` session produc
 | Python | `python:cProfile+tracemalloc` | Function self/cum ms, call counts, source snippets, `tracemalloc` top allocation sites, peak RSS |
 | Node.js / TS | `node:v8-cpu+heap-prof` | V8 `.cpuprofile` sample tree, V8 `--heap-prof` allocation sites, GC overhead, source file/line hotspots |
 | Go (`go test`) | `go:pprof+mem` | `go test -cpuprofile` + `-memprofile` (`pprof -alloc_space`), GC/lock class, source snippets |
-| Linux native (Rust, C, C++) | `linux:perf` | `perf stat` (IPC, branch-miss %, cache-miss %), `perf report` ELF `file:line` hotspots, `perf page-faults` RSS-growth sites, `pahole -P` packable DWARF structs, rootless `:u` fallback |
+| Linux native (Rust, C, C++) | `linux:perf` / `linux:heaptrack` | `perf stat` (IPC, branch-miss %, cache-miss %), `perf report` ELF `file:line` hotspots, `perf page-faults` RSS-growth sites, live `LD_PRELOAD` peak-live heap & churn attribution (`--heap-track`), `pahole -P` packable DWARF structs, rootless `:u` fallback |
 | macOS native (Rust, C, C++) | `macos:sample` | `/usr/bin/sample` top-of-stack symbol frames with automatic `macos:rusage` fallback |
 
 ## GitHub Action
 
-Drop `uses: alexander-src/oa@v0.7.0` into any workflow to gate pull requests against their base branch on statistically verified speedups, peak RSS, and output SHA-256 equivalence (posts results to `$GITHUB_STEP_SUMMARY` and fails on regression or output mismatch):
+Drop `uses: alexander-src/oa@v0.8.0` into any workflow to gate pull requests against their base branch on statistically verified speedups, peak RSS, and output SHA-256 equivalence (posts results to `$GITHUB_STEP_SUMMARY` and fails on regression or output mismatch):
 
 ```yaml
-- uses: alexander-src/oa@v0.7.0
+- uses: alexander-src/oa@v0.8.0
   with:
     mode: git-compare
     base-ref: ${{ github.event.pull_request.base.sha }}
@@ -238,13 +265,14 @@ Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`) and `mo
 
 ## MCP & CLI
 
-`oa mcp` speaks JSON-RPC 2.0 over stdio (both NDJSON and `Content-Length` framing) and exposes 11 tools:
+`oa mcp` speaks JSON-RPC 2.0 over stdio (both NDJSON and `Content-Length` framing) and exposes 12 tools:
 
 | MCP Tool | CLI Equivalent | Purpose |
 | --- | --- | --- |
 | `oa_discover` | `oa discover` | Zero-config repo scanner inferring languages, build/test commands, and benchmark candidates |
+| `oa_benchgen` | `oa benchgen` | Generate a deterministic benchmark harness when a repo has no ready-made benchmark |
 | `oa_init` | `oa init` | Lock test/bench files, snapshot `refs/oa/baseline`, capture output SHA-256 and baseline profile |
-| `oa_profile` | `oa profile` | Profile current tree (or standalone `--cmd`), classify bottleneck, list heap sites and `pahole` struct padding, diff vs `baseline` or `best` |
+| `oa_profile` | `oa profile` | Profile current tree (or standalone `--cmd`), classify bottleneck, list live `--heap-track` / heap sites and `pahole` struct padding, diff vs `baseline` or `best` |
 | `oa_evaluate` | `oa evaluate` (`bench`) | Enforce Cheat Guard, build, run tests, check SHA-256 equivalence, run interleaved A/B pairs (`wall`, `rss`, or `pareto` with regression guardrails) |
 | `oa_checkpoint` | `oa checkpoint` | Advance `refs/oa/best` on verified wins or revert working tree and log dead ends |
 | `oa_verify` | `oa verify` | Fresh end-to-end verification of `HEAD` vs `refs/oa/baseline` with CI exit code and badge |
@@ -254,7 +282,7 @@ Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`) and `mo
 | `oa_diff` | `oa diff` | Export the clean unified patch and diff stat between `refs/oa/baseline` and `refs/oa/best` |
 | `oa_compare` | `oa compare` | Standalone interleaved A/B comparison of two commands or `--git <rev>[..<rev2>]` (`--metric wall\|rss\|pareto`, `--max-rss-regression`, `--markdown`, `--svg`, `--csv`, `--env`, `--check-output`) |
 
-Autonomous loop and utility commands (CLI): `oa run` (autonomous `discover -> profile -> agent -> evaluate -> keep/revert` loop with `--agent claude|codex|gemini|opencode|cmd` and `--metric pareto`), `oa demo` (self-contained walkthrough), `oa doctor` (local profiler & agent check), `oa setup` (auto-configure MCP + `SKILL.md`), `oa clean [--refs]` (remove `.oa/` shadow worktrees and session state while keeping working tree edits).
+Autonomous loop and utility commands (CLI): `oa run` (autonomous `discover -> benchgen -> profile -> agent -> evaluate -> keep/revert` loop with `--agent claude|codex|gemini|opencode|cmd`, `--metric pareto`, and `--heap-track`), `oa demo` (self-contained walkthrough), `oa doctor` (local profiler & agent check), `oa setup` (auto-configure MCP + `SKILL.md`), `oa clean [--refs]` (remove `.oa/` shadow worktrees and session state while keeping working tree edits).
 
 ## FAQ
 
@@ -289,6 +317,7 @@ No. When `/proc/sys/kernel/perf_event_paranoid` blocks kernel events, `oa` retri
 ## Limitations
 
 - Single-machine local benchmarking only; distributed and multi-node latency profiles are out of scope.
+- `--heap-track` is Linux-only, needs a C compiler (`cc`/`gcc`/`clang`) and `addr2line` for `file:line` resolution, and only intercepts dynamically linked libc allocators (`malloc`/`calloc`/`realloc`/`free`), not static musl binaries or custom embedded allocators.
 - `--metric rss` on Windows requires `python` on `PATH` (for the stdlib `ctypes` Win32 memory query); Linux and macOS use `/usr/bin/time` or `python3`.
 - Very fast commands (`< 15 ms`) are dominated by process-spawn overhead (`oa` warns automatically when candidate median drops below `15 ms` or CV exceeds `8%`); put an inner loop in the benchmark script so measured work is at least `30-50 ms`.
 

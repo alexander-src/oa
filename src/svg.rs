@@ -370,8 +370,262 @@ pub fn render_session_svg(data: &SvgChartData, theme: SvgTheme) -> String {
     svg
 }
 
+/// Renders a dual-axis Wall Time + Peak RSS SVG card when both metrics are available.
+fn render_pareto_compare_svg(
+    res: &CompareResult,
+    rss_a_kb: u64,
+    rss_b_kb: u64,
+    theme: SvgTheme,
+) -> String {
+    let (
+        bg,
+        border,
+        divider,
+        text_primary,
+        text_secondary,
+        text_muted,
+        track_bg,
+        bar_base,
+        wall_good,
+        rss_good,
+        bad_color,
+        pill_bg,
+    ) = match theme {
+        SvgTheme::Dark => (
+            "#0d1117", "#30363d", "#21262d", "#e6edf3", "#8b949e", "#6e7681", "#161b22", "#30363d",
+            "#3fb950", "#58a6ff", "#f85149", "#161b22",
+        ),
+        SvgTheme::Light => (
+            "#ffffff", "#d0d7de", "#eaeef2", "#1f2328", "#57606a", "#6e7781", "#f6f8fa", "#d8dee4",
+            "#1a7f37", "#0969da", "#cf222e", "#f6f8fa",
+        ),
+    };
+
+    let width = 820usize;
+    let height = 318usize;
+    let bar_x = 228usize;
+    let bar_max_w = 356.0f64;
+
+    let wall_a = res.stats.baseline.median_ms.max(1e-6);
+    let wall_b = res.stats.candidate.median_ms.max(1e-6);
+    let wall_max = wall_a.max(wall_b);
+    let wall_ratio = res.stats.paired_ratio_median;
+    let wall_fill = if wall_b <= wall_a {
+        wall_good
+    } else {
+        bad_color
+    };
+
+    let rss_a_mib = (rss_a_kb as f64) / 1024.0;
+    let rss_b_mib = (rss_b_kb as f64) / 1024.0;
+    let rss_max = rss_a_mib.max(rss_b_mib).max(1e-6);
+    let rss_pct = ((rss_b_kb as f64 - rss_a_kb as f64) / rss_a_kb.max(1) as f64) * 100.0;
+    let rss_fill = if rss_b_kb <= rss_a_kb {
+        rss_good
+    } else if (rss_b_kb as f64) > (rss_a_kb as f64) * 1.05 {
+        bad_color
+    } else {
+        bar_base
+    };
+
+    let title = res
+        .bench_cmd
+        .as_deref()
+        .map(|b| format!("oa compare: {}", truncate_chars(b, 40)))
+        .unwrap_or_else(|| "oa compare (wall + Peak RSS)".to_string());
+
+    let pill_text = format!("{wall_ratio:.2}x wall | {rss_pct:+.1}% RSS");
+    let pill_color = if wall_b <= wall_a && rss_b_kb <= rss_a_kb {
+        wall_good
+    } else if wall_b > wall_a || (rss_b_kb as f64) > (rss_a_kb as f64) * 1.05 {
+        bad_color
+    } else {
+        rss_good
+    };
+
+    let sha_label = if res.outputs_identical {
+        format!(
+            "SHA-256 {}",
+            res.stdout_sha256_a.chars().take(12).collect::<String>()
+        )
+    } else {
+        "stdout differs".to_string()
+    };
+
+    let label_a = truncate_chars(&res.cmd_a, 24);
+    let label_b = truncate_chars(&res.cmd_b, 24);
+
+    let wall_a_w = (bar_max_w * (wall_a / wall_max)).round().max(8.0) as usize;
+    let wall_b_w = (bar_max_w * (wall_b / wall_max)).round().max(8.0) as usize;
+    let rss_a_w = (bar_max_w * (rss_a_mib / rss_max)).round().max(8.0) as usize;
+    let rss_b_w = (bar_max_w * (rss_b_mib / rss_max)).round().max(8.0) as usize;
+
+    let pill_w = (pill_text.chars().count() * 7 + 26).clamp(180, 320);
+    let pill_x = width - 24 - pill_w;
+
+    let mut svg = String::with_capacity(4096);
+    svg.push_str(&format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" role=\"img\" aria-label=\"{}\">\n",
+        xml_escape(&title)
+    ));
+    svg.push_str("  <style>\n");
+    svg.push_str(&format!(
+        "    .title {{ font: 600 15px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: {text_primary}; }}\n"
+    ));
+    svg.push_str(&format!(
+        "    .sub {{ font: 400 11.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: {text_secondary}; }}\n"
+    ));
+    svg.push_str(&format!(
+        "    .sec {{ font: 700 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: 0.6px; fill: {text_secondary}; }}\n"
+    ));
+    svg.push_str(&format!(
+        "    .label {{ font: 600 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: {text_primary}; }}\n"
+    ));
+    svg.push_str(&format!(
+        "    .meta {{ font: 400 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {text_muted}; }}\n"
+    ));
+    svg.push_str(&format!(
+        "    .val {{ font: 600 12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {text_primary}; }}\n"
+    ));
+    svg.push_str(&format!(
+        "    .pill {{ font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {pill_color}; }}\n"
+    ));
+    svg.push_str("  </style>\n");
+
+    svg.push_str(&format!(
+        "  <rect x=\"1\" y=\"1\" width=\"{}\" height=\"{}\" rx=\"10\" fill=\"{bg}\" stroke=\"{border}\" stroke-width=\"1.2\"/>\n",
+        width - 2,
+        height - 2
+    ));
+    svg.push_str(&format!(
+        "  <text x=\"24\" y=\"32\" class=\"title\">{}</text>\n",
+        xml_escape(&title)
+    ));
+    svg.push_str(&format!(
+        "  <text x=\"24\" y=\"50\" class=\"sub\">Balanced interleaved A/B (n={}, 95% CI [{:.2}x, {:.2}x], Mann-Whitney p={:.4})</text>\n",
+        res.stats.baseline.count, res.stats.ci95_low, res.stats.ci95_high, res.stats.mann_whitney_p
+    ));
+    svg.push_str(&format!(
+        "  <rect x=\"{pill_x}\" y=\"18\" width=\"{pill_w}\" height=\"26\" rx=\"13\" fill=\"{pill_bg}\" stroke=\"{border}\" stroke-width=\"1\"/>\n"
+    ));
+    svg.push_str(&format!(
+        "  <text x=\"{}\" y=\"35\" text-anchor=\"middle\" class=\"pill\">{}</text>\n",
+        pill_x + pill_w / 2,
+        xml_escape(&pill_text)
+    ));
+    svg.push_str(&format!(
+        "  <line x1=\"24\" y1=\"66\" x2=\"{}\" y2=\"66\" stroke=\"{divider}\" stroke-width=\"1\"/>\n",
+        width - 24
+    ));
+
+    // Section 1: Wall Time
+    svg.push_str(
+        "  <text x=\"24\" y=\"88\" class=\"sec\">WALL TIME (MEDIAN MS, LOWER IS BETTER)</text>\n",
+    );
+    svg.push_str(&format!(
+        "  <text x=\"24\" y=\"114\" class=\"label\">Baseline ({})</text>\n",
+        xml_escape(&label_a)
+    ));
+    svg.push_str(&format!(
+        "  <rect x=\"{bar_x}\" y=\"102\" width=\"{}\" height=\"14\" rx=\"4\" fill=\"{track_bg}\"/>\n",
+        bar_max_w as usize
+    ));
+    svg.push_str(&format!(
+        "  <rect x=\"{bar_x}\" y=\"102\" width=\"{wall_a_w}\" height=\"14\" rx=\"4\" fill=\"{bar_base}\"/>\n"
+    ));
+    svg.push_str(&format!(
+        "  <text x=\"{}\" y=\"114\" text-anchor=\"end\" class=\"val\">{wall_a:.2} ms</text>\n",
+        width - 24
+    ));
+
+    svg.push_str(&format!(
+        "  <text x=\"24\" y=\"146\" class=\"label\">Candidate ({})</text>\n",
+        xml_escape(&label_b)
+    ));
+    svg.push_str(&format!(
+        "  <rect x=\"{bar_x}\" y=\"134\" width=\"{}\" height=\"14\" rx=\"4\" fill=\"{track_bg}\"/>\n",
+        bar_max_w as usize
+    ));
+    svg.push_str(&format!(
+        "  <rect x=\"{bar_x}\" y=\"134\" width=\"{wall_b_w}\" height=\"14\" rx=\"4\" fill=\"{wall_fill}\"/>\n"
+    ));
+    svg.push_str(&format!(
+        "  <text x=\"668\" y=\"146\" text-anchor=\"end\" style=\"font: 700 12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {wall_fill};\">{wall_ratio:.2}x</text>\n"
+    ));
+    svg.push_str(&format!(
+        "  <text x=\"{}\" y=\"146\" text-anchor=\"end\" class=\"val\">{wall_b:.2} ms</text>\n",
+        width - 24
+    ));
+
+    // Section 2: Peak RSS
+    svg.push_str(&format!(
+        "  <line x1=\"24\" y1=\"168\" x2=\"{}\" y2=\"168\" stroke=\"{divider}\" stroke-width=\"1\"/>\n",
+        width - 24
+    ));
+    svg.push_str(
+        "  <text x=\"24\" y=\"190\" class=\"sec\">PEAK RSS (MIB, LOWER IS BETTER)</text>\n",
+    );
+    svg.push_str(&format!(
+        "  <text x=\"24\" y=\"216\" class=\"label\">Baseline ({})</text>\n",
+        xml_escape(&label_a)
+    ));
+    svg.push_str(&format!(
+        "  <rect x=\"{bar_x}\" y=\"204\" width=\"{}\" height=\"14\" rx=\"4\" fill=\"{track_bg}\"/>\n",
+        bar_max_w as usize
+    ));
+    svg.push_str(&format!(
+        "  <rect x=\"{bar_x}\" y=\"204\" width=\"{rss_a_w}\" height=\"14\" rx=\"4\" fill=\"{bar_base}\"/>\n"
+    ));
+    svg.push_str(&format!(
+        "  <text x=\"{}\" y=\"216\" text-anchor=\"end\" class=\"val\">{rss_a_mib:.1} MiB</text>\n",
+        width - 24
+    ));
+
+    svg.push_str(&format!(
+        "  <text x=\"24\" y=\"248\" class=\"label\">Candidate ({})</text>\n",
+        xml_escape(&label_b)
+    ));
+    svg.push_str(&format!(
+        "  <rect x=\"{bar_x}\" y=\"236\" width=\"{}\" height=\"14\" rx=\"4\" fill=\"{track_bg}\"/>\n",
+        bar_max_w as usize
+    ));
+    svg.push_str(&format!(
+        "  <rect x=\"{bar_x}\" y=\"236\" width=\"{rss_b_w}\" height=\"14\" rx=\"4\" fill=\"{rss_fill}\"/>\n"
+    ));
+    svg.push_str(&format!(
+        "  <text x=\"668\" y=\"248\" text-anchor=\"end\" style=\"font: 700 12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {rss_fill};\">{rss_pct:+.1}%</text>\n"
+    ));
+    svg.push_str(&format!(
+        "  <text x=\"{}\" y=\"248\" text-anchor=\"end\" class=\"val\">{rss_b_mib:.1} MiB</text>\n",
+        width - 24
+    ));
+
+    svg.push_str(&format!(
+        "  <line x1=\"24\" y1=\"274\" x2=\"{}\" y2=\"274\" stroke=\"{divider}\" stroke-width=\"1\"/>\n",
+        width - 24
+    ));
+    svg.push_str(&format!(
+        "  <text x=\"24\" y=\"296\" class=\"meta\">Verdict: {:?} | {}</text>\n",
+        res.verdict,
+        xml_escape(&sha_label)
+    ));
+    svg.push_str(&format!(
+        "  <text x=\"{}\" y=\"296\" text-anchor=\"end\" class=\"meta\">generated by oa compare --svg</text>\n",
+        width - 24
+    ));
+    svg.push_str("</svg>\n");
+    svg
+}
+
 /// Renders a self-contained dark or light SVG chart for a standalone `oa compare` run.
 pub fn render_compare_svg(res: &CompareResult, theme: SvgTheme) -> String {
+    if res.metric != MetricTarget::Rss {
+        if let (Some(ra), Some(rb)) = (res.peak_rss_a_kb, res.peak_rss_b_kb) {
+            if ra > 0 && rb > 0 {
+                return render_pareto_compare_svg(res, ra, rb, theme);
+            }
+        }
+    }
     let title = res
         .bench_cmd
         .as_deref()
