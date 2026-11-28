@@ -135,8 +135,8 @@ Verified upstream pull requests and full session ledgers (profile diffs, hardwar
     </tr>
     <tr>
       <td><a href="https://github.com/boykopovar/AnyPS5/pull/28125"><strong>boykopovar/AnyPS5</strong></a><br><sub>C++20 · PS5 binary relinker · <code>linux:perf</code></sub></td>
-      <td><strong>3.26x–5.03x</strong> rewrite pass (<code>4.38&nbsp;→&nbsp;0.87&nbsp;ms</code>)<br><strong>-67.0% to -67.5% peak RSS</strong> (<code>18.1&nbsp;→&nbsp;5.9 MiB</code>)</td>
-      <td>5/5 CTests + conventions pass<br>approved upstream · exact byte output</td>
+      <td><strong>3.26x–5.03x</strong> rewrite pass (<code>617.3&nbsp;→&nbsp;122.6&nbsp;ms</code>)<br><strong>-67.0% to -67.5% peak RSS</strong> (<code>164.9&nbsp;→&nbsp;54.4&nbsp;MiB</code>)</td>
+      <td>36/36 CTests + conventions pass<br>2 approvals · exact byte output</td>
       <td><a href="https://github.com/boykopovar/AnyPS5/pull/28125"><code>PR #28125</code></a></td>
     </tr>
     <tr>
