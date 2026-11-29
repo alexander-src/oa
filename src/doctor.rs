@@ -1,10 +1,11 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Serialize;
 
 use crate::runner::{collect_host_info, command_exists, HostInfo};
+use crate::setup::{codex_has_oa_mcp, discover_targets, AgentTarget};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CheckItem {
@@ -42,34 +43,60 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn check_agent_config(
-    agent: &str,
-    config_path: PathBuf,
-    skill_path: PathBuf,
-    marker: &str,
-) -> CheckItem {
-    let cfg_configured = fs::read_to_string(&config_path)
-        .map(|s| s.contains(marker))
+fn json_has_oa_mcp(content: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(content) else {
+        return false;
+    };
+    val.get("mcpServers")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|servers| servers.get("oa"))
+        .and_then(serde_json::Value::as_object)
+        .is_some()
+}
+
+fn check_agent_config(target: &AgentTarget) -> CheckItem {
+    let cfg_configured = fs::read_to_string(&target.config_path)
+        .map(|s| {
+            if target.is_toml {
+                codex_has_oa_mcp(&s)
+            } else {
+                json_has_oa_mcp(&s)
+            }
+        })
         .unwrap_or(false);
-    let skill_present = skill_path.exists();
-    let dir_exists = config_path.parent().map(|p| p.exists()).unwrap_or(false);
+    let skill_present = target.skill_path.exists();
+    let detected = target.detect_dir.exists() || target.config_path.exists();
     let detail = if cfg_configured && skill_present {
-        format!("MCP + SKILL.md configured ({})", config_path.display())
+        format!(
+            "MCP + SKILL.md configured ({})",
+            target.config_path.display()
+        )
     } else if cfg_configured {
         format!(
             "MCP configured; run `oa setup` for SKILL.md ({})",
-            config_path.display()
+            target.config_path.display()
         )
-    } else if dir_exists {
-        format!("detected, not configured yet (run `oa setup --agent {agent}`)")
+    } else if detected {
+        format!(
+            "detected, not configured yet (run `oa setup --agent {}`)",
+            target.id
+        )
     } else {
         "not installed".to_string()
     };
     CheckItem {
-        name: agent.to_string(),
+        name: target.id.to_string(),
         available: cfg_configured,
         detail,
     }
+}
+
+/// Checks MCP and `SKILL.md` configuration status for all supported coding agents under `home`.
+pub fn check_agents_in(home: &Path) -> Vec<CheckItem> {
+    discover_targets(home)
+        .iter()
+        .map(check_agent_config)
+        .collect()
 }
 
 /// Inspects local host tooling, profiler backends, RSS sampling, and agent configs.
@@ -229,62 +256,229 @@ pub fn run_doctor() -> DoctorReport {
         });
     }
 
-    let mut agents = Vec::new();
-    if let Some(home) = home_dir() {
-        agents.push(check_agent_config(
-            "claude",
-            home.join(".claude.json"),
-            home.join(".claude")
-                .join("skills")
-                .join("oa")
-                .join("SKILL.md"),
-            "\"oa\"",
-        ));
-        agents.push(check_agent_config(
-            "antigravity",
-            home.join(".gemini")
-                .join("antigravity")
-                .join("mcp_config.json"),
-            home.join(".gemini")
-                .join("config")
-                .join("skills")
-                .join("oa")
-                .join("SKILL.md"),
-            "\"oa\"",
-        ));
-        agents.push(check_agent_config(
-            "cursor",
-            home.join(".cursor").join("mcp.json"),
-            home.join(".cursor")
-                .join("skills")
-                .join("oa")
-                .join("SKILL.md"),
-            "\"oa\"",
-        ));
-        agents.push(check_agent_config(
-            "gemini",
-            home.join(".gemini").join("settings.json"),
-            home.join(".gemini")
-                .join("skills")
-                .join("oa")
-                .join("SKILL.md"),
-            "\"oa\"",
-        ));
-        agents.push(check_agent_config(
-            "codex",
-            home.join(".codex").join("config.toml"),
-            home.join(".codex")
-                .join("skills")
-                .join("oa")
-                .join("SKILL.md"),
-            "[mcp_servers.oa]",
-        ));
-    }
+    let agents = home_dir()
+        .map(|home| check_agents_in(&home))
+        .unwrap_or_default();
 
     DoctorReport {
         version: env!("CARGO_PKG_VERSION").to_string(),
         host,
         checks,
         agents,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::setup::run_setup_in;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempHome {
+        path: PathBuf,
+    }
+
+    impl TempHome {
+        fn new(label: &str) -> Self {
+            let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "oa_doctor_test_{label}_{}_{}",
+                std::process::id(),
+                seq
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp home");
+            Self { path }
+        }
+
+        fn join(&self, parts: &[&str]) -> PathBuf {
+            parts.iter().fold(self.path.clone(), |acc, p| acc.join(p))
+        }
+    }
+
+    impl Drop for TempHome {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn find_agent<'a>(agents: &'a [CheckItem], name: &str) -> &'a CheckItem {
+        agents
+            .iter()
+            .find(|a| a.name == name)
+            .unwrap_or_else(|| panic!("missing agent '{name}' in doctor output"))
+    }
+
+    #[test]
+    fn empty_home_reports_all_agents_not_installed_without_claude_false_positive() {
+        let home = TempHome::new("empty_home");
+        let agents = check_agents_in(&home.path);
+        assert_eq!(agents.len(), 5);
+        for item in &agents {
+            assert!(
+                !item.available,
+                "agent {} should not be available",
+                item.name
+            );
+            assert_eq!(
+                item.detail, "not installed",
+                "agent {} should be 'not installed' on empty home",
+                item.name
+            );
+        }
+    }
+
+    #[test]
+    fn claude_detect_dir_and_config_detection_match_setup() {
+        let home = TempHome::new("claude_detect");
+        fs::create_dir_all(home.join(&[".claude"])).unwrap();
+
+        let agents = check_agents_in(&home.path);
+        let claude = find_agent(&agents, "claude");
+        assert!(!claude.available);
+        assert!(
+            claude
+                .detail
+                .contains("detected, not configured yet (run `oa setup --agent claude`)"),
+            "unexpected claude detail: {}",
+            claude.detail
+        );
+        for other in ["antigravity", "cursor", "gemini", "codex"] {
+            assert_eq!(find_agent(&agents, other).detail, "not installed");
+        }
+    }
+
+    #[test]
+    fn json_config_requires_mcp_servers_oa_object_not_raw_substring() {
+        let home = TempHome::new("json_parse");
+        fs::create_dir_all(home.join(&[".claude"])).unwrap();
+        fs::write(
+            home.join(&[".claude.json"]),
+            r#"{"projects":{"/work/oa":{"name":"oa"}},"mcpServers":{"other":{"command":"oa"}}}"#,
+        )
+        .unwrap();
+
+        fs::create_dir_all(home.join(&[".cursor"])).unwrap();
+        fs::write(
+            home.join(&[".cursor", "mcp.json"]),
+            r#"{"mcpServers":{"oa":null}}"#,
+        )
+        .unwrap();
+
+        fs::create_dir_all(home.join(&[".gemini"])).unwrap();
+        fs::write(
+            home.join(&[".gemini", "settings.json"]),
+            r#"{ invalid json with "oa" }"#,
+        )
+        .unwrap();
+
+        let agents = check_agents_in(&home.path);
+        for name in ["claude", "cursor", "gemini"] {
+            let item = find_agent(&agents, name);
+            assert!(
+                !item.available,
+                "agent {name} should not match non-mcpServers.oa JSON"
+            );
+            assert!(
+                item.detail.contains("detected, not configured yet"),
+                "unexpected detail for {name}: {}",
+                item.detail
+            );
+        }
+    }
+
+    #[test]
+    fn codex_ignores_commented_header_and_string_literals() {
+        let home = TempHome::new("codex_comment");
+        fs::create_dir_all(home.join(&[".codex"])).unwrap();
+        fs::write(
+            home.join(&[".codex", "config.toml"]),
+            "\
+# [mcp_servers.oa]
+# command = \"/old/oa\"
+
+[other]
+note = \"[mcp_servers.oa]\"
+block = \"\"\"
+[mcp_servers.oa]
+\"\"\"
+
+[mcp_servers.oa_other]
+command = \"/usr/bin/other\"
+",
+        )
+        .unwrap();
+
+        let agents = check_agents_in(&home.path);
+        let codex = find_agent(&agents, "codex");
+        assert!(!codex.available);
+        assert!(
+            codex
+                .detail
+                .contains("detected, not configured yet (run `oa setup --agent codex`)"),
+            "unexpected codex detail: {}",
+            codex.detail
+        );
+    }
+
+    #[test]
+    fn setup_and_doctor_have_full_parity_for_all_five_agents() {
+        let home = TempHome::new("full_parity");
+        for dir in [
+            &[".claude"][..],
+            &[".gemini", "antigravity"][..],
+            &[".cursor"][..],
+            &[".gemini"][..],
+            &[".codex"][..],
+        ] {
+            fs::create_dir_all(home.join(dir)).unwrap();
+        }
+
+        let actions =
+            run_setup_in(&home.path, "/usr/local/bin/oa", "all", false).expect("setup all");
+        assert_eq!(actions.len(), 5);
+
+        let agents = check_agents_in(&home.path);
+        assert_eq!(agents.len(), 5);
+        for item in &agents {
+            assert!(item.available, "agent {} should be available", item.name);
+            assert!(
+                item.detail.starts_with("MCP + SKILL.md configured ("),
+                "agent {} detail should confirm MCP + SKILL.md: {}",
+                item.name,
+                item.detail
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_without_skill_prompts_for_skill_setup() {
+        let home = TempHome::new("mcp_only");
+        fs::create_dir_all(home.join(&[".cursor"])).unwrap();
+        fs::write(
+            home.join(&[".cursor", "mcp.json"]),
+            r#"{"mcpServers":{"oa":{"command":"/bin/oa","args":["mcp"]}}}"#,
+        )
+        .unwrap();
+
+        fs::create_dir_all(home.join(&[".codex"])).unwrap();
+        fs::write(
+            home.join(&[".codex", "config.toml"]),
+            "[mcp_servers.oa]\ncommand = \"/bin/oa\"\nargs = [\"mcp\"]\n",
+        )
+        .unwrap();
+
+        let agents = check_agents_in(&home.path);
+        for name in ["cursor", "codex"] {
+            let item = find_agent(&agents, name);
+            assert!(item.available, "{name} should be available");
+            assert!(
+                item.detail.contains("run `oa setup` for SKILL.md"),
+                "unexpected detail for {name}: {}",
+                item.detail
+            );
+        }
     }
 }
