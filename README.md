@@ -4,7 +4,7 @@
 
 **Optimize Anything: profiling, equivalence gating, and interleaved A/B benchmarking for coding agents.**
 
-[Quick start](#quick-start) · [Showcases](#showcases) · [How oa works](#how-oa-works) · [GitHub Action](#github-action) · [MCP & CLI](#mcp--cli) · [FAQ](#faq)
+[Quick start](#quick-start) · [Showcases](#showcases) · [Benchmarks](BENCHMARKS.md) · [How oa works](#how-oa-works) · [GitHub Action](#github-action) · [MCP & CLI](#mcp--cli) · [FAQ](#faq)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/oa-hero-dark.svg">
@@ -100,12 +100,15 @@ Need a quick interleaved A/B comparison or hotspot profile without initializing 
 # Compare your working tree (or a branch) against main in detached worktrees
 oa compare --git main --bench "cargo run --release" --build "cargo build --release" --pairs 15 --check-output --markdown --svg compare.svg --csv pairs.csv
 
-# Compare any two shell commands
-oa compare "python3 old.py" "python3 new.py" --env PYTHONOPTIMIZE=1 --pairs 15 --check-output --markdown
+# Compare two binaries with live Linux peak-live heap diff and a diverging SVG chart
+oa compare "./bin_old input.dat" "./bin_new input.dat" --pairs 15 --check-output --heap-track --diff-svg heap-diff.svg --markdown
 
 # One-shot profile with source snippets and live Linux peak-heap attribution (no oa init required)
-oa profile --cmd "python3 bench.py" --top 10
-oa profile --cmd "./target/release/app input.dat" --heap-track
+oa profile "python3 bench.py" --top 10
+oa profile "./target/release/app input.dat" --heap-track
+
+# Export a diverging CPU hotspot diff SVG inside an active session
+oa profile --diff-from baseline --svg cpu-diff.svg
 
 # Generate a deterministic benchmark harness automatically if the repo has none
 oa benchgen --out .oa/generated_bench.py
@@ -115,7 +118,7 @@ To optimize memory footprint or both latency and memory together, pass `--metric
 
 ## Showcases
 
-Verified upstream pull requests and full session ledgers (profile diffs, hardware counters, rejected dead ends, and apply-ready patches) across C, C++20, Rust, Python, and TypeScript/Node.js:
+Verified upstream pull requests and full session ledgers (profile diffs, hardware counters, rejected dead ends, and apply-ready patches) across C, C++20, Rust, Python, and TypeScript/Node.js. See [`BENCHMARKS.md`](BENCHMARKS.md) for full reproduction details and command lines:
 
 <table>
   <thead>
@@ -128,6 +131,12 @@ Verified upstream pull requests and full session ledgers (profile diffs, hardwar
   </thead>
   <tbody>
     <tr>
+      <td><a href="https://github.com/bootandy/dust/pull/664"><strong>bootandy/dust</strong></a><br><sub>Rust · 12.8k stars · <code>linux:perf+heaptrack</code></sub></td>
+      <td><strong>2.10x</strong> <code>-D</code> (<code>48.8&nbsp;→&nbsp;23.3&nbsp;ms</code>) · <strong>2.33x</strong> <code>-t</code> · <strong>1.56x</strong> default<br><strong>-56.6% to -72.6% peak RSS</strong> (<code>60.2&nbsp;→&nbsp;16.5&nbsp;MiB</code>) · <code>p=0.0000</code></td>
+      <td>90/90 cargo tests pass<br>identical SHA-256 across 16 CLI flags</td>
+      <td><a href="https://github.com/bootandy/dust/pull/664"><code>PR #664</code></a></td>
+    </tr>
+    <tr>
       <td><a href="https://github.com/jqlang/jq/pull/3768"><strong>jqlang/jq</strong></a><br><sub>C (<code>-O2</code>) · 32k+ stars · <code>linux:perf+heaptrack</code></sub></td>
       <td><strong>124.36x</strong> array diff numbers (<code>535.6&nbsp;→&nbsp;4.3&nbsp;ms</code>)<br><strong>69.76x</strong> strings · <strong>25.29x</strong> objects · <code>-0.8%</code> RSS · <code>p=0.0000</code></td>
       <td>9/9 test suites pass<br>ASan/LSan/UBSan clean · exact SHA-256</td>
@@ -135,9 +144,9 @@ Verified upstream pull requests and full session ledgers (profile diffs, hardwar
     </tr>
     <tr>
       <td><a href="https://github.com/boykopovar/AnyPS5/pull/28125"><strong>boykopovar/AnyPS5</strong></a><br><sub>C++20 · PS5 binary relinker · <code>linux:perf</code></sub></td>
-      <td><strong>3.26x–5.03x</strong> rewrite pass (<code>617.3&nbsp;→&nbsp;122.6&nbsp;ms</code>)<br><strong>-67.0% to -67.5% peak RSS</strong> (<code>164.9&nbsp;→&nbsp;54.4&nbsp;MiB</code>)</td>
-      <td>36/36 CTests + conventions pass<br>2 approvals · exact byte output</td>
-      <td><a href="https://github.com/boykopovar/AnyPS5/pull/28125"><code>PR #28125</code></a></td>
+      <td><strong>3.26x–5.03x</strong> rewrite pass · <strong>1.70x</strong> x64 decoder (<a href="https://github.com/boykopovar/AnyPS5/pull/28223"><code>#28223</code></a>)<br><strong>-67.0% to -67.5% peak RSS</strong> (<code>164.9&nbsp;→&nbsp;54.4&nbsp;MiB</code>)</td>
+      <td>36/36 CTests + 472k-vector oracle<br>exact byte output · <code>p=0.0000</code></td>
+      <td><a href="https://github.com/boykopovar/AnyPS5/pull/28125"><code>#28125</code></a> · <a href="https://github.com/boykopovar/AnyPS5/pull/28223"><code>#28223</code></a></td>
     </tr>
     <tr>
       <td><a href="docs/showcases/rich.md"><strong>Textualize/rich</strong></a><br><sub>Python · 57k+ stars · <code>cProfile</code></sub></td>
@@ -247,10 +256,10 @@ Running `oa report --format svg --theme dark` on a multi-step session (such as `
 
 ## GitHub Action
 
-Drop `uses: alexander-src/oa@v0.8.0` into any workflow to gate pull requests against their base branch on statistically verified speedups, peak RSS, and output SHA-256 equivalence (posts results to `$GITHUB_STEP_SUMMARY` and fails on regression or output mismatch):
+Drop `uses: alexander-src/oa@v0.9.0` into any workflow to gate pull requests against their base branch on statistically verified speedups, peak RSS, and output SHA-256 equivalence (posts results to `$GITHUB_STEP_SUMMARY` and fails on regression or output mismatch):
 
 ```yaml
-- uses: alexander-src/oa@v0.8.0
+- uses: alexander-src/oa@v0.9.0
   with:
     mode: git-compare
     base-ref: ${{ github.event.pull_request.base.sha }}

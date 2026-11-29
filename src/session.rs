@@ -12,6 +12,7 @@ use crate::git;
 use crate::guard::{
     self, EquivalencePolicy, EquivalenceResult, FileLocks, OutputSnapshot, TamperViolation,
 };
+use crate::heaptrack::{self, HeapDiff};
 use crate::profiler::{self, ProfileDiff, ProfileReport};
 use crate::runner::{self, HostInfo};
 use crate::stats::{self, BenchVerdict, ComparisonStats, SampleSummary};
@@ -1816,6 +1817,7 @@ pub struct CompareParams {
     pub alpha: f64,
     pub pin_core: Option<usize>,
     pub check_output: bool,
+    pub heap_track: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1836,6 +1838,7 @@ pub struct CompareGitParams {
     pub alpha: f64,
     pub pin_core: Option<usize>,
     pub check_output: bool,
+    pub heap_track: bool,
 }
 
 /// Parses a `KEY=VAL` environment variable specification.
@@ -1873,6 +1876,8 @@ pub struct CompareResult {
     pub secondary_stats: Option<ComparisonStats>,
     pub peak_rss_a_kb: Option<u64>,
     pub peak_rss_b_kb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heap_diff: Option<HeapDiff>,
     pub stdout_sha256_a: String,
     pub stdout_sha256_b: String,
     pub outputs_identical: bool,
@@ -1948,6 +1953,7 @@ fn run_interleaved_compare(
     alpha: f64,
     pin_core: Option<usize>,
     check_output: bool,
+    heap_track: bool,
 ) -> Result<CompareResult, String> {
     let pairs = pairs.max(3);
     let require_rss = metric == MetricTarget::Rss
@@ -2096,9 +2102,28 @@ fn run_interleaved_compare(
         max_rss_regression,
         max_wall_regression,
     )?;
-    let warnings = collect_noise_warnings(&cmp, metric);
+    let mut warnings = collect_noise_warnings(&cmp, metric);
     let peak_rss_a_kb = median_u64(&rss_a_samples);
     let peak_rss_b_kb = median_u64(&rss_b_samples);
+
+    let heap_diff = if heap_track {
+        match (
+            heaptrack::run_native_heaptrack_with_env(exec_a, dir_a, 24, env_vars),
+            heaptrack::run_native_heaptrack_with_env(exec_b, dir_b, 24, env_vars),
+        ) {
+            (Ok(ht_a), Ok(ht_b)) => Some(heaptrack::diff_heap_summaries(&ht_a, &ht_b, 10)),
+            (Err(e), _) => {
+                warnings.push(format!("--heap-track skipped for A: {e}"));
+                None
+            }
+            (_, Err(e)) => {
+                warnings.push(format!("--heap-track skipped for B: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     Ok(CompareResult {
         cmd_a: label_a,
@@ -2111,6 +2136,7 @@ fn run_interleaved_compare(
         secondary_stats,
         peak_rss_a_kb,
         peak_rss_b_kb,
+        heap_diff,
         stdout_sha256_a: sha_a,
         stdout_sha256_b: sha_b,
         outputs_identical,
@@ -2143,6 +2169,7 @@ pub fn compare_commands(params: CompareParams) -> Result<CompareResult, String> 
         params.alpha,
         params.pin_core,
         params.check_output,
+        params.heap_track,
     )
 }
 
@@ -2215,6 +2242,7 @@ pub fn compare_git_revs(params: CompareGitParams) -> Result<CompareResult, Strin
         params.alpha,
         params.pin_core,
         params.check_output,
+        params.heap_track,
     )
 }
 
@@ -2250,7 +2278,7 @@ pub fn render_compare_markdown(res: &CompareResult) -> String {
             format!("Cmd A: `{}`\nCmd B: `{}`\n\n", res.cmd_a, res.cmd_b),
         )
     };
-    format!(
+    let mut out = format!(
         "### oa compare (`{:?}`)\n\n\
          {context_line}\
          | Metric | {col_a} | {col_b} | Result |\n\
@@ -2273,7 +2301,36 @@ pub fn render_compare_markdown(res: &CompareResult) -> String {
         eq_status,
         res.stats.baseline.count,
         res.stats.mann_whitney_p,
-    )
+    );
+    if let Some(ref hd) = res.heap_diff {
+        out.push_str(&format!(
+            "\n#### Peak-Live Heap Diff (`--heap-track`)\n\n\
+             Peak live: {:.1} KiB -> {:.1} KiB ({:+.1}%) | Total churn: {:.1} KiB -> {:.1} KiB ({:+.1}%)\n",
+            hd.before_peak_live_kb,
+            hd.after_peak_live_kb,
+            hd.peak_live_delta_pct,
+            hd.before_total_alloc_kb,
+            hd.after_total_alloc_kb,
+            hd.total_alloc_delta_pct,
+        ));
+        if !hd.sites.is_empty() {
+            out.push_str(
+                "\n| Allocation Site | Before (KiB) | After (KiB) | Delta |\n\
+                 | --- | ---: | ---: | ---: |\n",
+            );
+            for s in hd.sites.iter().take(8) {
+                out.push_str(&format!(
+                    "| `{}` | {:.1} | {:.1} | {:+.1} KiB ({:+.1}%) |\n",
+                    s.site.replace('|', "\\|"),
+                    s.before_kb,
+                    s.after_kb,
+                    s.delta_kb,
+                    s.delta_pct
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// Formats raw interleaved pair samples from `oa compare` as RFC 4180 CSV.

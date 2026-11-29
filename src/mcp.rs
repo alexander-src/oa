@@ -219,7 +219,8 @@ fn tool_schemas() -> Value {
                     "min_speedup": { "type": "number" },
                     "alpha": { "type": "number" },
                     "pin_core": { "type": "integer" },
-                    "check_output": { "type": "boolean", "description": "Fail if stdout SHA-256 differs between A and B." }
+                    "check_output": { "type": "boolean", "description": "Fail if stdout SHA-256 differs between A and B." },
+                    "heap_track": { "type": "boolean", "description": "Linux: capture native LD_PRELOAD peak-live heap diff across A and B." }
                 }
             }
         },
@@ -480,6 +481,10 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 .get("check_output")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let heap_track = args
+                .get("heap_track")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let env_vars: Vec<(String, String)> = args
                 .get("env")
                 .and_then(|v| v.as_object())
@@ -513,6 +518,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                     alpha,
                     pin_core,
                     check_output,
+                    heap_track,
                 })?
             } else {
                 let cmd_a = str_arg(args, "cmd_a")
@@ -533,6 +539,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                     alpha,
                     pin_core,
                     check_output,
+                    heap_track,
                 })?
             };
             serde_json::to_string_pretty(&res).map_err(|e| e.to_string())

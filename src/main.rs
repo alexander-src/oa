@@ -20,7 +20,7 @@ use oa::session::{
 };
 use oa::setup;
 use oa::stats::BenchVerdict;
-use oa::svg::{render_compare_svg, SvgTheme};
+use oa::svg::{render_compare_svg, render_heap_diff_svg, render_profile_diff_svg, SvgTheme};
 
 const HELP: &str = "\
 oa - Optimize Anything: cross-language profiling, equivalence-gated benchmarking, and MCP harness
@@ -57,7 +57,7 @@ fn print_subcommand_help(cmd: &str) {
             "USAGE:\n  oa init --bench <CMD> [OPTIONS]\n\nOPTIONS:\n  --bench <CMD>                  Benchmark command to optimize (required)\n  --test <CMD>                   Test suite command required before keeping changes\n  --build <CMD>                  Build command run before profiling/evaluating\n  --profile-cmd <CMD>            Optional command for profiling (defaults to --bench)\n  --metric <wall|rss|pareto>     Primary metric: wall (ms, default), rss (KiB), or pareto (joint wall+RSS)\n  --max-rss-regression <RATIO>   Reject if peak RSS exceeds RATIO x reference (e.g. 1.05 = +5%)\n  --max-wall-regression <RATIO>  Reject if wall time exceeds RATIO x reference (e.g. 1.05 = +5%)\n  --output-file <PATH>           Output file path whose SHA-256 must match baseline (repeatable)\n  --lock <PATH>                  Extra file locked by Cheat Guard (repeatable)\n  --no-auto-lock                 Disable automatic locking of tracked test/bench files\n  --ignore-line <SUBSTR>         Ignore lines containing substring during equivalence check (repeatable)\n  --oracle <CMD>                 External oracle command used instead of SHA-256 equivalence\n  --min-speedup <RATIO>          Minimum 95% CI lower bound to accept (default 1.03)\n  --alpha <P>                    Mann-Whitney U alpha threshold (default 0.01)\n  --warmup <N>                   Warmup runs/pairs (default 2)\n  --pairs <N>                    Interleaved A/B pairs (default 10)\n  --pin-core <ID>                Pin benchmark runs to Linux CPU core via taskset\n  --allow-dirty                  Allow starting on a dirty working tree\n  --path <DIR>                   Target repository directory\n  --json                         Emit raw JSON output"
         ),
         "profile" => println!(
-            "USAGE:\n  oa profile [OPTIONS]\n\nOPTIONS:\n  --cmd <CMD>                                                Standalone command to profile (no oa init needed)\n  --mode <auto|python|node|go|perf|sample|native|heaptrack>  Profiler backend (default auto)\n  --heap-track                                               Linux: attach native LD_PRELOAD peak-live heap interposer\n  --top <N>                                                  Max hotspots (default 10)\n  --diff-from <baseline|best>                                Compare hotspot self-time against baseline or best\n  --skip-build                                               Skip build_cmd before profiling\n  --path <DIR>                                               Target repository directory\n  --json                                                     Emit raw JSON output"
+            "USAGE:\n  oa profile [CMD] [OPTIONS]\n\nOPTIONS:\n  --cmd <CMD>                                                Standalone command to profile (or pass CMD positionally)\n  --mode <auto|python|node|go|perf|sample|native|heaptrack>  Profiler backend (default auto)\n  --heap-track                                               Linux: attach native LD_PRELOAD peak-live heap interposer\n  --top <N>                                                  Max hotspots (default 10)\n  --diff-from <baseline|best>                                Compare hotspot self-time against baseline or best\n  --svg <FILE>                                               Write diverging hotspot diff SVG (with --diff-from)\n  --theme <dark|light>                                       SVG color theme (default dark)\n  --skip-build                                               Skip build_cmd before profiling\n  --path <DIR>                                               Target repository directory\n  --json                                                     Emit raw JSON output"
         ),
         "evaluate" | "bench" => println!(
             "USAGE:\n  oa evaluate [OPTIONS]\n\nOPTIONS:\n  --against <best|baseline>      Reference worktree to interleave against (default best)\n  --metric <wall|rss|pareto>     Override metric (wall, rss, or pareto)\n  --max-rss-regression <RATIO>   Reject if peak RSS exceeds RATIO x reference (e.g. 1.05)\n  --max-wall-regression <RATIO>  Reject if wall time exceeds RATIO x reference (e.g. 1.05)\n  --pairs <N>                    Override interleaved A/B pairs\n  --warmup <N>                   Override warmup pairs\n  --min-speedup <RATIO>          Override min speedup threshold\n  --alpha <P>                    Override Mann-Whitney alpha\n  --path <DIR>                   Target repository directory\n  --json                         Emit raw JSON output"
@@ -93,7 +93,7 @@ fn print_subcommand_help(cmd: &str) {
             "USAGE:\n  oa status [--path <DIR>] [--json]"
         ),
         "compare" => println!(
-            "USAGE:\n  oa compare <CMD_A> <CMD_B> [OPTIONS]\n  oa compare --git <REV_A>[..<REV_B>] --bench <CMD> [OPTIONS]\n\nOPTIONS:\n  --git <REV[..REV2]>    Compare git revision vs working tree (or REV1..REV2 in detached worktrees)\n  --bench <CMD>          Benchmark command to run in each revision (required with --git)\n  --build <CMD>          Optional build command run once per worktree before timing\n  --copy <PATH>          Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>        Set environment variable for build and benchmark runs (repeatable)\n  --metric <wall|rss>    Metric to compare: wall (ms, default) or rss (peak KiB)\n  --pairs <N>            Interleaved A/B pairs (default 10)\n  --warmup <N>           Warmup pairs (default 2)\n  --min-speedup <RATIO>  Minimum 95% CI lower bound (default 1.03)\n  --alpha <P>            Mann-Whitney U alpha (default 0.01)\n  --pin-core <ID>        Pin runs to Linux CPU core via taskset\n  --check-output         Fail if stdout SHA-256 differs between A and B\n  --fail-on-regression   Exit non-zero (code 2) if verdict is Slower\n  --markdown             Emit a paste-ready GitHub Markdown comparison table\n  --svg <FILE>           Write a dark/light SVG comparison chart to FILE\n  --theme <dark|light>   SVG chart theme when --svg is set (default dark)\n  --csv <FILE>           Write raw interleaved pair samples as CSV to FILE\n  --path <DIR>           Working directory or git repository path\n  --json                 Emit raw JSON output"
+            "USAGE:\n  oa compare <CMD_A> <CMD_B> [OPTIONS]\n  oa compare --git <REV_A>[..<REV_B>] --bench <CMD> [OPTIONS]\n\nOPTIONS:\n  --git <REV[..REV2]>    Compare git revision vs working tree (or REV1..REV2 in detached worktrees)\n  --bench <CMD>          Benchmark command to run in each revision (required with --git)\n  --build <CMD>          Optional build command run once per worktree before timing\n  --copy <PATH>          Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>        Set environment variable for build and benchmark runs (repeatable)\n  --metric <wall|rss|pareto> Metric to compare: wall (ms, default), rss (peak KiB), or pareto\n  --max-rss-regression <R>   Reject if peak RSS exceeds R x reference\n  --max-wall-regression <R>  Reject if wall time exceeds R x reference\n  --pairs <N>            Interleaved A/B pairs (default 10)\n  --warmup <N>           Warmup pairs (default 2)\n  --min-speedup <RATIO>  Minimum 95% CI lower bound (default 1.03)\n  --alpha <P>            Mann-Whitney U alpha (default 0.01)\n  --pin-core <ID>        Pin runs to Linux CPU core via taskset\n  --check-output         Fail if stdout SHA-256 differs between A and B\n  --heap-track           Linux: capture native peak-live heap diff across A and B\n  --fail-on-regression   Exit non-zero (code 2) if verdict is Slower\n  --markdown             Emit a paste-ready GitHub Markdown comparison table\n  --svg <FILE>           Write a dark/light SVG comparison chart to FILE\n  --diff-svg <FILE>      Write a diverging peak-live heap diff SVG to FILE (requires --heap-track)\n  --theme <dark|light>   SVG chart theme when --svg / --diff-svg is set (default dark)\n  --csv <FILE>           Write raw interleaved pair samples as CSV to FILE\n  --path <DIR>           Working directory or git repository path\n  --json                 Emit raw JSON output"
         ),
         "demo" => println!(
             "USAGE:\n  oa demo [--json]\n\nRuns a self-contained 4-second demo in a temporary git repository and cleans up on exit."
@@ -319,6 +319,8 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut mode = None;
             let mut top_k = None;
             let mut diff_from = None;
+            let mut svg_path = None;
+            let mut theme = SvgTheme::Dark;
             let mut skip_build = false;
             let mut heap_track = false;
             let mut path = None;
@@ -337,11 +339,27 @@ fn run_cli() -> Result<ExitCode, String> {
                         );
                     }
                     "--diff-from" => diff_from = Some(next_val(rest, &mut i, "--diff-from")?),
+                    "--svg" => svg_path = Some(next_val(rest, &mut i, "--svg")?),
+                    "--theme" => {
+                        let v = next_val(rest, &mut i, "--theme")?;
+                        theme = SvgTheme::parse_str(&v)?;
+                    }
                     "--skip-build" => skip_build = true,
                     "--heap-track" => heap_track = true,
                     "--path" => path = Some(next_val(rest, &mut i, "--path")?),
                     "--json" => as_json = true,
-                    other => return Err(format!("unknown option '{other}' for profile")),
+                    "--" => {
+                        let tail = rest[i + 1..].join(" ");
+                        if !tail.trim().is_empty() {
+                            cmd_override = Some(tail);
+                        }
+                        break;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown option '{other}' for profile"));
+                    }
+                    pos if cmd_override.is_none() => cmd_override = Some(pos.to_string()),
+                    other => return Err(format!("unexpected argument '{other}' for profile")),
                 }
                 i += 1;
             }
@@ -355,6 +373,18 @@ fn run_cli() -> Result<ExitCode, String> {
                 skip_build,
                 heap_track,
             })?;
+            if let Some(ref file) = svg_path {
+                if let Some(ref diff) = res.diff {
+                    let svg = render_profile_diff_svg(diff, "CPU Hotspot Diff", theme);
+                    fs::write(file, &svg).map_err(|e| {
+                        format!("failed to write profile diff SVG to '{file}': {e}")
+                    })?;
+                } else {
+                    return Err(
+                        "--svg on `oa profile` requires --diff-from <baseline|best>".to_string()
+                    );
+                }
+            }
             if as_json {
                 println!(
                     "{}",
@@ -939,6 +969,8 @@ fn run_cli() -> Result<ExitCode, String> {
         }
         "compare" => {
             let mut positional = Vec::new();
+            let mut cmd_a_flag = None;
+            let mut cmd_b_flag = None;
             let mut git_spec = None;
             let mut bench_cmd = None;
             let mut build_cmd = None;
@@ -953,9 +985,11 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut alpha = 0.01;
             let mut pin_core = None;
             let mut check_output = false;
+            let mut heap_track = false;
             let mut fail_on_regression = false;
             let mut as_markdown = false;
             let mut svg_path = None;
+            let mut diff_svg_path = None;
             let mut theme = SvgTheme::Dark;
             let mut csv_path = None;
             let mut path = None;
@@ -964,6 +998,12 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
+                    "-a" | "--a" | "--cmd-a" => {
+                        cmd_a_flag = Some(next_val(rest, &mut i, "--cmd-a")?)
+                    }
+                    "-b" | "--b" | "--cmd-b" => {
+                        cmd_b_flag = Some(next_val(rest, &mut i, "--cmd-b")?)
+                    }
                     "--git" => git_spec = Some(next_val(rest, &mut i, "--git")?),
                     "--bench" => bench_cmd = Some(next_val(rest, &mut i, "--bench")?),
                     "--build" => build_cmd = Some(next_val(rest, &mut i, "--build")?),
@@ -1022,9 +1062,11 @@ fn run_cli() -> Result<ExitCode, String> {
                         );
                     }
                     "--check-output" => check_output = true,
+                    "--heap-track" => heap_track = true,
                     "--fail-on-regression" => fail_on_regression = true,
                     "--markdown" | "--md" => as_markdown = true,
                     "--svg" => svg_path = Some(next_val(rest, &mut i, "--svg")?),
+                    "--diff-svg" => diff_svg_path = Some(next_val(rest, &mut i, "--diff-svg")?),
                     "--theme" => {
                         let v = next_val(rest, &mut i, "--theme")?;
                         theme = SvgTheme::parse_str(&v)?;
@@ -1038,6 +1080,9 @@ fn run_cli() -> Result<ExitCode, String> {
                     pos => positional.push(pos.to_string()),
                 }
                 i += 1;
+            }
+            if diff_svg_path.is_some() {
+                heap_track = true;
             }
 
             let res = if let Some(spec) = git_spec {
@@ -1079,18 +1124,25 @@ fn run_cli() -> Result<ExitCode, String> {
                     alpha,
                     pin_core,
                     check_output,
+                    heap_track,
                 })?
             } else {
-                if positional.len() != 2 {
-                    return Err(
-                        "compare requires two commands (oa compare <CMD_A> <CMD_B>) or --git <REV> --bench <CMD>"
-                            .to_string(),
-                    );
-                }
+                let (cmd_a, cmd_b) = match (cmd_a_flag, cmd_b_flag) {
+                    (Some(a), Some(b)) => (a, b),
+                    (None, None) if positional.len() == 2 => {
+                        (positional[0].clone(), positional[1].clone())
+                    }
+                    _ => {
+                        return Err(
+                            "compare requires two commands (oa compare <CMD_A> <CMD_B>) or --git <REV> --bench <CMD>"
+                                .to_string(),
+                        );
+                    }
+                };
                 compare_commands(CompareParams {
                     path,
-                    cmd_a: positional[0].clone(),
-                    cmd_b: positional[1].clone(),
+                    cmd_a,
+                    cmd_b,
                     env_vars,
                     metric,
                     max_rss_regression,
@@ -1101,6 +1153,7 @@ fn run_cli() -> Result<ExitCode, String> {
                     alpha,
                     pin_core,
                     check_output,
+                    heap_track,
                 })?
             };
 
@@ -1108,6 +1161,13 @@ fn run_cli() -> Result<ExitCode, String> {
                 let svg = render_compare_svg(&res, theme);
                 fs::write(file, &svg)
                     .map_err(|e| format!("failed to write SVG chart to '{file}': {e}"))?;
+            }
+            if let Some(ref file) = diff_svg_path {
+                if let Some(ref hd) = res.heap_diff {
+                    let svg = render_heap_diff_svg(&res, hd, theme);
+                    fs::write(file, &svg)
+                        .map_err(|e| format!("failed to write heap diff SVG to '{file}': {e}"))?;
+                }
             }
             if let Some(ref file) = csv_path {
                 let csv = render_compare_csv(&res);
@@ -1165,6 +1225,23 @@ fn run_cli() -> Result<ExitCode, String> {
                     };
                     println!("PeakRSS : {ra} KiB -> {rb} KiB ({pct:+.1}%)");
                 }
+                if let Some(ref hd) = res.heap_diff {
+                    println!(
+                        "PeakLive: {:.1} KiB -> {:.1} KiB ({:+.1}%) | Churn: {:.1} KiB -> {:.1} KiB ({:+.1}%)",
+                        hd.before_peak_live_kb,
+                        hd.after_peak_live_kb,
+                        hd.peak_live_delta_pct,
+                        hd.before_total_alloc_kb,
+                        hd.after_total_alloc_kb,
+                        hd.total_alloc_delta_pct,
+                    );
+                    for s in hd.sites.iter().take(6) {
+                        println!(
+                            "  {:>+9.1} KiB ({:>+6.1}%)  {}  ({:.1} -> {:.1} KiB)",
+                            s.delta_kb, s.delta_pct, s.site, s.before_kb, s.after_kb
+                        );
+                    }
+                }
                 println!(
                     "Output  : {} (A={}.. B={}..)",
                     if res.outputs_identical {
@@ -1177,6 +1254,11 @@ fn run_cli() -> Result<ExitCode, String> {
                 );
                 if let Some(ref file) = svg_path {
                     println!("SVG     : {file}");
+                }
+                if let Some(ref file) = diff_svg_path {
+                    if res.heap_diff.is_some() {
+                        println!("DiffSVG : {file}");
+                    }
                 }
                 if let Some(ref file) = csv_path {
                     println!("CSV     : {file}");

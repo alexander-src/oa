@@ -1,0 +1,39 @@
+# OA Benchmarks (Verified Real-World Runs)
+
+Every row below comes from balanced interleaved A/B runs (`oa compare --check-output` or `oa verify`) on real upstream repositories. Each entry lists exact wall-time medians, 95% bootstrap confidence intervals, Mann-Whitney U p-values, Peak RSS changes, and SHA-256 output verification.
+
+## Upstream pull requests
+
+| Repository | Language | Workload | Wall (median) | Speedup (95% CI) | Peak RSS | Equivalence & Tests | Link |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `jqlang/jq` | C (`-O2`) | Array subtraction (`-`) on numbers, strings, objects | 535.6 -> 4.3 ms (numbers) | **124.36x** (numbers), **69.76x** (strings), **25.29x** (objects), `p = 0.0000` | -0.8% | 9/9 test suites, ASan/LSan/UBSan clean, identical SHA-256 | [PR #3768](https://github.com/jqlang/jq/pull/3768) |
+| `boykopovar/AnyPS5` | C++20 | Relinker `Amd64OnlyInstructionMatcher` stream rewrite | 617.3 -> 122.6 ms | **3.26x to 5.03x**, `p = 0.0000` | 164.9 -> 54.4 MiB (**-67.0% to -67.5%**) | 36/36 CTests + conventions, 2 approvals, identical byte output | [PR #28125](https://github.com/boykopovar/AnyPS5/pull/28125) |
+| `boykopovar/AnyPS5` | C++20 | `X64InstructionDecoder` over 3.9 MiB `.text` (~9M insns) | 109.66 -> 63.87 ms (`DecodeInstruction`), 80.12 -> 56.03 ms (`Decode`) | **1.70x** `[1.68x, 1.72x]` / **1.43x** `[1.42x, 1.45x]`, `p = 0.0000` | -0.3% to +1.3% | 8/8 CTests, 472,032-vector differential oracle (0 mismatches), identical SHA-256 | [PR #28223](https://github.com/boykopovar/AnyPS5/pull/28223) |
+| `bootandy/dust` | Rust | Walking `/usr/share` (205,521 files, 8,532 dirs) across 6 modes | 42.46 -> 27.51 ms (default), 48.84 -> 23.30 ms (`-D`), 204.33 -> 87.42 ms (`-t`) | **1.56x** (default), **2.10x** (`-D`), **2.33x** (`-t`), `p = 0.0000` | 67.2 -> 29.1 MiB (**-56.6%** default), 60.2 -> 16.5 MiB (**-72.6%** `-D`) | 90/90 cargo tests, identical SHA-256 across 16 CLI flag combinations | [PR #664](https://github.com/bootandy/dust/pull/664) |
+| `Python-Markdown/markdown` | Python | Pure `convert()` + CLI on large Markdown docs | 497.3 -> 258.8 ms (`convert`), 138.4 -> 90.3 ms (CLI) | **1.92x** (`convert`), **1.53x** (CLI) | unchanged | 1,230/1,230 unittest pass, identical HTML SHA-256 | [Showcase](docs/showcases/python-markdown.md) |
+
+## Local reproducible showcases
+
+Full session ledgers, profile diffs, rejected dead ends, and apply-ready `.patch` files live under [`docs/showcases/`](docs/showcases/):
+
+| Repository | Language | Workload | Wall (median) | Speedup | Peak RSS | Notes | Ledger & Patch |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `Textualize/rich` | Python | Table render + CLI | 1047.8 -> 283.6 ms | **3.69x** (Table), **2.49x** (CLI), `p = 0.0000` | **-20.3%** | 954/954 pytest pass, exact ANSI SHA-256 | [rich.md](docs/showcases/rich.md) |
+| `Keats/tera` | Rust | Template suite + HTML escape | 130.5 -> 43.9 ms | **2.98x** suite (5.27x table, 3.54x escape), `p = 0.0000` | -72.4% insns | 99/99 cargo tests, caught 1 regression (`0.92x`) | [tera.md](docs/showcases/tera.md) |
+| `DaveGamble/cJSON` | C (`-O3`) | Parse + print loop | 104.2 -> 55.6 ms | **1.89x**, `p = 0.0000` | -39.7% insns, -55.7% br-miss | 19/19 CTest pass (`-Werror`), 180 locked files | [cjson.md](docs/showcases/cjson.md) |
+| `nodeca/js-yaml` | TypeScript / Node | `yaml.load` 6.9 MB + CLI | 78.3 -> 44.2 ms | **1.77x** (`load`), **1.37x** (CLI) | **-32.8%** (-58.5 MiB) | 1,633 tests pass, rejected 1 noise edit (`p = 0.0404`) | [js-yaml.md](docs/showcases/js-yaml.md) |
+| `brave/adblock-rust` | Rust | 134k filter rule matching | 142.7 -> 136.1 ms | **1.05x**, `p = 0.0002` | 3.05 IPC | 246/246 cargo tests, blocked 2 regressions + 2 noise | [adblock-rust.md](docs/showcases/adblock-rust.md) |
+| `examples/ram_aggregator` | Python | Bundled `--metric rss` walkthrough | 1.29x faster | **8.34x less Peak RSS**, `p = 0.0002` | 160.0 -> 19.2 MiB (**-88.0%**) | Exact SHA-256 (`6f5b1b2e`) | [ram-aggregator.md](docs/showcases/ram-aggregator.md) |
+
+## Reproducing any comparison locally
+
+Compare any two binaries or git revisions with interleaved A/B pairs, stdout SHA-256 equivalence, Peak RSS, live Linux peak-heap diff (`--heap-track`), and diverging SVG charts:
+
+```bash
+# Compare a branch against main with live peak-live heap diff and SVG charts
+oa compare --git main \
+  --build "cargo build --release" \
+  --bench "./target/release/my_cli input.dat" \
+  --pairs 15 --check-output --heap-track \
+  --markdown --svg pareto.svg --diff-svg heap-diff.svg
+```

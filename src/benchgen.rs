@@ -73,6 +73,86 @@ fn detect_python_package(root: &Path) -> Option<String> {
     None
 }
 
+fn detect_go_benchmarks(root: &Path) -> bool {
+    let mut stack = vec![root.to_path_buf()];
+    let mut checked = 0usize;
+    while let Some(dir) = stack.pop() {
+        if checked >= 200 {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if name_s.starts_with('.') || matches!(name_s.as_ref(), "vendor" | "node_modules") {
+                continue;
+            }
+            if p.is_dir() {
+                stack.push(p);
+            } else if name_s.ends_with("_test.go") {
+                checked += 1;
+                if let Ok(raw) = fs::read_to_string(&p) {
+                    if raw.contains("func Benchmark") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn detect_cpp_strategy(
+    root: &Path,
+    suggested_test: Option<&str>,
+) -> (String, Option<String>, String, String) {
+    if root.join("CMakeLists.txt").is_file() {
+        let cmd = suggested_test
+            .map(str::to_string)
+            .unwrap_or_else(|| "ctest --test-dir build --output-on-failure".to_string());
+        return (
+            "cpp:cmake-ctest".to_string(),
+            None,
+            cmd,
+            "CMake project detected: using CTest as starting workload; pass --bench for a specific release binary + input corpus.".to_string(),
+        );
+    }
+    if root.join("meson.build").is_file() {
+        let cmd = suggested_test
+            .map(str::to_string)
+            .unwrap_or_else(|| "meson test -C builddir".to_string());
+        return (
+            "cpp:meson-test".to_string(),
+            None,
+            cmd,
+            "Meson project detected: using meson test as starting workload; swap --bench for a targeted binary + corpus.".to_string(),
+        );
+    }
+    if root.join("Makefile").is_file() || root.join("GNUmakefile").is_file() {
+        let cmd = suggested_test
+            .map(str::to_string)
+            .unwrap_or_else(|| "make test".to_string());
+        return (
+            "cpp:make-test".to_string(),
+            None,
+            cmd,
+            "Makefile project detected: using `make test` as starting workload; swap --bench for a targeted binary + corpus.".to_string(),
+        );
+    }
+    let cmd = suggested_test
+        .map(str::to_string)
+        .unwrap_or_else(|| "ctest --test-dir build --output-on-failure".to_string());
+    (
+        "cpp:ctest".to_string(),
+        None,
+        cmd,
+        "C/C++ repo: using CTest suite as starting workload; swap --bench for a specific binary + input file for targeted profiling.".to_string(),
+    )
+}
+
 fn detect_rust_bin_name(root: &Path) -> Option<String> {
     let raw = fs::read_to_string(root.join("Cargo.toml")).ok()?;
     raw.lines().find_map(|line| {
@@ -342,21 +422,34 @@ pub fn generate_benchmark(params: BenchGenParams) -> Result<BenchGenReport, Stri
                 format!("node {rel}"),
             )
         }
-        "go" => (
-            "go:test-bench".to_string(),
-            None,
-            "go test -count=1 ./...".to_string(),
-        ),
-        "cpp" => {
-            let cmd = disc
-                .suggested_test_cmd
-                .clone()
-                .unwrap_or_else(|| "ctest --test-dir build --output-on-failure".to_string());
-            notes.push(
-                "C/C++ repo: using CTest suite as starting workload; swap --bench for a specific binary + input file for targeted profiling."
-                    .to_string(),
-            );
-            ("cpp:ctest".to_string(), None, cmd)
+        "go" => {
+            if detect_go_benchmarks(&root) {
+                notes.push(
+                    "Detected Go Benchmark* functions: running `go test -run=^$ -bench=. -benchmem -count=1 ./...`."
+                        .to_string(),
+                );
+                (
+                    "go:benchmark".to_string(),
+                    None,
+                    "go test -run=^$ -bench=. -benchmem -count=1 ./...".to_string(),
+                )
+            } else {
+                notes.push(
+                    "No Go Benchmark* functions found: using `go test -count=1 ./...` (add a Benchmark* function for tighter inner-loop profiling)."
+                        .to_string(),
+                );
+                (
+                    "go:test".to_string(),
+                    None,
+                    "go test -count=1 ./...".to_string(),
+                )
+            }
+        }
+        "cpp" | "c" => {
+            let (strat, rel, cmd, note) =
+                detect_cpp_strategy(&root, disc.suggested_test_cmd.as_deref());
+            notes.push(note);
+            (strat, rel, cmd)
         }
         _ => {
             return Err(
@@ -462,5 +555,79 @@ mod tests {
         assert!(rep.deterministic);
         assert!(rep.stdout_sha256.is_some());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generates_go_benchmark_and_cpp_cmake_and_rust_corpus_strategies() {
+        let pid = std::process::id();
+
+        let go_dir = std::env::temp_dir().join(format!("oa_benchgen_go_{pid}"));
+        let _ = fs::remove_dir_all(&go_dir);
+        fs::create_dir_all(&go_dir).unwrap();
+        fs::write(
+            go_dir.join("go.mod"),
+            "module example.com/demo\n\ngo 1.22\n",
+        )
+        .unwrap();
+        fs::write(
+            go_dir.join("parse_test.go"),
+            "package demo\nimport \"testing\"\nfunc BenchmarkParse(b *testing.B) {}\n",
+        )
+        .unwrap();
+        let go_rep = generate_benchmark(BenchGenParams {
+            path: Some(go_dir.to_string_lossy().to_string()),
+            target_ms: Some(100),
+            out_path: None,
+            force: true,
+            skip_verify: true,
+        })
+        .expect("go benchgen succeeds");
+        assert_eq!(go_rep.language, "go");
+        assert_eq!(go_rep.strategy, "go:benchmark");
+        assert!(go_rep.bench_cmd.contains("-bench=."));
+        let _ = fs::remove_dir_all(&go_dir);
+
+        let cpp_dir = std::env::temp_dir().join(format!("oa_benchgen_cpp_{pid}"));
+        let _ = fs::remove_dir_all(&cpp_dir);
+        fs::create_dir_all(&cpp_dir).unwrap();
+        fs::write(
+            cpp_dir.join("CMakeLists.txt"),
+            "cmake_minimum_required(VERSION 3.16)\nproject(demo)\n",
+        )
+        .unwrap();
+        let cpp_rep = generate_benchmark(BenchGenParams {
+            path: Some(cpp_dir.to_string_lossy().to_string()),
+            target_ms: Some(100),
+            out_path: None,
+            force: true,
+            skip_verify: true,
+        })
+        .expect("cpp benchgen succeeds");
+        assert_eq!(cpp_rep.strategy, "cpp:cmake-ctest");
+        assert!(cpp_rep.bench_cmd.contains("ctest"));
+        let _ = fs::remove_dir_all(&cpp_dir);
+
+        let rust_dir = std::env::temp_dir().join(format!("oa_benchgen_rust_{pid}"));
+        let _ = fs::remove_dir_all(&rust_dir);
+        fs::create_dir_all(rust_dir.join("src")).unwrap();
+        fs::write(
+            rust_dir.join("Cargo.toml"),
+            "[package]\nname = \"fasttool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(rust_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let rust_rep = generate_benchmark(BenchGenParams {
+            path: Some(rust_dir.to_string_lossy().to_string()),
+            target_ms: Some(100),
+            out_path: None,
+            force: true,
+            skip_verify: true,
+        })
+        .expect("rust benchgen succeeds");
+        assert_eq!(rust_rep.language, "rust");
+        assert_eq!(rust_rep.strategy, "rust:release-binary-corpus");
+        assert!(rust_rep.bench_cmd.contains("fasttool"));
+        assert!(rust_dir.join(".oa/bench_input.txt").is_file());
+        let _ = fs::remove_dir_all(&rust_dir);
     }
 }
