@@ -57,11 +57,7 @@ fn resolve_root(path: Option<&str>) -> Result<PathBuf, String> {
 }
 
 fn short_sha(sha: &str) -> &str {
-    if sha.len() >= 10 {
-        &sha[..10]
-    } else {
-        sha
-    }
+    guard::hash_prefix(sha, 10)
 }
 
 fn snippet_output(bytes: &[u8], max_chars: usize) -> String {
@@ -637,11 +633,18 @@ pub fn init_session(params: InitParams) -> Result<InitReport, String> {
         None
     };
 
+    let output_files: Vec<String> = params
+        .output_files
+        .iter()
+        .map(|p| guard::normalize_rel_path(p))
+        .collect();
+
     // Warmups + baseline output snapshot + baseline timing distribution.
     for _ in 0..params.warmup {
         let _ = runner::run_command(&params.bench_cmd, &root, params.pin_core, false)?;
     }
 
+    guard::clear_output_files(&root, &output_files)?;
     let snap_outcome = runner::run_command(&params.bench_cmd, &root, params.pin_core, true)?;
     if snap_outcome.exit_code != 0 {
         return Err(format!(
@@ -650,12 +653,8 @@ pub fn init_session(params: InitParams) -> Result<InitReport, String> {
             snippet_output(&snap_outcome.stderr, 300)
         ));
     }
-    let output_snapshot = guard::capture_snapshot(
-        &snap_outcome,
-        &root,
-        &params.output_files,
-        &params.equivalence,
-    )?;
+    let output_snapshot =
+        guard::capture_snapshot(&snap_outcome, &root, &output_files, &params.equivalence)?;
 
     if let EquivalencePolicy::Oracle { ref command } = params.equivalence {
         let oracle_out = runner::run_command(command, &root, None, false)?;
@@ -707,7 +706,7 @@ pub fn init_session(params: InitParams) -> Result<InitReport, String> {
         metric: params.metric,
         max_rss_regression: params.max_rss_regression,
         max_wall_regression: params.max_wall_regression,
-        output_files: params.output_files,
+        output_files,
         equivalence: params.equivalence,
         min_speedup: params.min_speedup.max(1.001),
         alpha: params.alpha.clamp(0.0001, 0.2),
@@ -954,6 +953,7 @@ pub fn evaluate_session(params: EvaluateParams) -> Result<EvalRecord, String> {
     };
 
     // 4. Behavioral equivalence gate + candidate peak RSS measurement.
+    guard::clear_output_files(&root, &config.output_files)?;
     let cand_check = runner::run_command(&config.bench_cmd, &root, config.pin_core, true)?;
     let mut candidate_peak_rss_kb = cand_check.peak_rss_kb;
     let eq = guard::verify_equivalence(
@@ -1414,7 +1414,7 @@ pub fn render_markdown_report(path: Option<&str>) -> Result<String, String> {
     ));
     md.push_str(&format!(
         "- Output equivalence SHA-256: `{}` (exit {})\n\n",
-        &baseline.output_snapshot.stdout_sha256[..16],
+        guard::hash_prefix(&baseline.output_snapshot.stdout_sha256, 16),
         baseline.output_snapshot.exit_code
     ));
 
@@ -1605,7 +1605,7 @@ pub fn render_svg_report(
         cumulative_gain: ledger.cumulative_speedup,
         rss_before_kb: baseline.peak_rss_kb,
         rss_after_kb: config.best_peak_rss_kb,
-        sha256_prefix: baseline.output_snapshot.stdout_sha256[..16].to_string(),
+        sha256_prefix: guard::hash_prefix(&baseline.output_snapshot.stdout_sha256, 16).to_string(),
         locked_files: locks.files.len(),
         kept_count: ledger.kept_count,
         reverted_count: ledger.reverted_count,
@@ -1900,17 +1900,26 @@ impl Drop for TempWorktreeGuard {
 
 fn copy_extra_files(root: &Path, dst_dir: &Path, rel_paths: &[String]) -> Result<(), String> {
     for rel in rel_paths {
-        let rel_path = Path::new(rel);
-        if rel_path.is_absolute()
-            || rel_path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
+        let raw_path = Path::new(rel);
+        let norm = guard::normalize_rel_path(rel);
+        let has_unsafe_component = raw_path.is_absolute()
+            || raw_path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+            || norm.is_empty()
+            || norm.starts_with('/')
+            || norm.split('/').any(|part| part == "..");
+        if has_unsafe_component {
             return Err(format!(
                 "--copy path '{rel}' must be relative to repository root without '..'"
             ));
         }
-        let src = root.join(rel_path);
+        let src = guard::resolve_target_path(root, &norm);
         if !src.is_file() {
             return Err(format!(
                 "--copy file '{}' not found in {}",
@@ -1918,7 +1927,7 @@ fn copy_extra_files(root: &Path, dst_dir: &Path, rel_paths: &[String]) -> Result
                 root.display()
             ));
         }
-        let dst = dst_dir.join(rel_path);
+        let dst = guard::resolve_target_path(dst_dir, &norm);
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
@@ -1993,8 +2002,8 @@ fn run_interleaved_compare(
     if check_output && !outputs_identical {
         return Err(format!(
             "stdout SHA-256 mismatch: A={}.. vs B={}..",
-            &sha_a[..16],
-            &sha_b[..16]
+            guard::hash_prefix(&sha_a, 16),
+            guard::hash_prefix(&sha_b, 16)
         ));
     }
 
@@ -2193,7 +2202,7 @@ pub fn compare_git_revs(params: CompareGitParams) -> Result<CompareResult, Strin
         let wt_b = std::env::temp_dir().join(format!("oa-cmp-{pid}-{seq}-b"));
         git::ensure_shadow_worktree(&root, &wt_b, &sha_b)?;
         copy_extra_files(&root, &wt_b, &params.copy_files)?;
-        let label = format!("{rev_b} ({})", &sha_b[..8.min(sha_b.len())]);
+        let label = format!("{rev_b} ({})", guard::hash_prefix(&sha_b, 8));
         _guard_b = Some(TempWorktreeGuard {
             root: root.clone(),
             worktree: wt_b.clone(),
@@ -2203,7 +2212,7 @@ pub fn compare_git_revs(params: CompareGitParams) -> Result<CompareResult, Strin
         (root.clone(), "working tree".to_string())
     };
 
-    let label_a = format!("{} ({})", params.git_a, &sha_a[..8.min(sha_a.len())]);
+    let label_a = format!("{} ({})", params.git_a, guard::hash_prefix(&sha_a, 8));
 
     if let Some(ref build_cmd) = params.build_cmd {
         let out_a = runner::run_command_with_env(build_cmd, &wt_a, None, false, &params.env_vars)?;
@@ -2262,12 +2271,15 @@ pub fn render_compare_markdown_with_footer(res: &CompareResult, include_footer: 
         _ => String::new(),
     };
     let eq_status = if res.outputs_identical {
-        format!("identical (`{}`)", &res.stdout_sha256_a[..16])
+        format!(
+            "identical (`{}`)",
+            guard::hash_prefix(&res.stdout_sha256_a, 16)
+        )
     } else {
         format!(
             "differs (`{}` vs `{}`)",
-            &res.stdout_sha256_a[..16],
-            &res.stdout_sha256_b[..16]
+            guard::hash_prefix(&res.stdout_sha256_a, 16),
+            guard::hash_prefix(&res.stdout_sha256_b, 16)
         )
     };
     let (col_a, col_b, context_line) = if let Some(ref bcmd) = res.bench_cmd {
@@ -2302,7 +2314,7 @@ pub fn render_compare_markdown_with_footer(res: &CompareResult, include_footer: 
         res.stats.candidate.mad_ms,
         res.stats.ci95_low,
         res.stats.ci95_high,
-        &res.stdout_sha256_a[..16],
+        guard::hash_prefix(&res.stdout_sha256_a, 16),
         eq_status,
         res.stats.baseline.count,
         res.stats.mann_whitney_p,
@@ -2452,4 +2464,65 @@ fn median_u64(vals: &[u64]) -> Option<u64> {
     let mut s = vals.to_vec();
     s.sort_unstable();
     Some(s[s.len() / 2])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_compare_markdown_handles_short_and_empty_hashes_without_panic() {
+        let stats = stats::compare_samples(&[10.0, 10.5, 10.2], &[5.0, 5.1, 4.9], 1.03, 0.05);
+        let res = CompareResult {
+            cmd_a: "cmd_a".to_string(),
+            cmd_b: "cmd_b".to_string(),
+            bench_cmd: None,
+            metric: MetricTarget::Wall,
+            verdict: stats::BenchVerdict::Faster,
+            reason: None,
+            stats,
+            secondary_stats: None,
+            peak_rss_a_kb: None,
+            peak_rss_b_kb: None,
+            heap_diff: None,
+            stdout_sha256_a: "abc".to_string(),
+            stdout_sha256_b: String::new(),
+            outputs_identical: false,
+            pair_samples: Vec::new(),
+            warnings: Vec::new(),
+        };
+
+        let md = render_compare_markdown_with_footer(&res, false);
+        assert!(md.contains("differs (`abc` vs ``)"));
+        assert!(md.contains("| Output SHA-256 | `abc` |"));
+    }
+
+    #[test]
+    fn copy_extra_files_rejects_parent_traversal_and_handles_backslash_rel_paths() {
+        let seq = COMPARE_WT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "oa_session_copy_test_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(src_dir.join("nested")).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::write(src_dir.join("nested").join("fixture.txt"), "payload").unwrap();
+
+        let err = copy_extra_files(&src_dir, &dst_dir, &[r"..\secret.txt".to_string()])
+            .expect_err("backslash parent traversal must fail");
+        assert!(err.contains("must be relative"));
+
+        copy_extra_files(&src_dir, &dst_dir, &[r".\nested\fixture.txt".to_string()])
+            .expect("backslash relative path should copy cleanly");
+        assert_eq!(
+            fs::read_to_string(dst_dir.join("nested").join("fixture.txt")).unwrap(),
+            "payload"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

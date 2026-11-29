@@ -788,7 +788,8 @@ pub fn detect_c_compiler() -> Option<&'static str> {
 fn ensure_heaptrack_so() -> Result<PathBuf, String> {
     let cc = detect_c_compiler()
         .ok_or_else(|| "no C compiler (cc/gcc/clang) found for --heap-track".to_string())?;
-    let hash = &sha256_hex(HEAPTRACK_C_SRC.as_bytes())[..12];
+    let full_hash = sha256_hex(HEAPTRACK_C_SRC.as_bytes());
+    let hash = crate::guard::hash_prefix(&full_hash, 12);
     let so_path = std::env::temp_dir().join(format!("liboa_heaptrack_{hash}.so"));
     if so_path.is_file() {
         return Ok(so_path);
