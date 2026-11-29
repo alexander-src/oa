@@ -292,6 +292,10 @@ mod tests {
             fs::create_dir_all(&path).expect("create temp home");
             Self { path }
         }
+
+        fn join(&self, parts: &[&str]) -> PathBuf {
+            parts.iter().fold(self.path.clone(), |acc, p| acc.join(p))
+        }
     }
 
     impl Drop for TempHome {
@@ -329,7 +333,7 @@ mod tests {
     #[test]
     fn claude_detect_dir_and_config_detection_match_setup() {
         let home = TempHome::new("claude_detect");
-        fs::create_dir_all(home.path.join(".claude")).unwrap();
+        fs::create_dir_all(home.join(&[".claude"])).unwrap();
 
         let agents = check_agents_in(&home.path);
         let claude = find_agent(&agents, "claude");
@@ -349,23 +353,23 @@ mod tests {
     #[test]
     fn json_config_requires_mcp_servers_oa_object_not_raw_substring() {
         let home = TempHome::new("json_parse");
-        fs::create_dir_all(home.path.join(".claude")).unwrap();
+        fs::create_dir_all(home.join(&[".claude"])).unwrap();
         fs::write(
-            home.path.join(".claude.json"),
+            home.join(&[".claude.json"]),
             r#"{"projects":{"/work/oa":{"name":"oa"}},"mcpServers":{"other":{"command":"oa"}}}"#,
         )
         .unwrap();
 
-        fs::create_dir_all(home.path.join(".cursor")).unwrap();
+        fs::create_dir_all(home.join(&[".cursor"])).unwrap();
         fs::write(
-            home.path.join(".cursor/mcp.json"),
+            home.join(&[".cursor", "mcp.json"]),
             r#"{"mcpServers":{"oa":null}}"#,
         )
         .unwrap();
 
-        fs::create_dir_all(home.path.join(".gemini")).unwrap();
+        fs::create_dir_all(home.join(&[".gemini"])).unwrap();
         fs::write(
-            home.path.join(".gemini/settings.json"),
+            home.join(&[".gemini", "settings.json"]),
             r#"{ invalid json with "oa" }"#,
         )
         .unwrap();
@@ -388,9 +392,9 @@ mod tests {
     #[test]
     fn codex_ignores_commented_header_and_string_literals() {
         let home = TempHome::new("codex_comment");
-        fs::create_dir_all(home.path.join(".codex")).unwrap();
+        fs::create_dir_all(home.join(&[".codex"])).unwrap();
         fs::write(
-            home.path.join(".codex/config.toml"),
+            home.join(&[".codex", "config.toml"]),
             "\
 # [mcp_servers.oa]
 # command = \"/old/oa\"
@@ -423,13 +427,13 @@ command = \"/usr/bin/other\"
     fn setup_and_doctor_have_full_parity_for_all_five_agents() {
         let home = TempHome::new("full_parity");
         for dir in [
-            ".claude",
-            ".gemini/antigravity",
-            ".cursor",
-            ".gemini",
-            ".codex",
+            &[".claude"][..],
+            &[".gemini", "antigravity"][..],
+            &[".cursor"][..],
+            &[".gemini"][..],
+            &[".codex"][..],
         ] {
-            fs::create_dir_all(home.path.join(dir)).unwrap();
+            fs::create_dir_all(home.join(dir)).unwrap();
         }
 
         let actions =
@@ -452,16 +456,16 @@ command = \"/usr/bin/other\"
     #[test]
     fn mcp_without_skill_prompts_for_skill_setup() {
         let home = TempHome::new("mcp_only");
-        fs::create_dir_all(home.path.join(".cursor")).unwrap();
+        fs::create_dir_all(home.join(&[".cursor"])).unwrap();
         fs::write(
-            home.path.join(".cursor/mcp.json"),
+            home.join(&[".cursor", "mcp.json"]),
             r#"{"mcpServers":{"oa":{"command":"/bin/oa","args":["mcp"]}}}"#,
         )
         .unwrap();
 
-        fs::create_dir_all(home.path.join(".codex")).unwrap();
+        fs::create_dir_all(home.join(&[".codex"])).unwrap();
         fs::write(
-            home.path.join(".codex/config.toml"),
+            home.join(&[".codex", "config.toml"]),
             "[mcp_servers.oa]\ncommand = \"/bin/oa\"\nargs = [\"mcp\"]\n",
         )
         .unwrap();

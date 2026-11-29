@@ -633,6 +633,10 @@ mod tests {
             fs::create_dir_all(&path).expect("create temp home");
             Self { path }
         }
+
+        fn join(&self, parts: &[&str]) -> PathBuf {
+            parts.iter().fold(self.path.clone(), |acc, p| acc.join(p))
+        }
     }
 
     impl Drop for TempHome {
@@ -645,39 +649,39 @@ mod tests {
     fn installs_mcp_and_skill_for_all_five_agents() {
         let home = TempHome::new("all_five");
         for dir in [
-            ".claude",
-            ".gemini/antigravity",
-            ".cursor",
-            ".gemini",
-            ".codex",
+            &[".claude"][..],
+            &[".gemini", "antigravity"][..],
+            &[".cursor"][..],
+            &[".gemini"][..],
+            &[".codex"][..],
         ] {
-            fs::create_dir_all(home.path.join(dir)).unwrap();
+            fs::create_dir_all(home.join(dir)).unwrap();
         }
 
         let actions = run_setup_in(&home.path, "/opt/bin/oa", "all", false).expect("setup all");
         assert_eq!(actions.len(), 5);
 
         let expected_skills = [
-            home.path.join(".claude/skills/oa/SKILL.md"),
-            home.path.join(".gemini/config/skills/oa/SKILL.md"),
-            home.path.join(".cursor/skills/oa/SKILL.md"),
-            home.path.join(".gemini/skills/oa/SKILL.md"),
-            home.path.join(".codex/skills/oa/SKILL.md"),
+            home.join(&[".claude", "skills", "oa", "SKILL.md"]),
+            home.join(&[".gemini", "config", "skills", "oa", "SKILL.md"]),
+            home.join(&[".cursor", "skills", "oa", "SKILL.md"]),
+            home.join(&[".gemini", "skills", "oa", "SKILL.md"]),
+            home.join(&[".codex", "skills", "oa", "SKILL.md"]),
         ];
         for (action, expected_skill) in actions.iter().zip(expected_skills.iter()) {
             assert_eq!(
-                action.skill_path.as_deref(),
-                Some(expected_skill.to_string_lossy().as_ref())
+                action.skill_path.as_deref().map(Path::new),
+                Some(expected_skill.as_path())
             );
             let skill_content = fs::read_to_string(expected_skill).expect("read installed skill");
             assert_eq!(skill_content, EMBEDDED_SKILL_MD);
         }
 
         for json_cfg in [
-            home.path.join(".claude.json"),
-            home.path.join(".gemini/antigravity/mcp_config.json"),
-            home.path.join(".cursor/mcp.json"),
-            home.path.join(".gemini/settings.json"),
+            home.join(&[".claude.json"]),
+            home.join(&[".gemini", "antigravity", "mcp_config.json"]),
+            home.join(&[".cursor", "mcp.json"]),
+            home.join(&[".gemini", "settings.json"]),
         ] {
             let parsed: Value =
                 serde_json::from_str(&fs::read_to_string(&json_cfg).unwrap()).unwrap();
@@ -685,7 +689,7 @@ mod tests {
             assert_eq!(parsed["mcpServers"]["oa"]["args"], json!(["mcp"]));
         }
 
-        let codex_cfg = fs::read_to_string(home.path.join(".codex/config.toml")).unwrap();
+        let codex_cfg = fs::read_to_string(home.join(&[".codex", "config.toml"])).unwrap();
         assert!(codex_has_oa_mcp(&codex_cfg));
         assert!(codex_cfg.contains("command = \"/opt/bin/oa\""));
         assert!(codex_cfg.contains("args = [\"mcp\"]"));
@@ -694,22 +698,42 @@ mod tests {
     #[test]
     fn explicit_agent_configures_each_supported_agent_without_detect_dir() {
         for (agent, expected_label, expected_skill) in [
-            ("claude", "Claude Code", ".claude/skills/oa/SKILL.md"),
+            (
+                "claude",
+                "Claude Code",
+                &[".claude", "skills", "oa", "SKILL.md"][..],
+            ),
             (
                 "Antigravity",
                 "Antigravity",
-                ".gemini/config/skills/oa/SKILL.md",
+                &[".gemini", "config", "skills", "oa", "SKILL.md"][..],
             ),
-            ("cursor", "Cursor", ".cursor/skills/oa/SKILL.md"),
-            ("GEMINI", "Gemini CLI", ".gemini/skills/oa/SKILL.md"),
-            ("codex", "Codex", ".codex/skills/oa/SKILL.md"),
+            (
+                "cursor",
+                "Cursor",
+                &[".cursor", "skills", "oa", "SKILL.md"][..],
+            ),
+            (
+                "GEMINI",
+                "Gemini CLI",
+                &[".gemini", "skills", "oa", "SKILL.md"][..],
+            ),
+            (
+                "codex",
+                "Codex",
+                &[".codex", "skills", "oa", "SKILL.md"][..],
+            ),
         ] {
             let home = TempHome::new(&format!("explicit_{}", agent.to_ascii_lowercase()));
             let actions = run_setup_in(&home.path, "/usr/local/bin/oa", agent, false)
                 .expect("explicit setup");
             assert_eq!(actions.len(), 1);
             assert_eq!(actions[0].agent, expected_label);
-            let skill_file = home.path.join(expected_skill);
+            let skill_file = home.join(expected_skill);
+            assert_eq!(
+                actions[0].skill_path.as_deref().map(Path::new),
+                Some(skill_file.as_path())
+            );
             assert!(skill_file.exists(), "missing SKILL.md for {agent}");
             assert_eq!(fs::read_to_string(&skill_file).unwrap(), EMBEDDED_SKILL_MD);
         }
@@ -748,10 +772,10 @@ mod tests {
         assert_eq!(actions.len(), 1);
         assert!(actions[0].status.contains("would append"));
         assert!(actions[0].skill_path.is_some());
-        assert!(!home.path.join(".codex").exists());
+        assert!(!home.join(&[".codex"]).exists());
 
-        fs::create_dir_all(home.path.join(".codex")).unwrap();
-        let cfg_path = home.path.join(".codex/config.toml");
+        fs::create_dir_all(home.join(&[".codex"])).unwrap();
+        let cfg_path = home.join(&[".codex", "config.toml"]);
         let orig = "[mcp_servers.oa]\ncommand = \"/old/oa\"\nargs = [\"mcp\"]\n";
         fs::write(&cfg_path, orig).unwrap();
 
@@ -759,15 +783,15 @@ mod tests {
         assert_eq!(actions.len(), 1);
         assert!(actions[0].status.contains("would update"));
         assert_eq!(fs::read_to_string(&cfg_path).unwrap(), orig);
-        assert!(!home.path.join(".codex/config.toml.oa.bak").exists());
-        assert!(!home.path.join(".codex/skills/oa/SKILL.md").exists());
+        assert!(!home.join(&[".codex", "config.toml.oa.bak"]).exists());
+        assert!(!home.join(&[".codex", "skills", "oa", "SKILL.md"]).exists());
     }
 
     #[test]
     fn codex_ignores_commented_header_and_appends_active_section_with_backup() {
         let home = TempHome::new("codex_commented");
-        fs::create_dir_all(home.path.join(".codex")).unwrap();
-        let cfg_path = home.path.join(".codex/config.toml");
+        fs::create_dir_all(home.join(&[".codex"])).unwrap();
+        let cfg_path = home.join(&[".codex", "config.toml"]);
         let orig =
             "model = \"o3\"\n\n# [mcp_servers.oa]\n# command = \"/stale/oa\"\n# args = [\"mcp\"]\n";
         fs::write(&cfg_path, orig).unwrap();
@@ -777,7 +801,7 @@ mod tests {
         assert_eq!(actions.len(), 1);
         assert!(actions[0].status.contains("appended [mcp_servers.oa]"));
 
-        let bak_path = home.path.join(".codex/config.toml.oa.bak");
+        let bak_path = home.join(&[".codex", "config.toml.oa.bak"]);
         assert_eq!(fs::read_to_string(&bak_path).unwrap(), orig);
 
         let updated = fs::read_to_string(&cfg_path).unwrap();
@@ -790,8 +814,8 @@ mod tests {
     #[test]
     fn codex_updates_stale_path_preserves_siblings_and_saves_backup() {
         let home = TempHome::new("codex_update");
-        fs::create_dir_all(home.path.join(".codex")).unwrap();
-        let cfg_path = home.path.join(".codex/config.toml");
+        fs::create_dir_all(home.join(&[".codex"])).unwrap();
+        let cfg_path = home.join(&[".codex", "config.toml"]);
         let orig = "\
 model = \"o3\"
 
@@ -814,7 +838,7 @@ args = [\"serve\"]
         assert_eq!(actions.len(), 1);
         assert!(actions[0].status.contains("updated [mcp_servers.oa]"));
 
-        let bak = fs::read_to_string(home.path.join(".codex/config.toml.oa.bak")).unwrap();
+        let bak = fs::read_to_string(home.join(&[".codex", "config.toml.oa.bak"])).unwrap();
         assert_eq!(bak, orig);
 
         let updated = fs::read_to_string(&cfg_path).unwrap();
@@ -831,8 +855,8 @@ args = [\"serve\"]
     #[test]
     fn codex_handles_multiline_strings_quoted_header_and_subtables() {
         let home = TempHome::new("codex_edge");
-        fs::create_dir_all(home.path.join(".codex")).unwrap();
-        let cfg_path = home.path.join(".codex/config.toml");
+        fs::create_dir_all(home.join(&[".codex"])).unwrap();
+        let cfg_path = home.join(&[".codex", "config.toml"]);
         let orig = "\
 prompt = \"\"\"
 [mcp_servers.oa]
@@ -863,14 +887,14 @@ RUST_LOG = \"debug\"
     #[test]
     fn json_patch_updates_existing_oa_and_saves_backup() {
         let home = TempHome::new("json_update");
-        fs::create_dir_all(home.path.join(".cursor")).unwrap();
-        let cfg_path = home.path.join(".cursor/mcp.json");
+        fs::create_dir_all(home.join(&[".cursor"])).unwrap();
+        let cfg_path = home.join(&[".cursor", "mcp.json"]);
         let orig = r#"{"mcpServers":{"other":{"command":"other"},"oa":{"command":"/old/oa","args":["mcp"]}}}"#;
         fs::write(&cfg_path, orig).unwrap();
 
         run_setup_in(&home.path, "/new/oa", "cursor", false).expect("cursor update");
 
-        let bak = fs::read_to_string(home.path.join(".cursor/mcp.json.oa.bak")).unwrap();
+        let bak = fs::read_to_string(home.join(&[".cursor", "mcp.json.oa.bak"])).unwrap();
         assert_eq!(bak, orig);
 
         let parsed: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
