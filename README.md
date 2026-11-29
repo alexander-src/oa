@@ -18,16 +18,16 @@ Ask a coding agent to "make this faster" and it usually does one of four things:
 
 ### Install
 
-Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`):
+Homebrew (macOS and Linux):
+
+```bash
+brew install alexander-src/tap/oa
+```
+
+Shell installer (Linux `x86_64`/`aarch64` and macOS `arm64`/`x86_64`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/alexander-src/oa/main/install.sh | sh
-```
-
-Or run with zero global install via Node 18+ (verifies `SHA256SUMS.txt` automatically):
-
-```bash
-npx oa-agents setup
 ```
 
 Or build from source with Cargo:
@@ -36,7 +36,7 @@ Or build from source with Cargo:
 cargo install --git https://github.com/alexander-src/oa.git
 ```
 
-Prebuilt binaries for Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and Windows (`x86_64`) with `SHA256SUMS.txt` are attached to [GitHub Releases](https://github.com/alexander-src/oa/releases).
+Prebuilt binaries for Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and Windows (`x86_64`) with `SHA256SUMS.txt` are attached to [GitHub Releases](https://github.com/alexander-src/oa/releases). A zero-dependency Node launcher also lives under [`npm/oa-agents`](npm/oa-agents).
 
 ### Try it in 1 second
 
