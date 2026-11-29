@@ -72,7 +72,7 @@ fn print_subcommand_help(cmd: &str) {
             "USAGE:\n  oa report [--format md|json|svg] [--theme dark|light] [--out <FILE>] [--path <DIR>]"
         ),
         "diff" => println!(
-            "USAGE:\n  oa diff [--out <FILE>] [--stat] [--path <DIR>] [--json]\n\nExports the unified git diff between refs/oa/baseline and refs/oa/best."
+            "USAGE:\n  oa diff [--format patch|json|stat] [--out <FILE>] [--stat] [--path <DIR>] [--json]\n\nExports the unified git diff between refs/oa/baseline and refs/oa/best."
         ),
         "clean" => println!(
             "USAGE:\n  oa clean [--refs] [--path <DIR>] [--json]\n\nRemoves .oa/ shadow worktrees and session files without modifying working tree edits.\nPass --refs to also delete refs/oa/* git references."
@@ -105,7 +105,7 @@ fn print_subcommand_help(cmd: &str) {
             "USAGE:\n  oa setup [--agent all|claude|antigravity|cursor|gemini|codex] [--dry-run] [--json]"
         ),
         "mcp" => println!(
-            "USAGE:\n  oa mcp\n\nRuns the stdio JSON-RPC 2.0 MCP server (exposes oa_init, oa_profile, oa_evaluate, oa_checkpoint, oa_verify, oa_status, oa_ledger, oa_report, oa_diff, oa_compare)."
+            "USAGE:\n  oa mcp\n\nRuns the stdio JSON-RPC 2.0 MCP server (exposes oa_init, oa_profile, oa_evaluate, oa_checkpoint, oa_ledger, oa_report, oa_status, oa_compare, oa_verify, oa_diff, oa_discover, oa_benchgen)."
         ),
         _ => print!("{HELP}"),
     }
@@ -716,13 +716,18 @@ fn run_cli() -> Result<ExitCode, String> {
                 i += 1;
             }
 
-            let content = if format.eq_ignore_ascii_case("json") {
-                let res = get_ledger(path.as_deref())?;
-                serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
-            } else if format.eq_ignore_ascii_case("svg") {
-                render_svg_report(path.as_deref(), theme)?
-            } else {
-                render_markdown_report(path.as_deref())?
+            let content = match format.to_ascii_lowercase().as_str() {
+                "json" => {
+                    let res = get_ledger(path.as_deref())?;
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                }
+                "svg" => render_svg_report(path.as_deref(), theme)?,
+                "md" | "markdown" => render_markdown_report(path.as_deref())?,
+                _ => {
+                    return Err(format!(
+                        "invalid --format '{format}' for report: expected md, markdown, json, or svg"
+                    ));
+                }
             };
 
             if let Some(file) = out_path {
@@ -739,6 +744,7 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut stat_only = false;
             let mut path = None;
             let mut as_json = false;
+            let mut format = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -746,18 +752,47 @@ fn run_cli() -> Result<ExitCode, String> {
                     "--stat" => stat_only = true,
                     "--path" => path = Some(next_val(rest, &mut i, "--path")?),
                     "--json" => as_json = true,
+                    "--format" => format = Some(next_val(rest, &mut i, "--format")?),
                     other => return Err(format!("unknown option '{other}' for diff")),
                 }
                 i += 1;
             }
+            if let Some(ref fmt) = format {
+                match fmt.to_ascii_lowercase().as_str() {
+                    "patch" => {
+                        as_json = false;
+                        stat_only = false;
+                    }
+                    "json" => {
+                        as_json = true;
+                        stat_only = false;
+                    }
+                    "stat" => {
+                        stat_only = true;
+                        as_json = false;
+                    }
+                    _ => {
+                        return Err(format!(
+                            "invalid --format '{fmt}' for diff: expected patch, json, or stat"
+                        ));
+                    }
+                }
+            }
             let rep = export_diff(path.as_deref())?;
             if let Some(file) = out_path {
-                fs::write(&file, &rep.patch)
+                let body = if as_json {
+                    serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+                } else if stat_only {
+                    rep.diff_stat.clone()
+                } else {
+                    rep.patch.clone()
+                };
+                fs::write(&file, &body)
                     .map_err(|e| format!("failed to write patch to '{file}': {e}"))?;
                 println!(
                     "Wrote patch ({} file(s), {} bytes) to {file}",
                     rep.changed_files.len(),
-                    rep.patch.len()
+                    body.len()
                 );
             } else if as_json {
                 println!(
