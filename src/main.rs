@@ -14,7 +14,7 @@ use oa::mcp;
 use oa::session::{
     checkpoint_session, clean_session, compare_commands, compare_git_revs, evaluate_session,
     export_diff, get_ledger, init_session, parse_env_pair, profile_session, render_compare_csv,
-    render_compare_markdown, render_markdown_report, render_svg_report, session_status,
+    render_compare_markdown_with_footer, render_markdown_report, render_svg_report, session_status,
     verify_session, CheckpointAction, CheckpointParams, CompareGitParams, CompareParams,
     EvalVerdict, EvaluateParams, InitParams, MetricTarget, ProfileParams, VerifyParams,
 };
@@ -93,7 +93,7 @@ fn print_subcommand_help(cmd: &str) {
             "USAGE:\n  oa status [--path <DIR>] [--json]"
         ),
         "compare" => println!(
-            "USAGE:\n  oa compare <CMD_A> <CMD_B> [OPTIONS]\n  oa compare --git <REV_A>[..<REV_B>] --bench <CMD> [OPTIONS]\n\nOPTIONS:\n  --git <REV[..REV2]>    Compare git revision vs working tree (or REV1..REV2 in detached worktrees)\n  --bench <CMD>          Benchmark command to run in each revision (required with --git)\n  --build <CMD>          Optional build command run once per worktree before timing\n  --copy <PATH>          Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>        Set environment variable for build and benchmark runs (repeatable)\n  --metric <wall|rss|pareto> Metric to compare: wall (ms, default), rss (peak KiB), or pareto\n  --max-rss-regression <R>   Reject if peak RSS exceeds R x reference\n  --max-wall-regression <R>  Reject if wall time exceeds R x reference\n  --pairs <N>            Interleaved A/B pairs (default 10)\n  --warmup <N>           Warmup pairs (default 2)\n  --min-speedup <RATIO>  Minimum 95% CI lower bound (default 1.03)\n  --alpha <P>            Mann-Whitney U alpha (default 0.01)\n  --pin-core <ID>        Pin runs to Linux CPU core via taskset\n  --check-output         Fail if stdout SHA-256 differs between A and B\n  --heap-track           Linux: capture native peak-live heap diff across A and B\n  --fail-on-regression   Exit non-zero (code 2) if verdict is Slower\n  --markdown             Emit a paste-ready GitHub Markdown comparison table\n  --svg <FILE>           Write a dark/light SVG comparison chart to FILE\n  --diff-svg <FILE>      Write a diverging peak-live heap diff SVG to FILE (requires --heap-track)\n  --theme <dark|light>   SVG chart theme when --svg / --diff-svg is set (default dark)\n  --csv <FILE>           Write raw interleaved pair samples as CSV to FILE\n  --path <DIR>           Working directory or git repository path\n  --json                 Emit raw JSON output"
+            "USAGE:\n  oa compare <CMD_A> <CMD_B> [OPTIONS]\n  oa compare --git <REV_A>[..<REV_B>] --bench <CMD> [OPTIONS]\n\nOPTIONS:\n  --git <REV[..REV2]>    Compare git revision vs working tree (or REV1..REV2 in detached worktrees)\n  --bench <CMD>          Benchmark command to run in each revision (required with --git)\n  --build <CMD>          Optional build command run once per worktree before timing\n  --copy <PATH>          Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>        Set environment variable for build and benchmark runs (repeatable)\n  --metric <wall|rss|pareto> Metric to compare: wall (ms, default), rss (peak KiB), or pareto\n  --max-rss-regression <R>   Reject if peak RSS exceeds R x reference\n  --max-wall-regression <R>  Reject if wall time exceeds R x reference\n  --pairs <N>            Interleaved A/B pairs (default 10)\n  --warmup <N>           Warmup pairs (default 2)\n  --min-speedup <RATIO>  Minimum 95% CI lower bound (default 1.03)\n  --alpha <P>            Mann-Whitney U alpha (default 0.01)\n  --pin-core <ID>        Pin runs to Linux CPU core via taskset\n  --check-output         Fail if stdout SHA-256 differs between A and B\n  --heap-track           Linux: capture native peak-live heap diff across A and B\n  --fail-on-regression   Exit non-zero (code 2) if verdict is Slower\n  --markdown             Emit a paste-ready GitHub Markdown comparison table\n  --no-footer            Omit the one-line attribution footer from --markdown output\n  --svg <FILE>           Write a dark/light SVG comparison chart to FILE\n  --diff-svg <FILE>      Write a diverging peak-live heap diff SVG to FILE (requires --heap-track)\n  --theme <dark|light>   SVG chart theme when --svg / --diff-svg is set (default dark)\n  --csv <FILE>           Write raw interleaved pair samples as CSV to FILE\n  --path <DIR>           Working directory or git repository path\n  --json                 Emit raw JSON output"
         ),
         "demo" => println!(
             "USAGE:\n  oa demo [--json]\n\nRuns a self-contained 4-second demo in a temporary git repository and cleans up on exit."
@@ -398,12 +398,19 @@ fn run_cli() -> Result<ExitCode, String> {
                 );
                 println!("Diagnosis: {}", p.diagnosis);
                 if let Some(ref c) = p.counters {
-                    println!(
-                        "HW Cntrs : IPC {:?} | branch-miss {:?}% | cache-miss {:?}%",
-                        c.ipc.map(|v| format!("{v:.2}")),
-                        c.branch_miss_pct.map(|v| format!("{v:.2}")),
-                        c.cache_miss_pct.map(|v| format!("{v:.2}"))
-                    );
+                    let ipc = c
+                        .ipc
+                        .map(|v| format!("{v:.2}"))
+                        .unwrap_or_else(|| "n/a".to_string());
+                    let bm = c
+                        .branch_miss_pct
+                        .map(|v| format!("{v:.2}%"))
+                        .unwrap_or_else(|| "n/a".to_string());
+                    let cm = c
+                        .cache_miss_pct
+                        .map(|v| format!("{v:.2}%"))
+                        .unwrap_or_else(|| "n/a".to_string());
+                    println!("HW Cntrs : IPC {ipc} | branch-miss {bm} | cache-miss {cm}");
                 }
                 if let Some(rss) = p.peak_rss_kb {
                     println!("Peak RSS : {rss} KiB");
@@ -988,6 +995,7 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut heap_track = false;
             let mut fail_on_regression = false;
             let mut as_markdown = false;
+            let mut no_footer = false;
             let mut svg_path = None;
             let mut diff_svg_path = None;
             let mut theme = SvgTheme::Dark;
@@ -1065,6 +1073,7 @@ fn run_cli() -> Result<ExitCode, String> {
                     "--heap-track" => heap_track = true,
                     "--fail-on-regression" => fail_on_regression = true,
                     "--markdown" | "--md" => as_markdown = true,
+                    "--no-footer" => no_footer = true,
                     "--svg" => svg_path = Some(next_val(rest, &mut i, "--svg")?),
                     "--diff-svg" => diff_svg_path = Some(next_val(rest, &mut i, "--diff-svg")?),
                     "--theme" => {
@@ -1181,7 +1190,7 @@ fn run_cli() -> Result<ExitCode, String> {
                     serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
                 );
             } else if as_markdown {
-                print!("{}", render_compare_markdown(&res));
+                print!("{}", render_compare_markdown_with_footer(&res, !no_footer));
             } else {
                 let unit = match res.metric {
                     MetricTarget::Wall | MetricTarget::Pareto => "ms",
@@ -1368,15 +1377,19 @@ fn run_cli() -> Result<ExitCode, String> {
                 }
                 println!("  Bench cmd   : {}", rep.bench_cmd);
                 if rep.verified {
+                    let rss_str = rep
+                        .peak_rss_kb
+                        .map(|kb| format!("{kb} KiB"))
+                        .unwrap_or_else(|| "n/a".to_string());
+                    let det_label = if rep.deterministic {
+                        "deterministic"
+                    } else {
+                        "timing-output-varies (use --test for equivalence)"
+                    };
                     println!(
-                        "  Verified    : {} | median {:.2} ms | peak RSS {:?} KiB | SHA-256 {}",
-                        if rep.deterministic {
-                            "deterministic (3/3)"
-                        } else {
-                            "non-deterministic"
-                        },
+                        "  Verified    : {} | median {:.2} ms | peak RSS {rss_str} | SHA-256 {}",
+                        det_label,
                         rep.median_ms.unwrap_or(0.0),
-                        rep.peak_rss_kb,
                         rep.stdout_sha256
                             .as_deref()
                             .map(|s| &s[..16.min(s.len())])

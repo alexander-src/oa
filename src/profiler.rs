@@ -126,12 +126,81 @@ fn read_source_snippet(root: &Path, file: &str, line: usize, radius: usize) -> O
     Some(out)
 }
 
-fn detect_python_invocation(cmd: &str) -> Option<(String, Vec<String>)> {
-    let trimmed = cmd.trim();
-    if trimmed.contains('|') || trimmed.contains("&&") || trimmed.contains(';') {
+fn split_shell_words(cmd: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = cmd.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                cur.push(c);
+            }
+            continue;
+        }
+        if in_double {
+            if c == '"' {
+                in_double = false;
+            } else if c == '\\' {
+                if let Some(&next) = chars.peek() {
+                    if matches!(next, '"' | '\\' | '$' | '`') {
+                        cur.push(chars.next().unwrap());
+                    } else {
+                        cur.push(c);
+                    }
+                } else {
+                    cur.push(c);
+                }
+            } else {
+                cur.push(c);
+            }
+            continue;
+        }
+        match c {
+            '\'' => {
+                in_single = true;
+                in_token = true;
+            }
+            '"' => {
+                in_double = true;
+                in_token = true;
+            }
+            '\\' => {
+                in_token = true;
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            '|' | ';' | '&' | '>' | '<' | '`' => return None,
+            '$' if chars.peek() == Some(&'(') => return None,
+            ch if ch.is_whitespace() => {
+                if in_token {
+                    words.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            _ => {
+                cur.push(c);
+                in_token = true;
+            }
+        }
+    }
+    if in_single || in_double {
         return None;
     }
-    let tokens: Vec<String> = trimmed.split_whitespace().map(str::to_string).collect();
+    if in_token {
+        words.push(cur);
+    }
+    Some(words)
+}
+
+fn detect_python_invocation(cmd: &str) -> Option<(String, Vec<String>)> {
+    let tokens = split_shell_words(cmd.trim())?;
     if tokens.len() < 2 {
         return None;
     }
@@ -139,13 +208,33 @@ fn detect_python_invocation(cmd: &str) -> Option<(String, Vec<String>)> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    if matches!(bin, "python" | "python3" | "python.exe" | "python3.exe") {
-        if tokens[1] == "-c" {
+    if !matches!(bin, "python" | "python3" | "python.exe" | "python3.exe") {
+        return None;
+    }
+    // Skip simple boolean interpreter flags (-u, -O, -B, -E, -I, -s) before -c/-m/script.
+    let mut idx = 1usize;
+    while idx < tokens.len()
+        && matches!(
+            tokens[idx].as_str(),
+            "-u" | "-O" | "-OO" | "-B" | "-E" | "-I" | "-s"
+        )
+    {
+        idx += 1;
+    }
+    if idx >= tokens.len() {
+        return None;
+    }
+    let rest = &tokens[idx..];
+    if rest[0] == "-c" || rest[0] == "-m" {
+        if rest.len() < 2 {
             return None;
         }
-        return Some((tokens[0].clone(), tokens[1..].to_vec()));
+        return Some((tokens[0].clone(), rest.to_vec()));
     }
-    None
+    if rest[0].starts_with('-') {
+        return None;
+    }
+    Some((tokens[0].clone(), rest.to_vec()))
 }
 
 const PYTHON_PROFILE_HARNESS: &str = r#"
@@ -161,7 +250,14 @@ t0 = time.perf_counter()
 exit_code = 0
 pr.enable()
 try:
-    if target_args[0] == "-m":
+    if target_args[0] == "-c":
+        code_str = target_args[1]
+        sys.argv = ["-c"] + target_args[2:]
+        if project_root not in sys.path:
+            sys.path.insert(0, project_root)
+        ns = {"__name__": "__main__", "__file__": "<string>"}
+        exec(compile(code_str, "<string>", "exec"), ns)
+    elif target_args[0] == "-m":
         mod = target_args[1]
         sys.argv = [mod] + target_args[2:]
         runpy.run_module(mod, run_name="__main__", alter_sys=True)
@@ -1086,12 +1182,13 @@ fn classify_native_profile(
         }
     }
 
+    let rss_note = outcome
+        .peak_rss_kb
+        .map(|kb| format!(" (peak RSS {kb} KiB)"))
+        .unwrap_or_default();
     (
         "CPU_GENERAL".to_string(),
-        format!(
-            "Wall time {:.2} ms (peak RSS {:?} KiB).",
-            outcome.wall_ms, outcome.peak_rss_kb
-        ),
+        format!("Wall time {:.2} ms{rss_note}.", outcome.wall_ms),
     )
 }
 
@@ -2319,5 +2416,42 @@ pub fn diff_profiles(before: &ProfileReport, after: &ProfileReport) -> ProfileDi
         wall_delta_pct,
         new_top_hotspot,
         changes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_shell_words_handles_inline_python_with_semicolons_and_quotes() {
+        let cmd = r#"python3 -c 'import sys; sys.path.insert(0, "src"); print(len([i*i for i in range(50)]))'"#;
+        let words = split_shell_words(cmd).expect("valid shell words");
+        assert_eq!(words.len(), 3);
+        assert_eq!(words[0], "python3");
+        assert_eq!(words[1], "-c");
+        assert!(words[2].contains("sys.path.insert(0, \"src\")"));
+
+        let detected = detect_python_invocation(cmd).expect("detected python -c");
+        assert_eq!(detected.0, "python3");
+        assert_eq!(detected.1[0], "-c");
+
+        assert!(split_shell_words("python3 app.py | grep foo").is_none());
+        assert!(split_shell_words("python3 app.py; echo hi").is_none());
+    }
+
+    #[test]
+    fn profile_command_routes_inline_python_to_cprofile() {
+        let dir = std::env::temp_dir();
+        let py = if cfg!(windows) { "python" } else { "python3" };
+        let cmd =
+            format!("{py} -c 'def work(): return sum(i*i for i in range(40000))\nprint(work())'");
+        let rep = run_profile(&cmd, &dir, "auto", 6).expect("inline python profile");
+        assert_eq!(rep.profiler, "python:cProfile+tracemalloc");
+        assert!(rep
+            .hotspots
+            .iter()
+            .any(|h| h.function == "work" || h.function == "<genexpr>"));
+        assert!(!rep.diagnosis.contains("Some("));
     }
 }

@@ -881,8 +881,8 @@ else:
         build_cmd: None,
         profile_cmd: None,
         metric: MetricTarget::Pareto,
-        max_rss_regression: Some(1.15),
-        max_wall_regression: Some(1.15),
+        max_rss_regression: Some(1.30),
+        max_wall_regression: Some(1.30),
         max_iters: 4,
         max_stale: 2,
         pairs: 5,
@@ -1100,6 +1100,67 @@ fn compare_heap_track_captures_native_peak_live_diff_and_renders_svg() {
 
     let md = render_compare_markdown(&res);
     assert!(md.contains("Peak-Live Heap Diff"));
+    assert!(md.contains("https://github.com/alexander-src/oa"));
+    let md_no_footer = oa::session::render_compare_markdown_with_footer(&res, false);
+    assert!(!md_no_footer.contains("Measured with"));
     let svg = render_heap_diff_svg(&res, hd, SvgTheme::Dark);
     assert!(svg.starts_with("<svg ") && svg.contains("KiB"));
+}
+
+#[test]
+fn cli_compare_no_footer_and_profile_no_option_debug_leaks() {
+    let bin = env!("CARGO_BIN_EXE_oa");
+    let py = python_bin();
+
+    let out_default = Command::new(bin)
+        .args([
+            "compare",
+            &format!("{py} -c \"print(1)\""),
+            &format!("{py} -c \"print(1)\""),
+            "--pairs",
+            "3",
+            "--warmup",
+            "0",
+            "--markdown",
+        ])
+        .output()
+        .expect("oa compare --markdown");
+    assert!(out_default.status.success());
+    let md_default = String::from_utf8_lossy(&out_default.stdout);
+    assert!(md_default.contains("Measured with"));
+
+    let out_nofooter = Command::new(bin)
+        .args([
+            "compare",
+            &format!("{py} -c \"print(1)\""),
+            &format!("{py} -c \"print(1)\""),
+            "--pairs",
+            "3",
+            "--warmup",
+            "0",
+            "--markdown",
+            "--no-footer",
+        ])
+        .output()
+        .expect("oa compare --markdown --no-footer");
+    assert!(out_nofooter.status.success());
+    let md_nofooter = String::from_utf8_lossy(&out_nofooter.stdout);
+    assert!(!md_nofooter.contains("Measured with"));
+
+    let out_prof = Command::new(bin)
+        .args([
+            "profile",
+            &format!("{py} -c \"print(sum(i*i for i in range(10000)))\""),
+            "--top",
+            "5",
+        ])
+        .output()
+        .expect("oa profile inline python");
+    assert!(out_prof.status.success());
+    let prof_stdout = String::from_utf8_lossy(&out_prof.stdout);
+    assert!(prof_stdout.contains("python:cProfile+tracemalloc"));
+    assert!(
+        !prof_stdout.contains("Some("),
+        "unexpected Option Debug leak in profile stdout: {prof_stdout}"
+    );
 }

@@ -11,6 +11,7 @@ case "$OS" in
   Linux)
     case "$ARCH" in
       x86_64|amd64) ASSET="oa-linux-x86_64.tar.gz" ;;
+      aarch64|arm64) ASSET="oa-linux-aarch64.tar.gz" ;;
       *)
         echo "error: unsupported Linux architecture '$ARCH' (build from source with 'cargo install --git https://github.com/$REPO')" >&2
         exit 1
@@ -20,6 +21,7 @@ case "$OS" in
   Darwin)
     case "$ARCH" in
       arm64|aarch64) ASSET="oa-macos-arm64.tar.gz" ;;
+      x86_64|amd64) ASSET="oa-macos-x86_64.tar.gz" ;;
       *)
         echo "error: unsupported macOS architecture '$ARCH' (build from source with 'cargo install --git https://github.com/$REPO')" >&2
         exit 1

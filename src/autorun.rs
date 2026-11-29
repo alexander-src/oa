@@ -148,9 +148,20 @@ fn render_iteration_prompt(
     out.push_str(&format!("Diagnosis: {}\n\n", profile.diagnosis));
 
     if let Some(ref c) = profile.counters {
+        let ipc = c
+            .ipc
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_else(|| "n/a".to_string());
+        let bm = c
+            .branch_miss_pct
+            .map(|v| format!("{v:.2}%"))
+            .unwrap_or_else(|| "n/a".to_string());
+        let cm = c
+            .cache_miss_pct
+            .map(|v| format!("{v:.2}%"))
+            .unwrap_or_else(|| "n/a".to_string());
         out.push_str(&format!(
-            "Hardware counters: IPC {:?}, branch-miss {:?}%, cache-miss {:?}%\n\n",
-            c.ipc, c.branch_miss_pct, c.cache_miss_pct
+            "Hardware counters: IPC {ipc}, branch-miss {bm}, cache-miss {cm}\n\n"
         ));
     }
 
@@ -268,6 +279,17 @@ pub fn run_autonomous_loop(params: AutoRunParams) -> Result<AutoRunReport, Strin
 
     let oa_config = root.join(".oa").join("config.json");
     if !oa_config.exists() {
+        let equivalence = if crate::discover::is_timing_benchmark_runner(&bench_cmd) {
+            if let Some(ref tc) = test_cmd {
+                EquivalencePolicy::Oracle {
+                    command: tc.clone(),
+                }
+            } else {
+                EquivalencePolicy::Exact
+            }
+        } else {
+            EquivalencePolicy::Exact
+        };
         init_session(InitParams {
             path: Some(root_str.clone()),
             bench_cmd: bench_cmd.clone(),
@@ -280,7 +302,7 @@ pub fn run_autonomous_loop(params: AutoRunParams) -> Result<AutoRunReport, Strin
             output_files: Vec::new(),
             lock_files: Vec::new(),
             auto_lock_tests: true,
-            equivalence: EquivalencePolicy::Exact,
+            equivalence,
             min_speedup: params.min_speedup,
             alpha: params.alpha,
             warmup: params.warmup,
