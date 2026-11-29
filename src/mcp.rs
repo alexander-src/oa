@@ -13,13 +13,52 @@ use crate::session::{
 };
 use crate::svg::SvgTheme;
 
-#[derive(Clone, Copy)]
+/// Maximum allowed `Content-Length` payload size (16 MiB) to prevent OOM on corrupt framing.
+const MAX_RPC_CONTENT_LENGTH: usize = 16 * 1024 * 1024;
+const MAX_RPC_HEADERS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Framing {
     Ndjson,
     ContentLength,
 }
 
-fn read_rpc_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(Value, Framing)>> {
+enum RpcInput {
+    Message(Value, Framing),
+    ParseError { framing: Framing, detail: String },
+}
+
+fn parse_header_line(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let (name, value) = line.split_once(':')?;
+    let bytes = name.as_bytes();
+    if bytes.is_empty()
+        || !bytes[0].is_ascii_alphabetic()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+    {
+        return None;
+    }
+    Some((name, value.trim()))
+}
+
+fn parse_content_length_value(val: &str) -> io::Result<usize> {
+    let content_len: usize = val
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length header"))?;
+    if content_len > MAX_RPC_CONTENT_LENGTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Content-Length {content_len} exceeds maximum allowed size of {MAX_RPC_CONTENT_LENGTH} bytes"
+            ),
+        ));
+    }
+    Ok(content_len)
+}
+
+fn read_rpc_message<R: BufRead>(reader: &mut R) -> io::Result<Option<RpcInput>> {
     let mut first_line = String::new();
     loop {
         first_line.clear();
@@ -31,38 +70,75 @@ fn read_rpc_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(Value, Fra
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(len_str) = strip_content_length_header(trimmed) {
-            let content_len: usize = len_str.trim().parse().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length header")
-            })?;
-            // Consume remaining headers up to blank line.
+        if let Some((first_name, first_val)) = parse_header_line(trimmed) {
+            let mut content_len: Option<usize> = None;
+            if first_name.eq_ignore_ascii_case("content-length") {
+                content_len = Some(parse_content_length_value(first_val)?);
+            }
+
+            let mut header_count = 1usize;
             let mut header_line = String::new();
             loop {
                 header_line.clear();
                 let hn = reader.read_line(&mut header_line)?;
-                if hn == 0 || header_line.trim().is_empty() {
+                if hn == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF while reading MCP headers",
+                    ));
+                }
+                let h_trimmed = header_line.trim();
+                if h_trimmed.is_empty() {
                     break;
                 }
+                header_count += 1;
+                if header_count > MAX_RPC_HEADERS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("too many MCP headers (max {MAX_RPC_HEADERS})"),
+                    ));
+                }
+                let Some((name, val)) = parse_header_line(h_trimmed) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("malformed MCP header line: {h_trimmed}"),
+                    ));
+                };
+                if name.eq_ignore_ascii_case("content-length") {
+                    let parsed = parse_content_length_value(val)?;
+                    if let Some(prev) = content_len {
+                        if prev != parsed {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "conflicting Content-Length headers",
+                            ));
+                        }
+                    }
+                    content_len = Some(parsed);
+                }
             }
+
+            let content_len = content_len.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length header")
+            })?;
             let mut body = vec![0u8; content_len];
             reader.read_exact(&mut body)?;
-            let val: Value = serde_json::from_slice(&body)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            return Ok(Some((val, Framing::ContentLength)));
+            return match serde_json::from_slice(&body) {
+                Ok(val) => Ok(Some(RpcInput::Message(val, Framing::ContentLength))),
+                Err(e) => Ok(Some(RpcInput::ParseError {
+                    framing: Framing::ContentLength,
+                    detail: e.to_string(),
+                })),
+            };
         }
 
-        let val: Value = serde_json::from_str(trimmed)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        return Ok(Some((val, Framing::Ndjson)));
-    }
-}
-
-fn strip_content_length_header(line: &str) -> Option<&str> {
-    let prefix = "content-length:";
-    if line.len() >= prefix.len() && line[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&line[prefix.len()..])
-    } else {
-        None
+        return match serde_json::from_str(trimmed) {
+            Ok(val) => Ok(Some(RpcInput::Message(val, Framing::Ndjson))),
+            Err(e) => Ok(Some(RpcInput::ParseError {
+                framing: Framing::Ndjson,
+                detail: e.to_string(),
+            })),
+        };
     }
 }
 
@@ -434,18 +510,31 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
         }
         "oa_report" => {
             let path = str_arg(args, "path");
-            let format = str_arg(args, "format").unwrap_or_else(|| "markdown".to_string());
-            if format.eq_ignore_ascii_case("json") {
-                let res = get_ledger(path.as_deref())?;
-                serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
-            } else if format.eq_ignore_ascii_case("svg") {
-                let theme = match str_arg(args, "theme") {
-                    Some(t) => SvgTheme::parse_str(&t)?,
-                    None => SvgTheme::Dark,
-                };
-                render_svg_report(path.as_deref(), theme)
-            } else {
-                render_markdown_report(path.as_deref())
+            let format = match args.get("format") {
+                None | Some(Value::Null) => "markdown".to_string(),
+                Some(Value::String(s)) => s.clone(),
+                Some(other) => {
+                    return Err(format!(
+                        "invalid format {other}: expected markdown, md, json, or svg"
+                    ));
+                }
+            };
+            match format.to_ascii_lowercase().as_str() {
+                "json" => {
+                    let res = get_ledger(path.as_deref())?;
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+                }
+                "svg" => {
+                    let theme = match str_arg(args, "theme") {
+                        Some(t) => SvgTheme::parse_str(&t)?,
+                        None => SvgTheme::Dark,
+                    };
+                    render_svg_report(path.as_deref(), theme)
+                }
+                "markdown" | "md" => render_markdown_report(path.as_deref()),
+                _ => Err(format!(
+                    "invalid format '{format}': expected markdown, md, json, or svg"
+                )),
             }
         }
         "oa_status" => {
@@ -570,9 +659,19 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
         }
         "oa_diff" => {
             let path = str_arg(args, "path");
-            let format = str_arg(args, "format").unwrap_or_else(|| "json".to_string());
+            let format = match args.get("format") {
+                None | Some(Value::Null) => "json".to_string(),
+                Some(Value::String(s)) => s.clone(),
+                Some(other) => {
+                    return Err(format!("invalid format {other}: expected json or patch"));
+                }
+            };
+            let format_lower = format.to_ascii_lowercase();
+            if !matches!(format_lower.as_str(), "json" | "patch") {
+                return Err(format!("invalid format '{format}': expected json or patch"));
+            }
             let res = export_diff(path.as_deref())?;
-            if format.eq_ignore_ascii_case("patch") {
+            if format_lower == "patch" {
                 Ok(res.patch)
             } else {
                 serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
@@ -601,16 +700,40 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
     }
 }
 
-/// Runs the stdio JSON-RPC 2.0 MCP server loop until EOF.
-pub fn run_stdio_server() -> Result<(), String> {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
-    let mut writer = stdout.lock();
+/// Serves JSON-RPC 2.0 MCP requests from `reader` and writes responses to `writer` until EOF.
+pub fn serve_rpc<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<(), String> {
+    while let Some(input) = read_rpc_message(reader).map_err(|e| format!("MCP read error: {e}"))? {
+        let (msg, framing) = match input {
+            RpcInput::ParseError { framing, detail } => {
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32700,
+                        "message": format!("parse error: {detail}")
+                    }
+                });
+                write_rpc_message(writer, &response, framing)
+                    .map_err(|e| format!("MCP write error: {e}"))?;
+                continue;
+            }
+            RpcInput::Message(msg, framing) => (msg, framing),
+        };
 
-    while let Some((msg, framing)) =
-        read_rpc_message(&mut reader).map_err(|e| format!("MCP read error: {e}"))?
-    {
+        if !msg.is_object() {
+            let response = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": -32600,
+                    "message": "invalid request: expected JSON object"
+                }
+            });
+            write_rpc_message(writer, &response, framing)
+                .map_err(|e| format!("MCP write error: {e}"))?;
+            continue;
+        }
+
         let id = msg.get("id").cloned();
         let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
 
@@ -690,9 +813,279 @@ pub fn run_stdio_server() -> Result<(), String> {
             }),
         };
 
-        write_rpc_message(&mut writer, &response, framing)
+        write_rpc_message(writer, &response, framing)
             .map_err(|e| format!("MCP write error: {e}"))?;
     }
 
     Ok(())
+}
+
+/// Runs the stdio JSON-RPC 2.0 MCP server loop until EOF.
+pub fn run_stdio_server() -> Result<(), String> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = stdout.lock();
+    serve_rpc(&mut reader, &mut writer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn parse_content_length_responses(raw: &[u8]) -> Vec<Value> {
+        let mut reader = Cursor::new(raw);
+        let mut out = Vec::new();
+        while let Some(input) = read_rpc_message(&mut reader).expect("read framed response") {
+            match input {
+                RpcInput::Message(val, Framing::ContentLength) => out.push(val),
+                RpcInput::Message(_, Framing::Ndjson) => {
+                    panic!("expected Content-Length framing in response")
+                }
+                RpcInput::ParseError { detail, .. } => {
+                    panic!("invalid JSON in response: {detail}")
+                }
+            }
+        }
+        out
+    }
+
+    fn parse_ndjson_responses(raw: &[u8]) -> Vec<Value> {
+        let text = String::from_utf8(raw.to_vec()).expect("utf8 ndjson");
+        text.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("valid ndjson response"))
+            .collect()
+    }
+
+    #[test]
+    fn content_length_accepts_content_type_before_and_after_content_length() {
+        let body1 = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "ping"
+        }))
+        .unwrap();
+        let body2 = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "ping"
+        }))
+        .unwrap();
+
+        let input = format!(
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}\
+             content-length: {}\nX-Request-Id: req-2\ncontent-type: application/json\n\n{}",
+            body1.len(),
+            body1,
+            body2.len(),
+            body2
+        );
+
+        let mut reader = Cursor::new(input.into_bytes());
+        let mut output = Vec::new();
+        serve_rpc(&mut reader, &mut output).expect("serve multi-header frames");
+
+        let resps = parse_content_length_responses(&output);
+        assert_eq!(resps.len(), 2);
+        assert_eq!(resps[0]["id"], 1);
+        assert_eq!(resps[0]["result"], json!({}));
+        assert_eq!(resps[1]["id"], 2);
+        assert_eq!(resps[1]["result"], json!({}));
+    }
+
+    #[test]
+    fn rejects_oversized_content_length_before_allocating() {
+        for input in [
+            format!("Content-Length: {}\r\n\r\n", MAX_RPC_CONTENT_LENGTH + 1),
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: 999999999999\r\n\r\n"
+                .to_string(),
+        ] {
+            let mut reader = Cursor::new(input.into_bytes());
+            let mut output = Vec::new();
+            let err = serve_rpc(&mut reader, &mut output).expect_err("oversized must fail");
+            assert!(
+                err.contains("exceeds maximum allowed size"),
+                "unexpected error: {err}"
+            );
+            assert!(output.is_empty());
+        }
+    }
+
+    #[test]
+    fn rejects_missing_invalid_and_conflicting_content_length_headers() {
+        for (input, expected) in [
+            (
+                "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n",
+                "missing Content-Length",
+            ),
+            ("Content-Length: abc\r\n\r\n", "invalid Content-Length"),
+            (
+                "Content-Length: 10\r\nContent-Length: 20\r\n\r\n",
+                "conflicting Content-Length",
+            ),
+        ] {
+            let mut reader = Cursor::new(input.as_bytes());
+            let mut output = Vec::new();
+            let err = serve_rpc(&mut reader, &mut output).expect_err("bad headers must fail");
+            assert!(
+                err.contains(expected),
+                "expected '{expected}' in error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn recovers_from_malformed_json_with_32700_in_ndjson_and_content_length() {
+        let ndjson_in = "{not valid json\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n";
+        let mut reader = Cursor::new(ndjson_in.as_bytes());
+        let mut output = Vec::new();
+        serve_rpc(&mut reader, &mut output).expect("ndjson loop should survive parse error");
+
+        let resps = parse_ndjson_responses(&output);
+        assert_eq!(resps.len(), 2);
+        assert_eq!(resps[0]["id"], Value::Null);
+        assert_eq!(resps[0]["error"]["code"], -32700);
+        assert!(resps[0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("parse error"));
+        assert_eq!(resps[1]["id"], 7);
+        assert_eq!(resps[1]["result"], json!({}));
+
+        let bad_body = "{bad json";
+        let good_body = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "ping"
+        }))
+        .unwrap();
+        let framed_in = format!(
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}\
+             Content-Length: {}\r\n\r\n{}",
+            bad_body.len(),
+            bad_body,
+            good_body.len(),
+            good_body
+        );
+        let mut reader = Cursor::new(framed_in.into_bytes());
+        let mut output = Vec::new();
+        serve_rpc(&mut reader, &mut output).expect("framed loop should survive parse error");
+
+        let resps = parse_content_length_responses(&output);
+        assert_eq!(resps.len(), 2);
+        assert_eq!(resps[0]["id"], Value::Null);
+        assert_eq!(resps[0]["error"]["code"], -32700);
+        assert_eq!(resps[1]["id"], 8);
+        assert_eq!(resps[1]["result"], json!({}));
+    }
+
+    #[test]
+    fn unknown_method_returns_32601_and_notifications_emit_nothing() {
+        let input = format!(
+            "{}\n{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            json!({ "jsonrpc": "2.0", "id": 9, "method": "unknown/method" }),
+            json!({ "jsonrpc": "2.0", "id": 10, "method": "ping" }),
+        );
+        let mut reader = Cursor::new(input.into_bytes());
+        let mut output = Vec::new();
+        serve_rpc(&mut reader, &mut output).expect("serve unknown method");
+
+        let resps = parse_ndjson_responses(&output);
+        assert_eq!(resps.len(), 2);
+        assert_eq!(resps[0]["id"], 9);
+        assert_eq!(resps[0]["error"]["code"], -32601);
+        assert!(resps[0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown/method"));
+        assert_eq!(resps[1]["id"], 10);
+        assert_eq!(resps[1]["result"], json!({}));
+    }
+
+    #[test]
+    fn tool_calls_validate_required_arguments_and_formats() {
+        let requests = [
+            (1, "oa_init", json!({}), "bench_cmd"),
+            (2, "oa_checkpoint", json!({}), "action"),
+            (
+                3,
+                "oa_checkpoint",
+                json!({ "action": "bogus", "hypothesis": "x" }),
+                "invalid action",
+            ),
+            (
+                4,
+                "oa_checkpoint",
+                json!({ "action": "keep" }),
+                "hypothesis",
+            ),
+            (5, "oa_compare", json!({}), "cmd_a"),
+            (6, "oa_compare", json!({ "cmd_a": "echo a" }), "cmd_b"),
+            (7, "oa_compare", json!({ "git_a": "HEAD" }), "bench_cmd"),
+            (
+                8,
+                "oa_report",
+                json!({ "format": "pdf" }),
+                "invalid format 'pdf'",
+            ),
+            (
+                9,
+                "oa_report",
+                json!({ "format": "yaml" }),
+                "invalid format 'yaml'",
+            ),
+            (10, "oa_report", json!({ "format": 123 }), "invalid format"),
+            (
+                11,
+                "oa_diff",
+                json!({ "format": "yaml" }),
+                "invalid format 'yaml'",
+            ),
+            (
+                12,
+                "oa_diff",
+                json!({ "format": "pdf" }),
+                "invalid format 'pdf'",
+            ),
+            (13, "oa_nonexistent", json!({}), "unknown tool"),
+        ];
+
+        let mut input = String::new();
+        for (id, name, arguments, _) in &requests {
+            let line = serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": name,
+                    "arguments": arguments
+                }
+            }))
+            .unwrap();
+            input.push_str(&line);
+            input.push('\n');
+        }
+
+        let mut reader = Cursor::new(input.into_bytes());
+        let mut output = Vec::new();
+        serve_rpc(&mut reader, &mut output).expect("serve validation calls");
+
+        let resps = parse_ndjson_responses(&output);
+        assert_eq!(resps.len(), requests.len());
+        for (resp, (id, name, _, expected_substr)) in resps.iter().zip(requests.iter()) {
+            assert_eq!(resp["id"], *id);
+            assert_eq!(
+                resp["result"]["isError"], true,
+                "tool {name} (id={id}) should set isError=true"
+            );
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.contains(expected_substr),
+                "tool {name} (id={id}) expected '{expected_substr}' in '{text}'"
+            );
+        }
+    }
 }
