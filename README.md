@@ -131,6 +131,12 @@ Verified upstream pull requests and full session ledgers (profile diffs, hardwar
   </thead>
   <tbody>
     <tr>
+      <td><a href="https://github.com/sharkdp/bat/pull/4165"><strong>sharkdp/bat</strong></a><br><sub>Rust · 56k+ stars · <code>linux:perf+heap-track</code></sub></td>
+      <td><strong>2.97x</strong> plain/piped 1.76 MB (<code>11.5&nbsp;→&nbsp;3.9&nbsp;ms</code>) · <strong>1.70x</strong> full style<br><strong>-88.7% peak-live heap</strong> · <strong>-94.3%</strong> heap churn · <code>p=0.0000</code></td>
+      <td>503/503 cargo tests pass<br>identical SHA-256 across 4 modes</td>
+      <td><a href="https://github.com/sharkdp/bat/pull/4165"><code>PR #4165</code></a></td>
+    </tr>
+    <tr>
       <td><a href="https://github.com/bootandy/dust/pull/664"><strong>bootandy/dust</strong></a><br><sub>Rust · 12.8k stars · <code>linux:perf+heaptrack</code></sub></td>
       <td><strong>2.10x</strong> <code>-D</code> (<code>48.8&nbsp;→&nbsp;23.3&nbsp;ms</code>) · <strong>2.33x</strong> <code>-t</code> · <strong>1.56x</strong> default<br><strong>-56.6% to -72.6% peak RSS</strong> (<code>60.2&nbsp;→&nbsp;16.5&nbsp;MiB</code>) · <code>p=0.0000</code></td>
       <td>90/90 cargo tests pass<br>identical SHA-256 across 16 CLI flags</td>
