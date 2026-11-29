@@ -1164,3 +1164,161 @@ fn cli_compare_no_footer_and_profile_no_option_debug_leaks() {
         "unexpected Option Debug leak in profile stdout: {prof_stdout}"
     );
 }
+
+#[test]
+fn output_file_equivalence_blocks_missing_stale_and_mismatched_outputs() {
+    use oa::session::MetricTarget;
+
+    let py = python_bin();
+    let repo = TempRepo::new("output_file_equiv");
+    repo.git(&["init"]);
+    repo.git(&["config", "user.name", "Test"]);
+    repo.git(&["config", "user.email", "test@example.com"]);
+    fs::write(repo.path.join(".gitignore"), "out/\n").unwrap();
+    let write_expected_py = concat!(
+        "import os\n",
+        "os.makedirs('out', exist_ok=True)\n",
+        "with open(os.path.join('out', 'result.txt'), 'w', encoding='utf-8') as f:\n",
+        "    f.write('expected-result\\n')\n",
+        "print('ok')\n",
+    );
+    fs::write(repo.path.join("work.py"), write_expected_py).unwrap();
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "initial"]);
+
+    // 1. Baseline missing declared --output-file returns a clear error naming the file.
+    let missing_base_err = init_session(InitParams {
+        path: Some(repo.path_str()),
+        bench_cmd: format!("{py} work.py"),
+        test_cmd: None,
+        build_cmd: None,
+        profile_cmd: None,
+        metric: MetricTarget::Wall,
+        max_rss_regression: None,
+        max_wall_regression: None,
+        output_files: vec![r".\out\does_not_exist.txt".to_string()],
+        lock_files: Vec::new(),
+        auto_lock_tests: true,
+        equivalence: EquivalencePolicy::Exact,
+        min_speedup: 1.03,
+        alpha: 0.05,
+        warmup: 0,
+        pairs: 3,
+        pin_core: None,
+        allow_dirty: false,
+    })
+    .expect_err("missing baseline output file must fail init");
+    assert!(
+        missing_base_err.contains("baseline did not produce declared output file")
+            && missing_base_err.contains("out/does_not_exist.txt"),
+        "unexpected init error: {missing_base_err}"
+    );
+
+    // 2. Valid baseline with Windows-style relative path normalizes and captures output hash.
+    let init = init_session(InitParams {
+        path: Some(repo.path_str()),
+        bench_cmd: format!("{py} work.py"),
+        test_cmd: None,
+        build_cmd: None,
+        profile_cmd: None,
+        metric: MetricTarget::Wall,
+        max_rss_regression: None,
+        max_wall_regression: None,
+        output_files: vec![r".\out\result.txt".to_string()],
+        lock_files: Vec::new(),
+        auto_lock_tests: true,
+        equivalence: EquivalencePolicy::Exact,
+        min_speedup: 1.03,
+        alpha: 0.05,
+        warmup: 0,
+        pairs: 3,
+        pin_core: None,
+        allow_dirty: false,
+    })
+    .expect("init with declared output file succeeds");
+    assert!(init
+        .baseline
+        .output_snapshot
+        .output_file_hashes
+        .contains_key("out/result.txt"));
+    let out_file = repo.path.join("out").join("result.txt");
+    assert!(
+        out_file.is_file(),
+        "stale baseline output file should exist on disk before candidate runs"
+    );
+
+    // 3. Candidate exits 0 with matching stdout but does NOT produce out/result.txt.
+    // Stale baseline file on disk must be cleared so it cannot masquerade as fresh output.
+    fs::write(repo.path.join("work.py"), "print('ok')\n").unwrap();
+    let missing_eval = evaluate_session(EvaluateParams {
+        path: Some(repo.path_str()),
+        pairs: Some(3),
+        warmup: Some(0),
+        ..Default::default()
+    })
+    .expect("missing candidate output file returns EquivalenceFail record");
+    assert_eq!(missing_eval.verdict, EvalVerdict::EquivalenceFail);
+    let eq = missing_eval
+        .equivalence
+        .as_ref()
+        .expect("equivalence details present");
+    assert!(!eq.passed);
+    assert!(eq.exit_code_match);
+    assert!(eq.stdout_match);
+    assert!(!eq.files_match);
+    assert!(
+        eq.details.contains("out/result.txt") && eq.details.contains("missing"),
+        "unexpected details: {}",
+        eq.details
+    );
+
+    // 4. Candidate produces mismatched content in out/result.txt -> EquivalenceFail.
+    fs::write(
+        repo.path.join("work.py"),
+        concat!(
+            "import os\n",
+            "os.makedirs('out', exist_ok=True)\n",
+            "with open(os.path.join('out', 'result.txt'), 'w', encoding='utf-8') as f:\n",
+            "    f.write('corrupted-result\\n')\n",
+            "print('ok')\n",
+        ),
+    )
+    .unwrap();
+    let mismatch_eval = evaluate_session(EvaluateParams {
+        path: Some(repo.path_str()),
+        pairs: Some(3),
+        warmup: Some(0),
+        ..Default::default()
+    })
+    .expect("mismatched output file returns EquivalenceFail record");
+    assert_eq!(mismatch_eval.verdict, EvalVerdict::EquivalenceFail);
+    let eq_bad = mismatch_eval
+        .equivalence
+        .as_ref()
+        .expect("equivalence details present");
+    assert!(!eq_bad.passed);
+    assert!(eq_bad.stdout_match);
+    assert!(!eq_bad.files_match);
+    assert!(
+        eq_bad.details.contains("out/result.txt"),
+        "unexpected details: {}",
+        eq_bad.details
+    );
+
+    // 5. Candidate produces matching content in out/result.txt -> equivalence passes.
+    fs::write(repo.path.join("work.py"), write_expected_py).unwrap();
+    let match_eval = evaluate_session(EvaluateParams {
+        path: Some(repo.path_str()),
+        pairs: Some(3),
+        warmup: Some(0),
+        ..Default::default()
+    })
+    .expect("matching output file evaluates cleanly");
+    assert_ne!(match_eval.verdict, EvalVerdict::EquivalenceFail);
+    let eq_ok = match_eval
+        .equivalence
+        .as_ref()
+        .expect("equivalence details present");
+    assert!(eq_ok.passed);
+    assert!(eq_ok.files_match);
+}

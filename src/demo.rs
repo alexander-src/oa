@@ -138,7 +138,8 @@ print('ok')
         .first()
         .map(|h| format!("{} ({:.1}% self)", h.function, h.self_pct))
         .unwrap_or_else(|| "none".to_string());
-    let sha_prefix = init.baseline.output_snapshot.stdout_sha256[..16].to_string();
+    let sha_prefix =
+        crate::guard::hash_prefix(&init.baseline.output_snapshot.stdout_sha256, 16).to_string();
 
     if !quiet {
         println!(

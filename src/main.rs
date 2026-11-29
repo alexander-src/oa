@@ -9,7 +9,7 @@ use oa::benchgen::{generate_benchmark, BenchGenParams};
 use oa::demo;
 use oa::discover::discover_repo;
 use oa::doctor;
-use oa::guard::EquivalencePolicy;
+use oa::guard::{hash_prefix, EquivalencePolicy};
 use oa::mcp;
 use oa::session::{
     checkpoint_session, clean_session, compare_commands, compare_git_revs, evaluate_session,
@@ -277,7 +277,7 @@ fn run_cli() -> Result<ExitCode, String> {
                 println!("Initialized oa session in {}", report.repo_root);
                 println!(
                     "  Baseline commit : {}",
-                    &report.baseline_commit[..10.min(report.baseline_commit.len())]
+                    hash_prefix(&report.baseline_commit, 10)
                 );
                 println!("  Locked files    : {} file(s)", report.locked_files.len());
                 println!(
@@ -291,7 +291,7 @@ fn run_cli() -> Result<ExitCode, String> {
                 }
                 println!(
                     "  Output SHA-256  : {}.. ({} bytes)",
-                    &report.baseline.output_snapshot.stdout_sha256[..16],
+                    hash_prefix(&report.baseline.output_snapshot.stdout_sha256, 16),
                     report.baseline.output_snapshot.stdout_bytes
                 );
                 println!(
@@ -968,8 +968,8 @@ fn run_cli() -> Result<ExitCode, String> {
                 println!("  Metric    : {:?}", st.metric);
                 println!(
                     "  Commits   : {} -> {}",
-                    &st.baseline_commit[..10.min(st.baseline_commit.len())],
-                    &st.best_commit[..10.min(st.best_commit.len())]
+                    hash_prefix(&st.baseline_commit, 10),
+                    hash_prefix(&st.best_commit, 10)
                 );
                 println!(
                     "  Wall time : {:.2} ms -> {:.2} ms",
@@ -1293,8 +1293,8 @@ fn run_cli() -> Result<ExitCode, String> {
                     } else {
                         "differs"
                     },
-                    &res.stdout_sha256_a[..16],
-                    &res.stdout_sha256_b[..16]
+                    hash_prefix(&res.stdout_sha256_a, 16),
+                    hash_prefix(&res.stdout_sha256_b, 16)
                 );
                 if let Some(ref file) = svg_path {
                     println!("SVG     : {file}");
@@ -1427,7 +1427,7 @@ fn run_cli() -> Result<ExitCode, String> {
                         rep.median_ms.unwrap_or(0.0),
                         rep.stdout_sha256
                             .as_deref()
-                            .map(|s| &s[..16.min(s.len())])
+                            .map(|s| hash_prefix(s, 16))
                             .unwrap_or("-")
                     );
                 }
