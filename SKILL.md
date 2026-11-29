@@ -14,7 +14,7 @@ Use `oa` whenever a user asks to optimize latency, throughput, CPU usage, or mem
 | `oa_discover` | Zero-config repo scanner: infer languages, build/test commands, and benchmark candidates |
 | `oa_benchgen` | Generate a deterministic benchmark harness when no benchmark exists in the repo |
 | `oa_init` | Lock test/bench files, snapshot `refs/oa/baseline` and `refs/oa/best`, capture output SHA-256, run initial profile |
-| `oa_profile` | Profile active session or standalone `cmd` (`auto`, `python`, `node`, `go`, `perf`, `sample`, `native`, `heaptrack`) with source snippets, live Linux `--heap-track` peak-live heap attribution, `pahole` struct padding, and `--diff-from` deltas |
+| `oa_profile` | Profile active session or standalone `cmd` (`auto`, `python`, `node`, `go`, `perf`, `sample`, `native`, `heaptrack`) with source snippets, live Linux `--heap-track` peak-live heap attribution, `pahole` struct padding, and `--diff-from` deltas (plus `--svg` diverging diff chart in CLI) |
 | `oa_evaluate` | Run Cheat Guard -> build -> locked tests -> SHA-256 equivalence -> balanced interleaved A/B pairs (`wall`, `rss`, or `pareto` with `--max-rss-regression` / `--max-wall-regression`) |
 | `oa_checkpoint` | Keep a verified win (`refs/oa/best` advances) or revert to best and log a dead end in `.oa/ledger.jsonl` |
 | `oa_verify` | Fresh end-to-end verification of `HEAD` vs `refs/oa/baseline` (15 interleaved pairs, Cheat Guard, tests, SHA-256 badge) |
@@ -22,7 +22,7 @@ Use `oa` whenever a user asks to optimize latency, throughput, CPU usage, or mem
 | `oa_ledger` | Full experiment history, Pareto frontier IDs, and ruled-out dead ends |
 | `oa_report` | Generate a PR-ready Markdown report, raw JSON ledger, or dark/light SVG chart (`format: "svg"`) |
 | `oa_diff` | Export the clean unified patch and diff stat between `refs/oa/baseline` and `refs/oa/best` |
-| `oa_compare` | Standalone interleaved A/B benchmark of two commands (`cmd_a`/`cmd_b`) or git revisions (`git_a`/`git_b` + `bench_cmd`) without initializing a session |
+| `oa_compare` | Standalone interleaved A/B benchmark of two commands (`cmd_a`/`cmd_b`) or git revisions (`git_a`/`git_b` + `bench_cmd`) with optional Linux `heap_track` peak-live diff (`--diff-svg` in CLI) without initializing a session |
 
 ## Standard Optimization Loop
 

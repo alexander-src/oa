@@ -367,6 +367,7 @@ fn standalone_compare_detects_speedup_and_equivalence() {
         alpha: 0.05,
         pin_core: None,
         check_output: true,
+        heap_track: false,
     })
     .expect("standalone compare");
     assert!(res.outputs_identical);
@@ -628,6 +629,7 @@ fn compare_git_revs_detects_speedup_and_cleans_worktrees() {
         alpha: 0.05,
         pin_core: None,
         check_output: true,
+        heap_track: false,
     })
     .expect("compare_git_revs should succeed");
 
@@ -1012,10 +1014,92 @@ fn pareto_compare_svg_renders_dual_wall_and_rss_sections() {
         alpha: 0.1,
         pin_core: None,
         check_output: true,
+        heap_track: false,
     })
     .expect("compare_commands");
     let svg = render_compare_svg(&res, SvgTheme::Dark);
     assert!(svg.contains("<svg "));
     assert!(svg.contains("WALL TIME (MEDIAN MS, LOWER IS BETTER)"));
     assert!(svg.contains("PEAK RSS (MIB, LOWER IS BETTER)"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn compare_heap_track_captures_native_peak_live_diff_and_renders_svg() {
+    use oa::session::{compare_commands, render_compare_markdown, CompareParams, MetricTarget};
+    use oa::svg::{render_heap_diff_svg, SvgTheme};
+    use std::process::Command;
+
+    let Some(cc) = oa::heaptrack::detect_c_compiler() else {
+        return;
+    };
+    let repo = TempRepo::new("compare_heap_track");
+    let src_a = repo.path.join("big.c");
+    let src_b = repo.path.join("small.c");
+    let bin_a = repo.path.join("big");
+    let bin_b = repo.path.join("small");
+    std::fs::write(
+        &src_a,
+        "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n__attribute__((noinline)) static int alloc_buf(size_t n){ char *volatile p = malloc(n); memset(p, 1, n); int v = p[n-1]; free(p); return v; }\nint main(void){ printf(\"ok %d\\n\", alloc_buf(4*1024*1024)); return 0; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &src_b,
+        "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n__attribute__((noinline)) static int alloc_buf(size_t n){ char *volatile p = malloc(n); memset(p, 1, n); int v = p[n-1]; free(p); return v; }\nint main(void){ printf(\"ok %d\\n\", alloc_buf(64*1024)); return 0; }\n",
+    )
+    .unwrap();
+    assert!(Command::new(cc)
+        .args([
+            "-O1",
+            "-g",
+            "-o",
+            bin_a.to_str().unwrap(),
+            src_a.to_str().unwrap()
+        ])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(cc)
+        .args([
+            "-O1",
+            "-g",
+            "-o",
+            bin_b.to_str().unwrap(),
+            src_b.to_str().unwrap()
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    let res = compare_commands(CompareParams {
+        path: Some(repo.path_str()),
+        cmd_a: bin_a.to_string_lossy().to_string(),
+        cmd_b: bin_b.to_string_lossy().to_string(),
+        env_vars: Vec::new(),
+        metric: MetricTarget::Rss,
+        max_rss_regression: None,
+        max_wall_regression: None,
+        pairs: 3,
+        warmup: 1,
+        min_speedup: 1.05,
+        alpha: 0.1,
+        pin_core: None,
+        check_output: true,
+        heap_track: true,
+    })
+    .expect("compare_commands with heap_track");
+
+    let hd = res
+        .heap_diff
+        .as_ref()
+        .expect("heap_diff should be captured");
+    assert!(hd.before_peak_live_kb > 3000.0);
+    assert!(hd.after_peak_live_kb < 500.0);
+    assert!(hd.peak_live_delta_pct < -80.0);
+    assert!(!hd.sites.is_empty());
+
+    let md = render_compare_markdown(&res);
+    assert!(md.contains("Peak-Live Heap Diff"));
+    let svg = render_heap_diff_svg(&res, hd, SvgTheme::Dark);
+    assert!(svg.starts_with("<svg ") && svg.contains("KiB"));
 }

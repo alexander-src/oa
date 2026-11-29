@@ -5,6 +5,8 @@ use std::process::Command;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde::{Deserialize, Serialize};
+
 use crate::profiler::AllocSite;
 #[cfg(target_os = "linux")]
 use crate::sha256::sha256_hex;
@@ -836,12 +838,146 @@ fn ensure_heaptrack_so() -> Result<PathBuf, String> {
     }
 }
 
+/// Per-allocation-site change between two native `--heap-track` captures.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeapSiteDelta {
+    pub site: String,
+    pub before_kb: f64,
+    pub after_kb: f64,
+    pub delta_kb: f64,
+    pub delta_pct: f64,
+}
+
+/// Differential summary comparing peak-live heap and churn between two runs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeapDiff {
+    pub before_peak_live_kb: f64,
+    pub after_peak_live_kb: f64,
+    pub peak_live_delta_pct: f64,
+    pub before_total_alloc_kb: f64,
+    pub after_total_alloc_kb: f64,
+    pub total_alloc_delta_pct: f64,
+    pub sites: Vec<HeapSiteDelta>,
+}
+
+fn normalize_alloc_site_key(site: &AllocSite) -> String {
+    let base_fn = site
+        .function
+        .as_deref()
+        .map(|f| {
+            f.split(" (peak live,")
+                .next()
+                .unwrap_or(f)
+                .split(" (churn only)")
+                .next()
+                .unwrap_or(f)
+                .trim()
+        })
+        .unwrap_or("");
+    let loc = if site.line > 0 {
+        format!("{}:{}", site.file, site.line)
+    } else {
+        site.file.clone()
+    };
+    if base_fn.is_empty() {
+        loc
+    } else if loc.is_empty() || loc == "unknown" {
+        base_fn.to_string()
+    } else {
+        format!("{base_fn} ({loc})")
+    }
+}
+
+/// Computes a per-site peak-live heap diff between two `HeapTrackSummary` snapshots.
+pub fn diff_heap_summaries(
+    before: &HeapTrackSummary,
+    after: &HeapTrackSummary,
+    max_sites: usize,
+) -> HeapDiff {
+    let mut before_map: BTreeMap<String, f64> = BTreeMap::new();
+    for s in &before.sites {
+        *before_map.entry(normalize_alloc_site_key(s)).or_insert(0.0) += s.size_kb;
+    }
+    let mut after_map: BTreeMap<String, f64> = BTreeMap::new();
+    for s in &after.sites {
+        *after_map.entry(normalize_alloc_site_key(s)).or_insert(0.0) += s.size_kb;
+    }
+
+    let mut keys: Vec<String> = before_map.keys().chain(after_map.keys()).cloned().collect();
+    keys.sort();
+    keys.dedup();
+
+    let mut sites: Vec<HeapSiteDelta> = keys
+        .into_iter()
+        .filter_map(|site| {
+            let b = *before_map.get(&site).unwrap_or(&0.0);
+            let a = *after_map.get(&site).unwrap_or(&0.0);
+            let delta = ((a - b) * 100.0).round() / 100.0;
+            if delta.abs() < 0.05 {
+                return None;
+            }
+            let delta_pct = if b > 0.0 {
+                (((a - b) / b) * 1000.0).round() / 10.0
+            } else {
+                100.0
+            };
+            Some(HeapSiteDelta {
+                site,
+                before_kb: (b * 100.0).round() / 100.0,
+                after_kb: (a * 100.0).round() / 100.0,
+                delta_kb: delta,
+                delta_pct,
+            })
+        })
+        .collect();
+
+    sites.sort_by(|x, y| {
+        y.delta_kb
+            .abs()
+            .total_cmp(&x.delta_kb.abs())
+            .then_with(|| x.site.cmp(&y.site))
+    });
+    sites.truncate(max_sites.max(1));
+
+    let peak_live_delta_pct = if before.peak_live_kb > 0.0 {
+        (((after.peak_live_kb - before.peak_live_kb) / before.peak_live_kb) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+    let total_alloc_delta_pct = if before.total_alloc_kb > 0.0 {
+        (((after.total_alloc_kb - before.total_alloc_kb) / before.total_alloc_kb) * 1000.0).round()
+            / 10.0
+    } else {
+        0.0
+    };
+
+    HeapDiff {
+        before_peak_live_kb: before.peak_live_kb,
+        after_peak_live_kb: after.peak_live_kb,
+        peak_live_delta_pct,
+        before_total_alloc_kb: before.total_alloc_kb,
+        after_total_alloc_kb: after.total_alloc_kb,
+        total_alloc_delta_pct,
+        sites,
+    }
+}
+
 /// Runs `cmd` under Linux `LD_PRELOAD=liboa_heaptrack.so` and returns symbolized peak-live heap sites.
-#[cfg(target_os = "linux")]
 pub fn run_native_heaptrack(
     cmd: &str,
     cwd: &Path,
     top_k: usize,
+) -> Result<HeapTrackSummary, String> {
+    run_native_heaptrack_with_env(cmd, cwd, top_k, &[])
+}
+
+/// Runs `cmd` under Linux `LD_PRELOAD=liboa_heaptrack.so` with optional extra environment variables.
+#[cfg(target_os = "linux")]
+pub fn run_native_heaptrack_with_env(
+    cmd: &str,
+    cwd: &Path,
+    top_k: usize,
+    env_vars: &[(String, String)],
 ) -> Result<HeapTrackSummary, String> {
     let so_path = ensure_heaptrack_so()?;
     let seq = HT_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -857,11 +993,16 @@ pub fn run_native_heaptrack(
         format!("{}:{existing_preload}", so_path.to_string_lossy())
     };
 
-    let run = Command::new("sh")
+    let mut command = Command::new("sh");
+    command
         .args(["-c", cmd])
         .current_dir(cwd)
         .env("LD_PRELOAD", preload)
-        .env("OA_HEAPTRACK_PREFIX", prefix.to_string_lossy().as_ref())
+        .env("OA_HEAPTRACK_PREFIX", prefix.to_string_lossy().as_ref());
+    for (k, v) in env_vars {
+        command.env(k, v);
+    }
+    let run = command
         .output()
         .map_err(|e| format!("failed to execute command under --heap-track: {e}"))?;
 
@@ -897,10 +1038,11 @@ pub fn run_native_heaptrack(
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn run_native_heaptrack(
+pub fn run_native_heaptrack_with_env(
     _cmd: &str,
     _cwd: &Path,
     _top_k: usize,
+    _env_vars: &[(String, String)],
 ) -> Result<HeapTrackSummary, String> {
     Err("--heap-track native LD_PRELOAD interposer is currently supported on Linux".to_string())
 }
@@ -939,5 +1081,65 @@ SITE\t17825792\t35651584\t2\t/tmp/relinker\t0x402000\t0x2000\t_convertSegment\n"
         assert_eq!(parsed.0, "Codegen::ScanCodeSection()");
         assert_eq!(parsed.1, "src/scanner.cpp");
         assert_eq!(parsed.2, 84);
+    }
+
+    #[test]
+    fn diffs_peak_live_heap_sites_and_strips_churn_suffix() {
+        let before = HeapTrackSummary {
+            exe: "/tmp/app_a".to_string(),
+            peak_live_kb: 2048.0,
+            total_alloc_kb: 10000.0,
+            total_alloc_count: 5000,
+            leaked_live_kb: 0.0,
+            sites: vec![
+                AllocSite {
+                    file: "src/walk.rs".to_string(),
+                    line: 42,
+                    size_kb: 1500.0,
+                    count: 1000,
+                    function: Some("walk_dir (peak live, 8000.0 KiB churn)".to_string()),
+                },
+                AllocSite {
+                    file: "src/tree.rs".to_string(),
+                    line: 10,
+                    size_kb: 500.0,
+                    count: 500,
+                    function: Some("build_node".to_string()),
+                },
+            ],
+        };
+        let after = HeapTrackSummary {
+            exe: "/tmp/app_b".to_string(),
+            peak_live_kb: 600.0,
+            total_alloc_kb: 2500.0,
+            total_alloc_count: 800,
+            leaked_live_kb: 0.0,
+            sites: vec![
+                AllocSite {
+                    file: "src/walk.rs".to_string(),
+                    line: 42,
+                    size_kb: 200.0,
+                    count: 200,
+                    function: Some("walk_dir".to_string()),
+                },
+                AllocSite {
+                    file: "src/cache.rs".to_string(),
+                    line: 15,
+                    size_kb: 120.0,
+                    count: 10,
+                    function: Some("init_cache".to_string()),
+                },
+            ],
+        };
+        let diff = diff_heap_summaries(&before, &after, 8);
+        assert!((diff.peak_live_delta_pct - (-70.7)).abs() < 0.2);
+        assert!((diff.total_alloc_delta_pct - (-75.0)).abs() < 0.2);
+        assert_eq!(diff.sites.len(), 3);
+        assert_eq!(diff.sites[0].site, "walk_dir (src/walk.rs:42)");
+        assert!((diff.sites[0].delta_kb - (-1300.0)).abs() < 0.01);
+        assert_eq!(diff.sites[1].site, "build_node (src/tree.rs:10)");
+        assert!((diff.sites[1].delta_kb - (-500.0)).abs() < 0.01);
+        assert_eq!(diff.sites[2].site, "init_cache (src/cache.rs:15)");
+        assert!((diff.sites[2].delta_kb - 120.0).abs() < 0.01);
     }
 }
