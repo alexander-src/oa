@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::discover::{
     discover_repo, find_local_pytest, has_python_unittest_files, is_timing_benchmark_runner,
-    parse_makefile_test_target,
+    parse_cargo_toml, parse_makefile_test_target,
 };
 use crate::git;
 use crate::runner;
@@ -144,12 +144,9 @@ fn detect_cpp_strategy(
 
 fn detect_rust_bin_name(root: &Path) -> Option<String> {
     let raw = fs::read_to_string(root.join("Cargo.toml")).ok()?;
-    raw.lines().find_map(|line| {
-        let t = line.trim();
-        t.strip_prefix("name")
-            .and_then(|r| r.trim_start().strip_prefix('='))
-            .map(|v| v.trim().trim_matches('"').trim_matches('\'').to_string())
-    })
+    let info = parse_cargo_toml(&raw);
+    info.package_name
+        .or_else(|| info.bin_names.into_iter().next())
 }
 
 fn generate_python_harness(root: &Path, use_pytest: bool) -> String {
