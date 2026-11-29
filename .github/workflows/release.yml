@@ -19,17 +19,31 @@ jobs:
             target: x86_64-unknown-linux-gnu
             asset: oa-linux-x86_64.tar.gz
             bin: oa
+            linker: ""
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            asset: oa-linux-aarch64.tar.gz
+            bin: oa
+            linker: aarch64-linux-gnu-gcc
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset: oa-windows-x86_64.zip
             bin: oa.exe
+            linker: ""
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - name: Install Linux aarch64 cross-linker
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
       - name: Build release binary
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
         run: cargo build --release --target ${{ matrix.target }}
       - name: Package Unix archive
         if: runner.os != 'Windows'
@@ -65,6 +79,7 @@ jobs:
         run: |
           ls -lh
           test -f oa-linux-x86_64.tar.gz
+          test -f oa-linux-aarch64.tar.gz
           test -f oa-windows-x86_64.zip
           sha256sum oa-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -75,30 +90,35 @@ jobs:
           generate_release_notes: true
 
   build-macos:
-    name: Build aarch64-apple-darwin
+    name: Build macOS (arm64 + x86_64)
     runs-on: macos-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin
-      - name: Build release binary
-        run: cargo build --release --target aarch64-apple-darwin
-      - name: Package macOS archive
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build release binaries
         run: |
-          mkdir -p dist
-          cp target/aarch64-apple-darwin/release/oa dist/
-          cp README.md LICENSE SKILL.md dist/
-          tar -czf oa-macos-arm64.tar.gz -C dist .
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+      - name: Package macOS archives
+        run: |
+          mkdir -p dist-arm64 dist-x64
+          cp target/aarch64-apple-darwin/release/oa README.md LICENSE SKILL.md dist-arm64/
+          tar -czf oa-macos-arm64.tar.gz -C dist-arm64 .
+          cp target/x86_64-apple-darwin/release/oa README.md LICENSE SKILL.md dist-x64/
+          tar -czf oa-macos-x86_64.tar.gz -C dist-x64 .
       - uses: actions/upload-artifact@v4
         with:
-          name: oa-macos-arm64.tar.gz
-          path: oa-macos-arm64.tar.gz
+          name: oa-macos-archives
+          path: |
+            oa-macos-arm64.tar.gz
+            oa-macos-x86_64.tar.gz
 
   attach-macos:
-    name: Attach macOS binary to Release
+    name: Attach macOS binaries to Release
     needs: [publish, build-macos]
     if: ${{ needs.publish.result == 'success' && needs.build-macos.result == 'success' }}
     runs-on: ubuntu-latest
@@ -107,16 +127,18 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
-      - name: Refresh SHA256SUMS with macOS archive
+      - name: Refresh SHA256SUMS with macOS archives
         working-directory: artifacts
         run: |
           ls -lh
           test -f oa-macos-arm64.tar.gz
+          test -f oa-macos-x86_64.tar.gz
           sha256sum oa-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Upload macOS asset and updated checksums
+      - name: Upload macOS assets and updated checksums
         uses: softprops/action-gh-release@v2
         with:
           files: |
             artifacts/oa-macos-arm64.tar.gz
+            artifacts/oa-macos-x86_64.tar.gz
             artifacts/SHA256SUMS.txt

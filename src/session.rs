@@ -2248,6 +2248,11 @@ pub fn compare_git_revs(params: CompareGitParams) -> Result<CompareResult, Strin
 
 /// Formats a standalone `oa compare` result as a GitHub-flavored Markdown table.
 pub fn render_compare_markdown(res: &CompareResult) -> String {
+    render_compare_markdown_with_footer(res, true)
+}
+
+/// Formats a standalone `oa compare` result as Markdown with an optional one-line attribution footer.
+pub fn render_compare_markdown_with_footer(res: &CompareResult, include_footer: bool) -> String {
     let unit = res.metric.unit();
     let rss_row = match (res.peak_rss_a_kb, res.peak_rss_b_kb) {
         (Some(a), Some(b)) if a > 0 => {
@@ -2329,6 +2334,12 @@ pub fn render_compare_markdown(res: &CompareResult) -> String {
                 ));
             }
         }
+    }
+    if include_footer {
+        out.push_str(
+            "\n<sub>Measured with <a href=\"https://github.com/alexander-src/oa\">oa</a> \
+             (interleaved A/B, Mann-Whitney U, SHA-256 output check).</sub>\n",
+        );
     }
     out
 }

@@ -107,6 +107,134 @@ fn detect_python_bin() -> &'static str {
     }
 }
 
+pub(crate) fn command_in_path(bin: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return true;
+        }
+        if cfg!(windows) && dir.join(format!("{bin}.exe")).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn find_local_pytest(root: &Path) -> Option<String> {
+    let local_candidates = if cfg!(windows) {
+        [".venv/Scripts/pytest.exe", "venv/Scripts/pytest.exe"]
+    } else {
+        [".venv/bin/pytest", "venv/bin/pytest"]
+    };
+    for rel in local_candidates {
+        if root.join(rel).is_file() {
+            return Some(rel.to_string());
+        }
+    }
+    if command_in_path("pytest") {
+        return Some("pytest".to_string());
+    }
+    let py = detect_python_bin();
+    if let Ok(out) = std::process::Command::new(py)
+        .args(["-m", "pytest", "--version"])
+        .output()
+    {
+        if out.status.success() {
+            return Some(format!("{py} -m pytest"));
+        }
+    }
+    None
+}
+
+pub(crate) fn has_python_unittest_files(root: &Path) -> bool {
+    let files = find_files_matching(root, "", 2, |p| {
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        name.starts_with("test") && name.ends_with(".py")
+    });
+    for f in files {
+        if let Ok(txt) = fs::read_to_string(&f) {
+            if txt.contains("unittest") || txt.contains("TestCase") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn parse_makefile_test_target(root: &Path) -> (Option<String>, Option<String>) {
+    let mf = if root.join("Makefile").is_file() {
+        root.join("Makefile")
+    } else if root.join("GNUmakefile").is_file() {
+        root.join("GNUmakefile")
+    } else {
+        return (None, None);
+    };
+    let Ok(raw) = fs::read_to_string(&mf) else {
+        return (None, None);
+    };
+    let mut has_test = false;
+    let mut has_check = false;
+    let mut built_test_bin: Option<String> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((lhs, _)) = line.split_once(':') {
+            if !lhs.starts_with('\t') && !lhs.starts_with(' ') && !lhs.contains('=') {
+                for tok in lhs.split_whitespace() {
+                    if tok == "test" {
+                        has_test = true;
+                    } else if tok == "check" {
+                        has_check = true;
+                    }
+                }
+            }
+        }
+        if built_test_bin.is_none() {
+            let toks: Vec<&str> = trimmed.split_whitespace().collect();
+            for win in toks.windows(2) {
+                if win[0] == "-o" {
+                    let candidate = win[1].trim_matches('"').trim_matches('\'');
+                    let lower = candidate.to_ascii_lowercase();
+                    if !candidate.starts_with('$')
+                        && !candidate.contains('/')
+                        && (lower.contains("test") || lower.contains("bench"))
+                    {
+                        built_test_bin = Some(format!("./{candidate}"));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let test_cmd = if has_test {
+        Some("make test".to_string())
+    } else if has_check {
+        Some("make check".to_string())
+    } else {
+        built_test_bin.clone()
+    };
+    (test_cmd, built_test_bin)
+}
+
+pub(crate) fn is_timing_benchmark_runner(cmd: &str) -> bool {
+    let low = cmd.to_ascii_lowercase();
+    low.contains("cargo bench")
+        || (low.contains("go test") && low.contains("-bench"))
+        || low.contains("pytest-benchmark")
+        || low.contains("--benchmark-only")
+}
+
 fn shell_quote_arg(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\\\""))
 }
@@ -144,12 +272,24 @@ pub fn discover_repo(path: Option<&str>) -> Result<DiscoverReport, String> {
                 .map(|v| v.trim().trim_matches('"').trim_matches('\'').to_string())
         });
 
+        let uses_criterion = cargo_txt.contains("criterion");
         for bench_file in find_files_matching(&root, "benches", 1, |p| {
             p.extension().and_then(|e| e.to_str()) == Some("rs")
         }) {
             if let Some(stem) = bench_file.file_stem().and_then(|s| s.to_str()) {
+                let bench_src = fs::read_to_string(&bench_file).unwrap_or_default();
+                let is_criterion = bench_src.contains("criterion_main")
+                    || bench_src.contains("criterion::")
+                    || (uses_criterion && bench_src.contains("Criterion"));
+                let cmd = if is_criterion {
+                    format!(
+                        "cargo bench --bench {stem} -- --sample-size 10 --warm-up-time 0.1 --measurement-time 0.3 --noplot"
+                    )
+                } else {
+                    format!("cargo bench --bench {stem}")
+                };
                 bench_candidates.push(BenchCandidate {
-                    cmd: format!("cargo bench --bench {stem}"),
+                    cmd,
                     kind: "cargo-bench".to_string(),
                     source: rel_str(&root, &bench_file),
                     confidence: "high".to_string(),
@@ -203,10 +343,42 @@ pub fn discover_repo(path: Option<&str>) -> Result<DiscoverReport, String> {
             "Build C/C++ with -DCMAKE_BUILD_TYPE=RelWithDebInfo so oa profile resolves ELF file:line hotspots and pahole DWARF struct padding."
                 .to_string(),
         );
-    } else if root.join("Makefile").is_file() && build_system.is_none() {
+    } else if (root.join("Makefile").is_file() || root.join("GNUmakefile").is_file())
+        && build_system.is_none()
+    {
         build_system = Some("make".to_string());
         suggested_build_cmd = Some("make -j".to_string());
-        suggested_test_cmd = Some("make test".to_string());
+
+        let has_cpp = !find_files_matching(&root, "", 2, |p| {
+            matches!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("cpp" | "cc" | "cxx" | "hpp" | "hh")
+            )
+        })
+        .is_empty();
+        let has_c = !find_files_matching(&root, "", 2, |p| {
+            p.extension().and_then(|e| e.to_str()) == Some("c")
+        })
+        .is_empty();
+        if has_cpp {
+            push_unique(&mut languages, "cpp");
+        }
+        if has_c {
+            push_unique(&mut languages, "c");
+        }
+
+        let (mf_test, mf_bin) = parse_makefile_test_target(&root);
+        if let Some(tcmd) = mf_test {
+            suggested_test_cmd = Some(tcmd);
+        }
+        if let Some(bin_cmd) = mf_bin {
+            bench_candidates.push(BenchCandidate {
+                cmd: bin_cmd,
+                kind: "make-test-bin".to_string(),
+                source: "Makefile".to_string(),
+                confidence: "medium".to_string(),
+            });
+        }
     }
 
     // 3. Go (go.mod)
@@ -324,7 +496,17 @@ pub fn discover_repo(path: Option<&str>) -> Result<DiscoverReport, String> {
             && has_py_manifest
             && (root.join("tests").is_dir() || root.join("pytest.ini").is_file())
         {
-            suggested_test_cmd = Some("pytest -q".to_string());
+            if let Some(pytest_bin) = find_local_pytest(&root) {
+                suggested_test_cmd = Some(format!("{pytest_bin} -q"));
+            } else if has_python_unittest_files(&root) {
+                suggested_test_cmd =
+                    Some(format!("{} -m unittest discover -q", detect_python_bin()));
+            } else {
+                notes.push(
+                    "Detected Python tests/, but pytest is not installed in PATH or .venv; install pytest or pass --test explicitly."
+                        .to_string(),
+                );
+            }
         }
         let py = detect_python_bin();
         for pb in py_benches {
@@ -376,6 +558,9 @@ pub fn discover_repo(path: Option<&str>) -> Result<DiscoverReport, String> {
     if let Some(ref t) = suggested_test_cmd {
         init_parts.push(format!("--test {}", shell_quote_arg(t)));
         run_parts.push(format!("--test {}", shell_quote_arg(t)));
+        if is_timing_benchmark_runner(&primary_bench) {
+            init_parts.push(format!("--oracle {}", shell_quote_arg(t)));
+        }
     }
 
     if bench_candidates.is_empty() {

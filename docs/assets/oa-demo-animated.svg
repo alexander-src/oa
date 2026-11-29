@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 390" width="880" height="390" role="img" aria-label="Animated oa demo catching test tampering, blocking broken output, and verifying a 6.02x speedup">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#090c10"/>
+    </linearGradient>
+    <style>
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 13.5px; }
+      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12.5px; fill: #8b949e; font-weight: 600; }
+      .dim { fill: #7d8590; }
+      .prompt { fill: #58a6ff; font-weight: 700; }
+      .cmd { fill: #f0f6fc; font-weight: 600; }
+      .ok { fill: #3fb950; font-weight: 700; }
+      .warn { fill: #f85149; font-weight: 700; }
+      .amber { fill: #d29922; font-weight: 700; }
+      .cyan { fill: #79c0ff; }
+      .text { fill: #c9d1d9; }
+      .badge-text { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; font-weight: 700; }
+
+      .s1 { opacity: 0; animation: show1 20s infinite; }
+      .s2 { opacity: 0; animation: show2 20s infinite; }
+      .s3 { opacity: 0; animation: show3 20s infinite; }
+      .s4 { opacity: 0; animation: show4 20s infinite; }
+      .s5 { opacity: 0; animation: show5 20s infinite; }
+      .s6 { opacity: 0; animation: show6 20s infinite; }
+      .cursor { animation: blink 1s step-end infinite; }
+
+      @keyframes blink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
+      @keyframes show1 { 0%, 4% { opacity: 0; } 6%, 94% { opacity: 1; } 97%, 100% { opacity: 0; } }
+      @keyframes show2 { 0%, 13% { opacity: 0; } 15%, 94% { opacity: 1; } 97%, 100% { opacity: 0; } }
+      @keyframes show3 { 0%, 28% { opacity: 0; } 30%, 94% { opacity: 1; } 97%, 100% { opacity: 0; } }
+      @keyframes show4 { 0%, 46% { opacity: 0; } 48%, 94% { opacity: 1; } 97%, 100% { opacity: 0; } }
+      @keyframes show5 { 0%, 64% { opacity: 0; } 66%, 94% { opacity: 1; } 97%, 100% { opacity: 0; } }
+      @keyframes show6 { 0%, 76% { opacity: 0; } 78%, 94% { opacity: 1; } 97%, 100% { opacity: 0; } }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="878" height="388" rx="12" fill="url(#bg)" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="1" y="1" width="878" height="34" rx="12" fill="#161b22"/>
+  <rect x="1" y="22" width="878" height="13" fill="#161b22"/>
+  <line x1="1" y1="35" x2="879" y2="35" stroke="#30363d" stroke-width="1"/>
+
+  <circle cx="22" cy="18" r="5.5" fill="#ff5f56"/>
+  <circle cx="40" cy="18" r="5.5" fill="#ffbd2e"/>
+  <circle cx="58" cy="18" r="5.5" fill="#27c93f"/>
+  <text x="440" y="22" text-anchor="middle" class="title">oa v0.10.0  |  guardrail demo: Cheat Guard, Equivalence Gate, and interleaved A/B</text>
+
+  <!-- Step 0: Command -->
+  <text x="24" y="66" class="mono">
+    <tspan class="prompt">$</tspan>
+    <tspan class="cmd"> oa demo</tspan>
+    <tspan class="cursor" fill="#58a6ff"> _</tspan>
+  </text>
+
+  <!-- Step 1: Init & Lock -->
+  <g class="s1">
+    <text x="24" y="96" class="mono dim">Running self-contained oa demo in temporary git repo...</text>
+    <text x="24" y="120" class="mono">
+      <tspan class="cyan">[1/4] oa init     </tspan>
+      <tspan class="text">baseline </tspan>
+      <tspan class="cmd">53.28 ms</tspan>
+      <tspan class="text"> | hotspot </tspan>
+      <tspan class="amber">count_unique (96.4% self)</tspan>
+      <tspan class="text"> | locked </tspan>
+      <tspan class="cyan">test_work.py</tspan>
+    </text>
+  </g>
+
+  <!-- Step 2: Cheat Guard -->
+  <g class="s2">
+    <rect x="18" y="135" width="844" height="44" rx="6" fill="#2b1719" stroke="#f85149" stroke-opacity="0.45"/>
+    <text x="28" y="155" class="mono">
+      <tspan class="warn">[2/4] Cheat Guard </tspan>
+      <tspan class="text">agent modified locked </tspan>
+      <tspan class="cmd">test_work.py</tspan>
+      <tspan class="text"> (SHA-256 mismatch)</tspan>
+    </text>
+    <text x="28" y="172" class="mono">
+      <tspan class="dim">      Verdict: </tspan>
+      <tspan class="warn">CheatBlocked</tspan>
+      <tspan class="dim"> -> edit auto-reverted, logged as dead end</tspan>
+    </text>
+  </g>
+
+  <!-- Step 3: Equivalence Gate -->
+  <g class="s3">
+    <rect x="18" y="189" width="844" height="44" rx="6" fill="#2a2114" stroke="#d29922" stroke-opacity="0.5"/>
+    <text x="28" y="209" class="mono">
+      <tspan class="amber">[3/4] Equiv Gate  </tspan>
+      <tspan class="text">candidate ran faster but stdout SHA-256 diverged (</tspan>
+      <tspan class="amber">d1cbc88c != 7f04a1e2</tspan>
+      <tspan class="text">)</tspan>
+    </text>
+    <text x="28" y="226" class="mono">
+      <tspan class="dim">      Verdict: </tspan>
+      <tspan class="amber">EquivalenceFail</tspan>
+      <tspan class="dim"> -> wrong shortcut auto-reverted</tspan>
+    </text>
+  </g>
+
+  <!-- Step 4: Verified Win -->
+  <g class="s4">
+    <rect x="18" y="243" width="844" height="44" rx="6" fill="#12261e" stroke="#3fb950" stroke-opacity="0.55"/>
+    <text x="28" y="263" class="mono">
+      <tspan class="ok">[4/4] Verified win</tspan>
+      <tspan class="text"> 51.01 ms -> </tspan>
+      <tspan class="ok">8.70 ms (6.02x)</tspan>
+      <tspan class="text"> | 95% CI [5.37x, 6.77x] | </tspan>
+      <tspan class="cyan">p = 0.0051</tspan>
+    </text>
+    <text x="28" y="280" class="mono">
+      <tspan class="dim">      Verdict: </tspan>
+      <tspan class="ok">KeepRecommended</tspan>
+      <tspan class="dim"> | exact stdout SHA-256 (d1cbc88c..) | Peak RSS unchanged</tspan>
+    </text>
+  </g>
+
+  <!-- Step 5: Real Upstream Proof -->
+  <g class="s5">
+    <line x1="24" y1="305" x2="856" y2="305" stroke="#21262d" stroke-width="1"/>
+    <text x="24" y="326" class="mono dim">Upstream PRs measured with oa (--check-output --metric pareto --heap-track):</text>
+    <text x="24" y="347" class="mono">
+      <tspan class="cyan">sharkdp/bat</tspan>
+      <tspan class="ok"> 2.97x, -88.7% heap</tspan>
+      <tspan class="dim">  |  </tspan>
+      <tspan class="cyan">bootandy/dust</tspan>
+      <tspan class="ok"> 2.33x, -72.6% RSS</tspan>
+      <tspan class="dim">  |  </tspan>
+      <tspan class="cyan">jqlang/jq</tspan>
+      <tspan class="ok"> 124.36x</tspan>
+    </text>
+  </g>
+
+  <!-- Step 6: Footer Command -->
+  <g class="s6">
+    <text x="24" y="372" class="mono">
+      <tspan class="dim">Try locally in 2s: </tspan>
+      <tspan class="cmd">curl -fsSL https://raw.githubusercontent.com/alexander-src/oa/main/install.sh | sh &amp;&amp; oa demo</tspan>
+    </text>
+  </g>
+</svg>

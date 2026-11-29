@@ -2,28 +2,32 @@
 
 # oa
 
-**Optimize Anything: profiling, equivalence gating, and interleaved A/B benchmarking for coding agents.**
+**Rust guardrail that stops coding agents from faking benchmarks, loosening tests, or bloating RAM.**
 
-[Quick start](#quick-start) · [Showcases](#showcases) · [Benchmarks](BENCHMARKS.md) · [How oa works](#how-oa-works) · [GitHub Action](#github-action) · [MCP & CLI](#mcp--cli) · [FAQ](#faq)
+[Quick start](#quick-start) · [Upstream PRs](#upstream-prs) · [Benchmarks](BENCHMARKS.md) · [How oa works](#how-oa-works) · [Limitations](#limitations) · [GitHub Action](#github-action) · [MCP & CLI](#mcp--cli)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/oa-hero-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/oa-hero-light.svg">
-  <img alt="Verified multi-language speedups and peak RSS reductions measured with oa" src="docs/assets/oa-hero-dark.svg" width="880">
-</picture>
+<img alt="Animated oa demo catching locked-test edits, blocking broken output, and verifying a 6.02x speedup" src="docs/assets/oa-demo-animated.svg" width="880">
 
 </div>
 
-Coding agents are good at rewriting code and bad at proving it got faster. Left to run ad-hoc `time` commands, they guess at bottlenecks, keep changes inside run-to-run noise, drop edge-case handling, or quietly loosen assertions to make a benchmark pass.
+Ask a coding agent to "make this faster" and it usually does one of four things: edits a test assertion, keeps a change inside run-to-run noise, breaks an edge case, or buys 10% less wall time at the cost of +40% RAM.
 
-`oa` is a single Rust binary (`1.6 MB`, `#![forbid(unsafe_code)]`, 2 direct dependencies) that runs as a local CLI, a stdio MCP server, and a reusable GitHub Action. It locks your tests and benchmark scripts with SHA-256 hashes, profiles Python, Node.js, Go, Linux `perf` (with ELF `file:line` source snippets and optional live `LD_PRELOAD` peak-heap attribution via `--heap-track`), and macOS `sample`, synthesizes deterministic benchmarks when none exist (`oa benchgen`), verifies exact output equivalence, runs balanced interleaved A/B pairs against a detached git shadow worktree of your baseline, tracks wall time and peak RSS jointly (`--metric pareto`) on Linux, macOS, and Windows, and exports PR-ready patches, Markdown tables, and dual-axis SVG charts.
+`oa` is a single Rust binary (`1.6 MB`, `#![forbid(unsafe_code)]`, 2 direct dependencies) that runs as a local CLI, a stdio MCP server, and a reusable GitHub Action. It locks tests and benchmark scripts with SHA-256 hashes (Cheat Guard), verifies exact stdout/file output equivalence, profiles Python (scripts, `-m`, and inline `-c`), Node.js, Go, Linux `perf` (with ELF `file:line` snippets and live `LD_PRELOAD` peak-heap attribution via `--heap-track`), and macOS `sample`, runs balanced interleaved A/B pairs against a detached git shadow worktree of your baseline, gates wall time and peak RSS jointly (`--metric pareto`), and exports PR-ready Markdown tables, SVG charts, and git patches.
 
 ## Quick start
 
 ### Install
 
+Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`):
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/alexander-src/oa/main/install.sh | sh
+```
+
+Or run with zero global install via Node 18+ (verifies `SHA256SUMS.txt` automatically):
+
+```bash
+npx oa-agents setup
 ```
 
 Or build from source with Cargo:
@@ -32,7 +36,7 @@ Or build from source with Cargo:
 cargo install --git https://github.com/alexander-src/oa.git
 ```
 
-Prebuilt binaries for Linux, Windows, and macOS (with `SHA256SUMS.txt`) are attached to [GitHub Releases](https://github.com/alexander-src/oa/releases).
+Prebuilt binaries for Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and Windows (`x86_64`) with `SHA256SUMS.txt` are attached to [GitHub Releases](https://github.com/alexander-src/oa/releases).
 
 ### Try it in 1 second
 
@@ -116,85 +120,70 @@ oa benchgen --out .oa/generated_bench.py
 
 To optimize memory footprint or both latency and memory together, pass `--metric rss` or `--metric pareto` (with optional `--max-rss-regression 1.05` / `--max-wall-regression 1.05`) to `oa init`, `oa evaluate`, `oa verify`, `oa run`, or `oa compare`. Bundled walkthroughs live under [`examples/slow_log_parser`](examples/slow_log_parser) (`--metric wall`) and [`examples/ram_aggregator`](examples/ram_aggregator) (`--metric rss`).
 
-## Showcases
+## Upstream PRs
 
-Verified upstream pull requests and full session ledgers (profile diffs, hardware counters, rejected dead ends, and apply-ready patches) across C, C++20, Rust, Python, and TypeScript/Node.js. See [`BENCHMARKS.md`](BENCHMARKS.md) for full reproduction details and command lines:
+Every row below is an upstream pull request measured with `oa` (`--check-output`, `--metric pareto`, and `--heap-track`). Full reproduction commands and additional local showcases (`Textualize/rich`, `Keats/tera`, `DaveGamble/cJSON`, `nodeca/js-yaml`, `Python-Markdown`, `brave/adblock-rust`) live in [`BENCHMARKS.md`](BENCHMARKS.md).
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/oa-hero-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/oa-hero-light.svg">
+    <img alt="Verified multi-language speedups and peak RSS reductions measured with oa" src="docs/assets/oa-hero-dark.svg" width="840">
+  </picture>
+</p>
 
 <table>
   <thead>
     <tr>
       <th>Target</th>
+      <th>Status</th>
       <th>Verified result</th>
       <th>Verification</th>
-      <th>Patch / PR</th>
+      <th>PR</th>
     </tr>
   </thead>
   <tbody>
     <tr>
-      <td><a href="https://github.com/sharkdp/bat/pull/4165"><strong>sharkdp/bat</strong></a><br><sub>Rust · 56k+ stars · <code>linux:perf+heap-track</code></sub></td>
+      <td><a href="https://github.com/sharkdp/bat/pull/4154"><strong>sharkdp/bat</strong></a><br><sub>Rust · 61k+ stars</sub></td>
+      <td><strong>Merged</strong> (<code>v0.26.0</code>)</td>
+      <td><strong>1.80x</strong> wrapped (<code>49.4&nbsp;→&nbsp;26.9&nbsp;ms</code>) · <strong>1.32x</strong> <code>--show-all</code> · <code>p=0.0000</code></td>
+      <td>Full upstream suite · identical SHA-256</td>
+      <td><a href="https://github.com/sharkdp/bat/pull/4154"><code>#4154</code></a></td>
+    </tr>
+    <tr>
+      <td><a href="https://github.com/Delgan/loguru/pull/1557"><strong>Delgan/loguru</strong></a><br><sub>Python · 22k+ stars</sub></td>
+      <td><strong>Merged</strong> (4 commits)</td>
+      <td><strong>1.04x to 1.16x</strong> per-record allocation cuts · <strong>-2.9%</strong> RSS</td>
+      <td>22/22 CI checks green</td>
+      <td><a href="https://github.com/Delgan/loguru/pull/1557"><code>#1557</code></a></td>
+    </tr>
+    <tr>
+      <td><a href="https://github.com/boykopovar/AnyPS5/pull/28125"><strong>boykopovar/AnyPS5</strong></a><br><sub>C++20 · PS5 relinker</sub></td>
+      <td><strong>Approved</strong> (2 reviews)</td>
+      <td><strong>3.26x to 5.03x</strong> rewrite pass · <strong>1.70x</strong> x64 decoder (<a href="https://github.com/boykopovar/AnyPS5/pull/28223"><code>#28223</code></a>)<br><strong>-67.0% to -67.5% peak RSS</strong> (<code>164.9&nbsp;→&nbsp;54.4&nbsp;MiB</code>)</td>
+      <td>36/36 CTests + 472k-vector oracle · exact byte output</td>
+      <td><a href="https://github.com/boykopovar/AnyPS5/pull/28125"><code>#28125</code></a></td>
+    </tr>
+    <tr>
+      <td><a href="https://github.com/sharkdp/bat/pull/4165"><strong>sharkdp/bat</strong></a><br><sub>Rust · 61k+ stars · <code>--heap-track</code></sub></td>
+      <td>Open (CI green)</td>
       <td><strong>2.97x</strong> plain/piped 1.76 MB (<code>11.5&nbsp;→&nbsp;3.9&nbsp;ms</code>) · <strong>1.70x</strong> full style<br><strong>-88.7% peak-live heap</strong> · <strong>-94.3%</strong> heap churn · <code>p=0.0000</code></td>
-      <td>503/503 cargo tests pass<br>identical SHA-256 across 4 modes</td>
-      <td><a href="https://github.com/sharkdp/bat/pull/4165"><code>PR #4165</code></a></td>
+      <td>503/503 cargo tests · identical SHA-256 across 5 workloads</td>
+      <td><a href="https://github.com/sharkdp/bat/pull/4165"><code>#4165</code></a></td>
     </tr>
     <tr>
-      <td><a href="https://github.com/bootandy/dust/pull/664"><strong>bootandy/dust</strong></a><br><sub>Rust · 12.8k stars · <code>linux:perf+heaptrack</code></sub></td>
+      <td><a href="https://github.com/bootandy/dust/pull/664"><strong>bootandy/dust</strong></a><br><sub>Rust · 12.8k stars</sub></td>
+      <td>Open (CI green)</td>
       <td><strong>2.10x</strong> <code>-D</code> (<code>48.8&nbsp;→&nbsp;23.3&nbsp;ms</code>) · <strong>2.33x</strong> <code>-t</code> · <strong>1.56x</strong> default<br><strong>-56.6% to -72.6% peak RSS</strong> (<code>60.2&nbsp;→&nbsp;16.5&nbsp;MiB</code>) · <code>p=0.0000</code></td>
-      <td>90/90 cargo tests pass<br>identical SHA-256 across 16 CLI flags</td>
-      <td><a href="https://github.com/bootandy/dust/pull/664"><code>PR #664</code></a></td>
+      <td>90/90 cargo tests · identical SHA-256 across 16 CLI flags</td>
+      <td><a href="https://github.com/bootandy/dust/pull/664"><code>#664</code></a></td>
     </tr>
     <tr>
-      <td><a href="https://github.com/jqlang/jq/pull/3768"><strong>jqlang/jq</strong></a><br><sub>C (<code>-O2</code>) · 32k+ stars · <code>linux:perf+heaptrack</code></sub></td>
+      <td><a href="https://github.com/jqlang/jq/pull/3768"><strong>jqlang/jq</strong></a><br><sub>C (<code>-O2</code>) · 32k+ stars</sub></td>
+      <td>Open (CI green)</td>
       <td><strong>124.36x</strong> array diff numbers (<code>535.6&nbsp;→&nbsp;4.3&nbsp;ms</code>)<br><strong>69.76x</strong> strings · <strong>25.29x</strong> objects · <code>-0.8%</code> RSS · <code>p=0.0000</code></td>
-      <td>9/9 test suites pass<br>ASan/LSan/UBSan clean · exact SHA-256</td>
-      <td><a href="https://github.com/jqlang/jq/pull/3768"><code>PR #3768</code></a></td>
-    </tr>
-    <tr>
-      <td><a href="https://github.com/boykopovar/AnyPS5/pull/28125"><strong>boykopovar/AnyPS5</strong></a><br><sub>C++20 · PS5 binary relinker · <code>linux:perf</code></sub></td>
-      <td><strong>3.26x–5.03x</strong> rewrite pass · <strong>1.70x</strong> x64 decoder (<a href="https://github.com/boykopovar/AnyPS5/pull/28223"><code>#28223</code></a>)<br><strong>-67.0% to -67.5% peak RSS</strong> (<code>164.9&nbsp;→&nbsp;54.4&nbsp;MiB</code>)</td>
-      <td>36/36 CTests + 472k-vector oracle<br>exact byte output · <code>p=0.0000</code></td>
-      <td><a href="https://github.com/boykopovar/AnyPS5/pull/28125"><code>#28125</code></a> · <a href="https://github.com/boykopovar/AnyPS5/pull/28223"><code>#28223</code></a></td>
-    </tr>
-    <tr>
-      <td><a href="docs/showcases/rich.md"><strong>Textualize/rich</strong></a><br><sub>Python · 57k+ stars · <code>cProfile</code></sub></td>
-      <td><strong>3.69x</strong> Table render (<code>1047.8&nbsp;→&nbsp;283.6&nbsp;ms</code>)<br><strong>2.49x</strong> CLI · <strong>-20.3% peak RSS</strong> · <code>p=0.0000</code></td>
-      <td>954/954 pytest pass<br>exact ANSI SHA-256</td>
-      <td><a href="docs/showcases/rich.patch"><code>rich.patch</code></a></td>
-    </tr>
-    <tr>
-      <td><a href="docs/showcases/tera.md"><strong>Keats/tera</strong></a><br><sub>Rust · 4.4k+ stars · <code>linux:perf</code> srcline</sub></td>
-      <td><strong>2.98x</strong> suite (<code>130.5&nbsp;→&nbsp;43.9&nbsp;ms</code>, <code>5.27x</code> table)<br><strong>3.54x</strong> escape · <strong>-72.4% insns</strong> · <code>p=0.0000</code></td>
-      <td>99/99 cargo tests pass<br>caught 1 regression (<code>0.92x</code>)</td>
-      <td><a href="docs/showcases/tera.patch"><code>tera.patch</code></a></td>
-    </tr>
-    <tr>
-      <td><a href="docs/showcases/cjson.md"><strong>DaveGamble/cJSON</strong></a><br><sub>C (<code>-O3</code>) · 12k+ stars · <code>linux:perf</code></sub></td>
-      <td><strong>1.89x</strong> parse+print (<code>104.2&nbsp;→&nbsp;55.6&nbsp;ms</code>)<br><strong>-39.7% insns</strong> · <strong>-55.7% br-miss</strong> · <code>5.0 IPC</code></td>
-      <td>19/19 CTest pass (<code>-Werror</code>)<br>180 locked files · 1 file changed</td>
-      <td><a href="docs/showcases/cjson.patch"><code>cjson.patch</code></a></td>
-    </tr>
-    <tr>
-      <td><a href="docs/showcases/js-yaml.md"><strong>nodeca/js-yaml</strong></a><br><sub>TS/Node · 80M+ npm/wk · <code>v8-cpu-prof</code></sub></td>
-      <td><strong>1.77x</strong> <code>yaml.load</code> 6.9 MB (<code>78.3&nbsp;→&nbsp;44.2&nbsp;ms</code>)<br><strong>1.37x</strong> CLI · <strong>-32.8% peak RSS</strong> (<code>-58.5 MiB</code>)</td>
-      <td>1,633 core + spec tests pass<br>caught 1 noise edit (<code>p=0.0404</code>)</td>
-      <td><a href="docs/showcases/js-yaml.patch"><code>js-yaml.patch</code></a></td>
-    </tr>
-    <tr>
-      <td><a href="docs/showcases/python-markdown.md"><strong>Python-Markdown</strong></a><br><sub>Python · MkDocs engine · <code>cProfile</code></sub></td>
-      <td><strong>1.92x</strong> pure <code>convert</code> (<code>497.3&nbsp;→&nbsp;258.8&nbsp;ms</code>)<br><strong>1.53x</strong> CLI (<code>138.4&nbsp;→&nbsp;90.3&nbsp;ms</code>) · O(N^2) TOC fix</td>
-      <td>1,230/1,230 unittest pass<br>caught 1 noise edit (<code>p=0.1572</code>)</td>
-      <td><a href="docs/showcases/python-markdown.patch"><code>markdown.patch</code></a></td>
-    </tr>
-    <tr>
-      <td><a href="docs/showcases/adblock-rust.md"><strong>brave/adblock-rust</strong></a><br><sub>Rust · 134k rules · <code>linux:perf</code></sub></td>
-      <td><strong>1.05x</strong> (<code>142.7&nbsp;→&nbsp;136.1&nbsp;ms</code>, <code>p=0.0002</code>)<br><code>3.05 IPC</code> on already-tuned Rust</td>
-      <td>246/246 cargo tests pass<br>blocked 2 regressions + 2 noise</td>
-      <td><a href="docs/showcases/adblock-rust.patch"><code>adblock.patch</code></a></td>
-    </tr>
-    <tr>
-      <td><a href="docs/showcases/ram-aggregator.md"><strong>examples/ram_aggregator</strong></a><br><sub>Python · bundled <code>--metric rss</code> demo</sub></td>
-      <td><strong>8.34x less Peak RSS</strong> (<code>160.0&nbsp;→&nbsp;19.2&nbsp;MiB</code>)<br><code>-88.0%</code> RAM · <code>1.29x</code> wall speedup</td>
-      <td>exact SHA-256 (<code>6f5b1b2e</code>)<br><code>p=0.0002</code></td>
-      <td><a href="examples/ram_aggregator"><code>examples/</code></a></td>
+      <td>9/9 test suites · ASan/LSan/UBSan clean · exact SHA-256</td>
+      <td><a href="https://github.com/jqlang/jq/pull/3768"><code>#3768</code></a></td>
     </tr>
   </tbody>
 </table>
@@ -262,10 +251,10 @@ Running `oa report --format svg --theme dark` on a multi-step session (such as `
 
 ## GitHub Action
 
-Drop `uses: alexander-src/oa@v0.9.0` into any workflow to gate pull requests against their base branch on statistically verified speedups, peak RSS, and output SHA-256 equivalence (posts results to `$GITHUB_STEP_SUMMARY` and fails on regression or output mismatch):
+Drop `uses: alexander-src/oa@v0.10.0` into any workflow to gate pull requests against their base branch on statistically verified speedups, peak RSS, and output SHA-256 equivalence (posts results to `$GITHUB_STEP_SUMMARY` and fails on regression or output mismatch):
 
 ```yaml
-- uses: alexander-src/oa@v0.9.0
+- uses: alexander-src/oa@v0.10.0
   with:
     mode: git-compare
     base-ref: ${{ github.event.pull_request.base.sha }}
@@ -331,6 +320,8 @@ No. When `/proc/sys/kernel/perf_event_paranoid` blocks kernel events, `oa` retri
 
 ## Limitations
 
+- `oa` cannot invent algorithmic breakthroughs on already-tuned SIMD or assembly kernels (on `brave/adblock-rust`, the verified gain was `1.05x` and `oa` rejected 4 regressions/noise edits).
+- Correctness is only as strong as your test suite, `--output-file` hashes, or custom `--oracle`; code paths uncovered by both tests and benchmark outputs are not formally verified.
 - Single-machine local benchmarking only; distributed and multi-node latency profiles are out of scope.
 - `--heap-track` is Linux-only, needs a C compiler (`cc`/`gcc`/`clang`) and `addr2line` for `file:line` resolution, and only intercepts dynamically linked libc allocators (`malloc`/`calloc`/`realloc`/`free`), not static musl binaries or custom embedded allocators.
 - `--metric rss` on Windows requires `python` on `PATH` (for the stdlib `ctypes` Win32 memory query); Linux and macOS use `/usr/bin/time` or `python3`.

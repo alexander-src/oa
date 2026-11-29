@@ -95,6 +95,7 @@ runs:
 
         case "${RUNNER_OS}:${RUNNER_ARCH}" in
           Linux:X64)   ASSET="oa-linux-x86_64.tar.gz" ;;
+          Linux:ARM64) ASSET="oa-linux-aarch64.tar.gz" ;;
           macOS:ARM64) ASSET="oa-macos-arm64.tar.gz" ;;
           macOS:X64)   ASSET="oa-macos-x86_64.tar.gz" ;;
           Windows:X64) ASSET="oa-windows-x86_64.zip" ;;

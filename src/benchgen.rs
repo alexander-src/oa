@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::discover::discover_repo;
+use crate::discover::{
+    discover_repo, find_local_pytest, has_python_unittest_files, is_timing_benchmark_runner,
+    parse_makefile_test_target,
+};
 use crate::git;
 use crate::runner;
 
@@ -44,33 +47,6 @@ fn detect_python_bin() -> &'static str {
     } else {
         "python3"
     }
-}
-
-fn detect_python_package(root: &Path) -> Option<String> {
-    for base in [root.join("src"), root.to_path_buf()] {
-        if let Ok(entries) = fs::read_dir(&base) {
-            let mut dirs: Vec<String> = entries
-                .flatten()
-                .filter_map(|e| {
-                    let p = e.path();
-                    if p.is_dir() && p.join("__init__.py").is_file() {
-                        let name = e.file_name().to_string_lossy().to_string();
-                        if !matches!(name.as_str(), "tests" | "test" | "docs" | "scripts" | ".oa")
-                            && !name.starts_with('.')
-                        {
-                            return Some(name);
-                        }
-                    }
-                    None
-                })
-                .collect();
-            dirs.sort();
-            if let Some(first) = dirs.into_iter().next() {
-                return Some(first);
-            }
-        }
-    }
-    None
 }
 
 fn detect_go_benchmarks(root: &Path) -> bool {
@@ -132,14 +108,27 @@ fn detect_cpp_strategy(
         );
     }
     if root.join("Makefile").is_file() || root.join("GNUmakefile").is_file() {
-        let cmd = suggested_test
-            .map(str::to_string)
+        let (mf_test, mf_bin) = parse_makefile_test_target(root);
+        if let Some(bin_cmd) = mf_bin {
+            return (
+                "c:make-test-bin".to_string(),
+                None,
+                bin_cmd.clone(),
+                format!(
+                    "Makefile project detected: using built test binary `{bin_cmd}` as starting workload; swap --bench for a targeted corpus if needed."
+                ),
+            );
+        }
+        let cmd = mf_test
+            .or_else(|| suggested_test.map(str::to_string))
             .unwrap_or_else(|| "make test".to_string());
         return (
             "cpp:make-test".to_string(),
             None,
-            cmd,
-            "Makefile project detected: using `make test` as starting workload; swap --bench for a targeted binary + corpus.".to_string(),
+            cmd.clone(),
+            format!(
+                "Makefile project detected: using `{cmd}` as starting workload; swap --bench for a targeted binary + corpus."
+            ),
         );
     }
     let cmd = suggested_test
@@ -163,23 +152,20 @@ fn detect_rust_bin_name(root: &Path) -> Option<String> {
     })
 }
 
-fn generate_python_harness(root: &Path, pkg: Option<&str>, target_ms: u64) -> String {
-    let pkg_literal = pkg
-        .map(|s| format!("\"{}\"", s.replace('"', "")))
-        .unwrap_or_else(|| "None".to_string());
+fn generate_python_harness(root: &Path, use_pytest: bool) -> String {
     let has_src = root.join("src").is_dir();
     let src_insert = if has_src {
         "sys.path.insert(0, os.path.join(ROOT, 'src'))"
     } else {
         "sys.path.insert(0, ROOT)"
     };
+    let pytest_flag = if use_pytest { "True" } else { "False" };
     format!(
-        r#"import hashlib, importlib, inspect, os, sys, unittest
+        r#"import hashlib, os, sys, unittest
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir)) if ("__file__" in globals() and os.path.isfile(__file__)) else os.getcwd()
 {src_insert}
-PKG_NAME = {pkg_literal}
-TARGET_MS = {target_ms}
+PREFER_PYTEST = {pytest_flag}
 
 def run_unittest_workload():
     loader = unittest.TestLoader()
@@ -198,76 +184,78 @@ def run_unittest_workload():
     buf.sort()
     return hashlib.sha256("\n".join(buf).encode("utf-8")).hexdigest(), len(buf)
 
-def run_import_workload():
-    h = hashlib.sha256()
-    count = 0
-    if PKG_NAME:
-        mod = importlib.import_module(PKG_NAME)
-        attrs = sorted(a for a in dir(mod) if not a.startswith("_"))
-        for _ in range(max(1, TARGET_MS // 2)):
-            for a in attrs:
-                obj = getattr(mod, a, None)
-                h.update(f"{{a}}:{{type(obj).__name__}}\n".encode("utf-8"))
-                count += 1
-        return h.hexdigest(), count
-    py_files = []
-    for dp, dns, fns in os.walk(ROOT):
-        dns[:] = [d for d in dns if not d.startswith(".") and d not in ("__pycache__", "venv", ".venv", "build", "dist")]
-        for fn in sorted(fns):
-            if fn.endswith(".py"):
-                py_files.append(os.path.join(dp, fn))
-    for _ in range(max(1, TARGET_MS // 10)):
-        for p in sorted(py_files):
-            with open(p, "rb") as f:
-                h.update(f.read())
-                count += 1
-    return h.hexdigest(), count
+def run_pytest_workload():
+    try:
+        import pytest
+    except ImportError:
+        return None
+    passed = []
+    class Collector:
+        def pytest_runtest_logreport(self, report):
+            if report.when == "call" and report.passed:
+                passed.append(report.nodeid)
+    rc = pytest.main(["-q", "--tb=no", "--no-header", "-o", "addopts="], plugins=[Collector()])
+    if rc != 0:
+        raise SystemExit(f"pytest workload failed (exit {{rc}})")
+    passed.sort()
+    return hashlib.sha256("\n".join(passed).encode("utf-8")).hexdigest(), len(passed)
 
-out = run_unittest_workload()
+out = run_pytest_workload() if PREFER_PYTEST else run_unittest_workload()
 if out is None:
-    out = run_import_workload()
+    out = run_unittest_workload() if PREFER_PYTEST else run_pytest_workload()
+if out is None:
+    raise SystemExit("no runnable unittest or pytest suite found; pass a real workload via --bench")
 digest, count = out
 print(f"OA_BENCH_OK count={{count}} sha256={{digest}}")
 "#
     )
 }
 
-fn generate_node_harness(target_ms: u64) -> String {
-    format!(
-        r#"import crypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
-
-const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
-const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
-const entry = pkg.main || "index.js";
-const entryPath = path.join(root, entry);
-const h = crypto.createHash("sha256");
-let count = 0;
-const loops = Math.max(10, Math.floor({target_ms} / 2));
-if (fs.existsSync(entryPath)) {{
-  const src = fs.readFileSync(entryPath);
-  for (let i = 0; i < loops; i++) {{
-    h.update(src);
-    count++;
-  }}
-}} else {{
-  const meta = JSON.stringify(pkg);
-  for (let i = 0; i < loops * 10; i++) {{
-    h.update(meta);
-    count++;
-  }}
-}}
-console.log(`OA_BENCH_OK count=${{count}} sha256=${{h.digest("hex")}}`);
-"#
-    )
+fn wrap_shell_harness(interpreter: &str, script_body: &str) -> String {
+    format!("#!/usr/bin/env sh\nset -eu\nexec {interpreter} - <<'OA_HARNESS_EOF'\n{script_body}\nOA_HARNESS_EOF\n")
 }
 
-fn verify_harness_cmd(cmd: &str, root: &Path) -> Result<(bool, f64, Option<u64>, String), String> {
+fn extract_cargo_bench_prebuild(cmd: &str) -> Option<String> {
+    let before_sep = cmd.split("--").next().unwrap_or(cmd).trim();
+    if !before_sep.starts_with("cargo bench") {
+        return None;
+    }
+    Some(format!("{before_sep} --no-run"))
+}
+
+fn verify_harness_cmd(
+    cmd: &str,
+    root: &Path,
+    build_cmd: Option<&str>,
+) -> Result<(bool, f64, Option<u64>, String), String> {
+    if let Some(prebuild) = extract_cargo_bench_prebuild(cmd) {
+        let _ = runner::run_command(&prebuild, root, None, false);
+    } else if let Some(bin_tok) = cmd.split_whitespace().next() {
+        if let Some(rel) = bin_tok.strip_prefix("./") {
+            if !root.join(rel).is_file() {
+                if let Some(bcmd) = build_cmd {
+                    let b = runner::run_command(bcmd, root, None, false)?;
+                    if b.exit_code != 0 {
+                        return Err(format!(
+                            "build command failed (exit {}): {}",
+                            b.exit_code,
+                            String::from_utf8_lossy(&b.stderr)
+                                .chars()
+                                .take(240)
+                                .collect::<String>()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let is_framework = is_timing_benchmark_runner(cmd);
     let mut times = Vec::with_capacity(3);
     let mut rss_samples = Vec::new();
     let mut digests = Vec::with_capacity(3);
-    for _ in 0..3 {
+
+    for run_idx in 0..3 {
         let out = runner::run_command(cmd, root, None, true)?;
         if out.exit_code != 0 {
             return Err(format!(
@@ -284,9 +272,15 @@ fn verify_harness_cmd(cmd: &str, root: &Path) -> Result<(bool, f64, Option<u64>,
             rss_samples.push(r);
         }
         digests.push(crate::sha256::sha256_hex(&out.stdout));
+
+        // Cap slow benchmark frameworks or >4s commands to 2 verification runs instead of blocking 90s+.
+        if run_idx == 1 && (is_framework || times[0] > 4_000.0) {
+            break;
+        }
     }
+
     times.sort_by(|a, b| a.total_cmp(b));
-    let median_ms = (times[1] * 100.0).round() / 100.0;
+    let median_ms = (times[times.len() / 2] * 100.0).round() / 100.0;
     rss_samples.sort_unstable();
     let peak_rss_kb = if rss_samples.is_empty() {
         None
@@ -302,7 +296,7 @@ fn verify_harness_cmd(cmd: &str, root: &Path) -> Result<(bool, f64, Option<u64>,
 pub fn generate_benchmark(params: BenchGenParams) -> Result<BenchGenReport, String> {
     let disc = discover_repo(params.path.as_deref())?;
     let root = PathBuf::from(&disc.repo_root);
-    let target_ms = params.target_ms.unwrap_or(200).clamp(20, 5_000);
+    let _target_ms = params.target_ms.unwrap_or(200).clamp(20, 5_000);
     let mut notes = Vec::new();
 
     if !params.force {
@@ -335,12 +329,23 @@ pub fn generate_benchmark(params: BenchGenParams) -> Result<BenchGenReport, Stri
                 )],
             };
             if !params.skip_verify {
-                if let Ok((det, med, rss, sha)) = verify_harness_cmd(&high.cmd, &root) {
-                    report.verified = true;
-                    report.deterministic = det;
-                    report.median_ms = Some(med);
-                    report.peak_rss_kb = rss;
-                    report.stdout_sha256 = Some(sha);
+                match verify_harness_cmd(&high.cmd, &root, disc.suggested_build_cmd.as_deref()) {
+                    Ok((det, med, rss, sha)) => {
+                        report.verified = true;
+                        report.deterministic = det;
+                        report.median_ms = Some(med);
+                        report.peak_rss_kb = rss;
+                        report.stdout_sha256 = Some(sha);
+                        if !det && is_timing_benchmark_runner(&high.cmd) {
+                            report.notes.push(
+                                "Benchmark framework prints per-run timings to stdout; oa run automatically uses --test as the correctness oracle."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        report.notes.push(format!("Verification failed: {e}"));
+                    }
                 }
             }
             return Ok(report);
@@ -358,24 +363,57 @@ pub fn generate_benchmark(params: BenchGenParams) -> Result<BenchGenReport, Stri
 
     let (strategy, harness_rel, bench_cmd) = match primary_lang {
         "python" => {
-            let pkg = detect_python_package(&root);
+            let local_pytest = find_local_pytest(&root);
+            let has_unittest = has_python_unittest_files(&root);
+            if local_pytest.is_none() && !has_unittest {
+                return Err(
+                    "could not synthesize a real Python workload: neither pytest (in .venv or PATH) nor stdlib unittest suites were found. Install pytest or pass a real workload with --bench \"python3 -c '...'\""
+                        .to_string(),
+                );
+            }
+            let use_pytest = local_pytest.is_some() && !has_unittest;
             let rel = params
                 .out_path
                 .clone()
                 .unwrap_or_else(|| ".oa/bench_harness.py".to_string());
             let abs = root.join(&rel);
-            let src = generate_python_harness(&root, pkg.as_deref(), target_ms);
-            fs::write(&abs, src).map_err(|e| format!("failed to write {}: {e}", abs.display()))?;
+            if let Some(parent) = abs.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
             let py = detect_python_bin();
+            let py_src = generate_python_harness(&root, use_pytest);
+            let (written_src, cmd) = if rel.ends_with(".sh") {
+                let interp = if let Some(ref pbin) = local_pytest {
+                    if pbin.starts_with(".venv/") || pbin.starts_with("venv/") {
+                        let venv_py = pbin.replace("pytest", "python");
+                        if root.join(&venv_py).is_file() {
+                            venv_py
+                        } else {
+                            py.to_string()
+                        }
+                    } else {
+                        py.to_string()
+                    }
+                } else {
+                    py.to_string()
+                };
+                (wrap_shell_harness(&interp, &py_src), format!("sh {rel}"))
+            } else {
+                (py_src, format!("{py} {rel}"))
+            };
+            fs::write(&abs, written_src)
+                .map_err(|e| format!("failed to write {}: {e}", abs.display()))?;
+            let strat = if use_pytest {
+                "python:pytest-harness"
+            } else {
+                "python:unittest-harness"
+            };
             notes.push(
-                "Generated deterministic Python harness under .oa/ (replace with a domain workload for larger CPU/RSS gains)."
+                "Generated deterministic Python test harness under .oa/ (replace with a domain workload for larger CPU/RSS gains)."
                     .to_string(),
             );
-            (
-                "python:unittest-or-module".to_string(),
-                Some(rel.clone()),
-                format!("{py} {rel}"),
-            )
+            (strat.to_string(), Some(rel), cmd)
         }
         "rust" => {
             let bin = detect_rust_bin_name(&root);
@@ -409,18 +447,18 @@ pub fn generate_benchmark(params: BenchGenParams) -> Result<BenchGenReport, Stri
             }
         }
         "javascript" | "typescript" => {
-            let rel = params
-                .out_path
-                .clone()
-                .unwrap_or_else(|| ".oa/bench_harness.mjs".to_string());
-            let abs = root.join(&rel);
-            fs::write(&abs, generate_node_harness(target_ms))
-                .map_err(|e| format!("failed to write {}: {e}", abs.display()))?;
-            (
-                "node:entry-harness".to_string(),
-                Some(rel.clone()),
-                format!("node {rel}"),
-            )
+            if let Some(ref tcmd) = disc.suggested_test_cmd {
+                notes.push(
+                    "No JS/TS benchmark script found: using `npm test` as starting workload (pass --bench \"node bench.mjs\" for tighter inner-loop profiling)."
+                        .to_string(),
+                );
+                ("node:npm-test".to_string(), None, tcmd.clone())
+            } else {
+                return Err(
+                    "could not synthesize a real JS/TS workload: no bench or test script found in package.json; pass --bench \"node <script>\" explicitly"
+                        .to_string(),
+                );
+            }
         }
         "go" => {
             if detect_go_benchmarks(&root) {
@@ -466,7 +504,7 @@ pub fn generate_benchmark(params: BenchGenParams) -> Result<BenchGenReport, Stri
     let mut stdout_sha256 = None;
 
     if !params.skip_verify {
-        match verify_harness_cmd(&bench_cmd, &root) {
+        match verify_harness_cmd(&bench_cmd, &root, disc.suggested_build_cmd.as_deref()) {
             Ok((det, med, rss, sha)) => {
                 verified = true;
                 deterministic = det;
@@ -474,10 +512,17 @@ pub fn generate_benchmark(params: BenchGenParams) -> Result<BenchGenReport, Stri
                 peak_rss_kb = rss;
                 stdout_sha256 = Some(sha);
                 if !det {
-                    notes.push(
-                        "Warning: stdout SHA-256 varied across 3 runs; pass --ignore-line or make the harness output deterministic."
-                            .to_string(),
-                    );
+                    if is_timing_benchmark_runner(&bench_cmd) {
+                        notes.push(
+                            "Benchmark framework prints per-run timings to stdout; oa run automatically uses --test as the correctness oracle."
+                                .to_string(),
+                        );
+                    } else {
+                        notes.push(
+                            "Warning: stdout SHA-256 varied across runs; pass --ignore-line or --oracle to check equivalence."
+                                .to_string(),
+                        );
+                    }
                 }
             }
             Err(e) => {
@@ -629,5 +674,56 @@ mod tests {
         assert!(rust_rep.bench_cmd.contains("fasttool"));
         assert!(rust_dir.join(".oa/bench_input.txt").is_file());
         let _ = fs::remove_dir_all(&rust_dir);
+    }
+
+    #[test]
+    fn detects_c_makefile_test_binary_and_wraps_sh_python_harness() {
+        let pid = std::process::id();
+
+        let c_dir = std::env::temp_dir().join(format!("oa_benchgen_c_mk_{pid}"));
+        let _ = fs::remove_dir_all(&c_dir);
+        fs::create_dir_all(&c_dir).unwrap();
+        fs::write(c_dir.join("sds.c"), "int main(void) { return 0; }\n").unwrap();
+        fs::write(
+            c_dir.join("Makefile"),
+            "all: sds-test\nsds-test: sds.c\n\tcc -o sds-test sds.c\n",
+        )
+        .unwrap();
+        let c_rep = generate_benchmark(BenchGenParams {
+            path: Some(c_dir.to_string_lossy().to_string()),
+            target_ms: Some(50),
+            out_path: None,
+            force: true,
+            skip_verify: true,
+        })
+        .expect("c makefile benchgen succeeds");
+        assert_eq!(c_rep.language, "c");
+        assert_eq!(c_rep.strategy, "c:make-test-bin");
+        assert_eq!(c_rep.bench_cmd, "./sds-test");
+        let _ = fs::remove_dir_all(&c_dir);
+
+        let sh_dir = std::env::temp_dir().join(format!("oa_benchgen_sh_{pid}"));
+        let _ = fs::remove_dir_all(&sh_dir);
+        fs::create_dir_all(&sh_dir).unwrap();
+        fs::write(
+            sh_dir.join("test_demo.py"),
+            "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(2 + 2, 4)\n",
+        )
+        .unwrap();
+        let sh_rep = generate_benchmark(BenchGenParams {
+            path: Some(sh_dir.to_string_lossy().to_string()),
+            target_ms: Some(50),
+            out_path: Some(".oa/generated_bench.sh".to_string()),
+            force: true,
+            skip_verify: cfg!(windows),
+        })
+        .expect("sh-wrapped python harness succeeds");
+        assert!(sh_rep.bench_cmd.starts_with("sh "));
+        if !cfg!(windows) {
+            assert!(sh_rep.verified && sh_rep.deterministic, "sh_rep={sh_rep:?}");
+        }
+        let raw_sh = fs::read_to_string(sh_dir.join(".oa/generated_bench.sh")).unwrap();
+        assert!(raw_sh.starts_with("#!/usr/bin/env sh"));
+        let _ = fs::remove_dir_all(&sh_dir);
     }
 }
