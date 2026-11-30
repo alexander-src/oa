@@ -514,6 +514,7 @@ mod tests {
             repo.git(&["init"]);
             repo.git(&["config", "user.name", "OA Test"]);
             repo.git(&["config", "user.email", "oa-test@example.com"]);
+            repo.git(&["config", "core.autocrlf", "false"]);
             repo
         }
 
@@ -590,11 +591,15 @@ mod tests {
 
         // Kept contents are restored accurately (including Unicode file).
         assert_eq!(
-            fs::read_to_string(repo.path.join("keep.txt")).unwrap(),
+            fs::read_to_string(repo.path.join("keep.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "v2-best\n"
         );
         assert_eq!(
-            fs::read_to_string(join_git_rel(&repo.path, "данные/файл.txt")).unwrap(),
+            fs::read_to_string(join_git_rel(&repo.path, "данные/файл.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "unicode v2-best\n"
         );
 
