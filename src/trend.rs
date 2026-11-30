@@ -43,6 +43,8 @@ pub struct BenchmarkSnapshot {
     pub peak_rss_median_kib: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdout_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_warnings: Vec<String>,
 }
 
 /// Parameters for capturing a single-command benchmark snapshot (`oa compare --save-snapshot`).
@@ -303,6 +305,7 @@ impl BenchmarkSnapshot {
             label
         };
         let clean_sha = stdout_sha256.filter(|s| !s.trim().is_empty());
+        let env_warnings = crate::env_audit::collect_env_audit().warnings;
 
         Ok(Self {
             schema_version: SNAPSHOT_SCHEMA_VERSION,
@@ -318,6 +321,7 @@ impl BenchmarkSnapshot {
             peak_rss_summary,
             peak_rss_median_kib,
             stdout_sha256: clean_sha,
+            env_warnings,
         })
     }
 }
@@ -661,6 +665,7 @@ pub fn compare_against_snapshot(
         outputs_identical,
         pair_samples,
         warnings,
+        env_warnings: cand_snap.env_warnings.clone(),
     };
 
     Ok((result, cand_snap))
@@ -1338,6 +1343,13 @@ mod tests {
         assert_eq!(parsed.wall_ms.len(), 5);
         assert_eq!(parsed.peak_rss_median_kib, Some(12_000));
         assert_eq!(parsed.stdout_sha256.as_deref(), Some("abc123"));
+
+        // Backward compatibility: legacy v1 snapshot JSON without `env_warnings` deserializes cleanly.
+        let mut legacy_val: serde_json::Value = serde_json::from_str(&json).expect("json value");
+        legacy_val.as_object_mut().unwrap().remove("env_warnings");
+        let legacy_parsed = parse_snapshot_str(&legacy_val.to_string(), None)
+            .expect("legacy v1 snapshot without env_warnings must load");
+        assert!(legacy_parsed.env_warnings.is_empty());
 
         // Reject unsupported schema versions, empty wall_ms, and negative values.
         let bad_ver = json.replace("\"schema_version\": 1", "\"schema_version\": 99");

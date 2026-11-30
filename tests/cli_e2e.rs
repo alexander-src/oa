@@ -1170,3 +1170,182 @@ fn cli_trend_analyzes_files_and_dirs_across_formats_and_regression_exit() {
     let html_no_ns = html_txt.replace("xmlns=\"http://www.w3.org/2000/svg\"", "");
     assert!(!html_no_ns.contains("http://") && !html_no_ns.contains("https://"));
 }
+
+#[test]
+fn cli_profile_diff_folded_and_json_all_formats_and_doctor_env_audit() {
+    let py = python_bin();
+    let tmp = TempDir::new("profile_diff_cli");
+
+    // 1. Compare two folded stack files (Windows-safe filenames; XSS payload inside symbol name).
+    let base_folded = tmp.path.join("base_profile.folded");
+    let cand_folded = tmp.path.join("cand_profile.folded");
+    fs::write(
+        &base_folded,
+        "# baseline capture\n\
+         main;parse;lex 60\n\
+         main;parse;parse 20\n\
+         main;render 20\n",
+    )
+    .unwrap();
+    fs::write(
+        &cand_folded,
+        "main;parse;lex 20\n\
+         main;parse;parse 10\n\
+         main;render 20\n\
+         main;fast_<script>alert(1)</script> 50\n",
+    )
+    .unwrap();
+
+    let base_arg = base_folded.to_string_lossy().into_owned();
+    let cand_arg = cand_folded.to_string_lossy().into_owned();
+
+    // Text output
+    let txt_out = run_oa(&[
+        "profile-diff",
+        &base_arg,
+        &cand_arg,
+        "--top=10",
+        "--min-delta=1",
+    ]);
+    assert!(
+        txt_out.status.success(),
+        "profile-diff text failed: {}",
+        String::from_utf8_lossy(&txt_out.stderr)
+    );
+    let txt = String::from_utf8_lossy(&txt_out.stdout);
+    assert!(txt.contains("oa profile-diff (self share"));
+    assert!(txt.contains("ADDED") && txt.contains("IMPROVED"));
+    assert!(txt.contains("-40.00pp") && txt.contains("+50.00pp"));
+
+    // Inclusive JSON output
+    let json_out = run_oa(&[
+        "profile-diff",
+        &base_arg,
+        &cand_arg,
+        "--inclusive",
+        "--json",
+    ]);
+    assert!(
+        json_out.status.success(),
+        "profile-diff --inclusive --json failed: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let diff_json: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("valid profile-diff JSON");
+    assert_eq!(diff_json["inclusive"], true);
+    assert_eq!(diff_json["base_format"], "folded_stacks");
+    let entries = diff_json["entries"].as_array().unwrap();
+    let parse_entry = entries
+        .iter()
+        .find(|e| e["function"] == "parse")
+        .expect("parse entry");
+    assert_eq!(parse_entry["status"], "improved");
+    assert!((parse_entry["delta_pp"].as_f64().unwrap() - (-50.0)).abs() < 0.01);
+
+    // Markdown output
+    let md_out = run_oa(&["profile-diff", &base_arg, &cand_arg, "--format=md"]);
+    assert!(md_out.status.success());
+    let md = String::from_utf8_lossy(&md_out.stdout);
+    assert!(md.contains("### oa profile-diff") && md.contains("| Status | Function |"));
+
+    // Light HTML output to nested directory (verifies XSS escaping & inline SVG delta bars)
+    let html_file = tmp.path.join("nested").join("diff.html");
+    let html_out = run_oa(&[
+        "profile-diff",
+        &base_arg,
+        &cand_arg,
+        "--format=html",
+        "--theme=light",
+        "-o",
+        &html_file.to_string_lossy(),
+    ]);
+    assert!(
+        html_out.status.success(),
+        "profile-diff HTML failed: {}",
+        String::from_utf8_lossy(&html_out.stderr)
+    );
+    let html = fs::read_to_string(&html_file).expect("read diff.html");
+    assert!(html.starts_with("<!DOCTYPE html>"));
+    assert!(html.contains("data-theme=\"light\""));
+    assert!(html.contains("<svg ") && html.contains("viewBox=\"0 0 120 14\""));
+    assert!(!html.contains("<script>"));
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    let html_no_ns = html.replace("xmlns=\"http://www.w3.org/2000/svg\"", "");
+    assert!(!html_no_ns.contains("http://") && !html_no_ns.contains("https://"));
+
+    // 2. Compare two live `oa profile --json` outputs directly!
+    let script_a = tmp.path.join("bench_a.py");
+    let script_b = tmp.path.join("bench_b.py");
+    fs::write(
+        &script_a,
+        "def slow_a():\n    return sum(i * i for i in range(40000))\nprint(slow_a())\n",
+    )
+    .unwrap();
+    fs::write(
+        &script_b,
+        "def fast_b():\n    return sum(i * i for i in range(40000))\nprint(fast_b())\n",
+    )
+    .unwrap();
+    let script_a_str = script_a.to_string_lossy();
+    let cmd_a = if script_a_str.contains(' ') {
+        format!("{py} \"{script_a_str}\"")
+    } else {
+        format!("{py} {script_a_str}")
+    };
+    let prof_a = run_oa(&["profile", "--json", "--cmd", &cmd_a]);
+    assert!(
+        prof_a.status.success(),
+        "oa profile A failed: {}",
+        String::from_utf8_lossy(&prof_a.stderr)
+    );
+    let prof_b = run_oa(&[
+        "profile",
+        "--json",
+        "--cmd",
+        &format!("{py} \"{}\"", script_b.display()),
+    ]);
+    assert!(
+        prof_b.status.success(),
+        "oa profile B failed: {}",
+        String::from_utf8_lossy(&prof_b.stderr)
+    );
+    let prof_a_path = tmp.path.join("prof_a.json");
+    let prof_b_path = tmp.path.join("prof_b.json");
+    fs::write(&prof_a_path, &prof_a.stdout).unwrap();
+    fs::write(&prof_b_path, &prof_b.stdout).unwrap();
+
+    let json_diff_out = run_oa(&[
+        "profile-diff",
+        &prof_a_path.to_string_lossy(),
+        &prof_b_path.to_string_lossy(),
+        "--min-delta=0",
+        "--json",
+    ]);
+    assert!(
+        json_diff_out.status.success(),
+        "profile-diff on oa profile JSON failed: {}",
+        String::from_utf8_lossy(&json_diff_out.stderr)
+    );
+    let json_diff: serde_json::Value =
+        serde_json::from_slice(&json_diff_out.stdout).expect("valid JSON profile diff");
+    assert_eq!(json_diff["base_format"], "oa_profile_json");
+    assert_eq!(json_diff["cand_format"], "oa_profile_json");
+    assert_eq!(json_diff["unit"], "ms");
+
+    // 3. `oa doctor` surfaces environment stability audit in both text and JSON modes.
+    let doc_txt_out = run_oa(&["doctor"]);
+    assert!(doc_txt_out.status.success());
+    let doc_txt = String::from_utf8_lossy(&doc_txt_out.stdout);
+    assert!(
+        doc_txt.contains("Environment stability audit"),
+        "oa doctor missing stability audit section: {doc_txt}"
+    );
+
+    let doc_json_out = run_oa(&["doctor", "--json"]);
+    assert!(doc_json_out.status.success());
+    let doc_json: serde_json::Value =
+        serde_json::from_slice(&doc_json_out.stdout).expect("valid doctor JSON");
+    assert!(doc_json["env_audit"]["stable"].is_boolean());
+    assert!(doc_json["env_audit"]["findings"].is_array());
+    assert!(doc_json["env_audit"]["warnings"].is_array());
+}

@@ -130,6 +130,26 @@ Supports
 and
 .BR \-\-json .
 .TP
+.B profile\-diff \fIBASE\fR \fICAND\fR [OPTIONS]
+Compare two profile artifacts side-by-side (either
+.B oa profile
+JSON reports or standard collapsed/folded stack files) and compute per-function self or inclusive sample counts, share percentages, percentage-point deltas, and hotspot classifications
+.RB ( regressed ,
+.BR improved ,
+.BR added ,
+.BR removed ,
+or
+.BR unchanged ).
+Supports
+.BR \-\-top ,
+.BR \-\-min\-delta ,
+.BR \-\-inclusive ,
+.BR \-\-format " (" text|json|md|markdown|html ),
+.BR \-\-theme " (" dark|light ),
+.BR \-o / \-\-out ,
+and
+.BR \-\-json .
+.TP
 .B evaluate [OPTIONS]
 Evaluate the current working tree against
 .B refs/oa/best
@@ -311,7 +331,7 @@ and
 Run a self-contained demonstration in a temporary git repository showcasing Cheat Guard blocking, Equivalence Gate blocking, and a verified speedup.
 .TP
 .B doctor [\-\-json]
-Inspect local profilers (Python, Node, Go, perf, sample, pahole, C compiler), Peak RSS support, and installed coding agent configurations.
+Inspect local profilers (Python, Node, Go, perf, sample, pahole, C compiler), Peak RSS support, installed coding agent configurations, and host benchmarking stability (CPU scaling governor, turbo/boost state, load average, available memory headroom, and CI/virtualization markers).
 .TP
 .B setup [\-\-agent \fIall|claude|antigravity|cursor|gemini|codex\fR] [\-\-dry\-run] [\-\-json] [\-\-yes]
 Register the
@@ -330,7 +350,7 @@ roff manual page and write it to stdout or to
 .IR FILE .
 .TP
 .B mcp
-Run the stdio JSON-RPC 2.0 Model Context Protocol (MCP) server supporting both Content-Length and NDJSON framing (17 tools:
+Run the stdio JSON-RPC 2.0 Model Context Protocol (MCP) server supporting both Content-Length and NDJSON framing (18 tools:
 .IR oa_init ,
 .IR oa_profile ,
 .IR oa_evaluate ,
@@ -342,6 +362,7 @@ Run the stdio JSON-RPC 2.0 Model Context Protocol (MCP) server supporting both C
 .IR oa_compare_matrix ,
 .IR oa_bisect ,
 .IR oa_trend ,
+.IR oa_profile_diff ,
 .IR oa_verify ,
 .IR oa_diff ,
 .IR oa_discover ,
@@ -623,6 +644,10 @@ mod tests {
             "oa_compare_matrix",
             "oa_bisect",
             "oa_trend",
+            "oa_profile_diff",
+            "profile\\-diff",
+            "\\-\\-min\\-delta",
+            "\\-\\-inclusive",
         ] {
             assert!(page.contains(item), "manpage missing '{item}'");
         }
