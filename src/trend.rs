@@ -148,6 +148,33 @@ impl SnapshotInfoFormat {
     }
 }
 
+/// Deterministic sort key for offline `oa snapshot-info --sort-by`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotInfoSort {
+    #[default]
+    None,
+    Name,
+    Median,
+    Rss,
+    Timestamp,
+}
+
+impl SnapshotInfoSort {
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "cli" | "input" => Ok(Self::None),
+            "name" | "label" => Ok(Self::Name),
+            "median" | "wall" | "median_ms" => Ok(Self::Median),
+            "rss" | "peak_rss" | "memory" => Ok(Self::Rss),
+            "timestamp" | "time" | "date" => Ok(Self::Timestamp),
+            other => Err(format!(
+                "invalid --sort-by value '{other}': expected name, median, rss, timestamp, or none"
+            )),
+        }
+    }
+}
+
 /// Summarized metadata and distribution statistics for a single saved benchmark snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotInfoEntry {
@@ -187,6 +214,8 @@ pub struct SnapshotInfoEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotInfoReport {
     pub schema_version: u32,
+    #[serde(default)]
+    pub sort_by: SnapshotInfoSort,
     pub snapshot_count: usize,
     pub snapshots: Vec<SnapshotInfoEntry>,
 }
@@ -1183,16 +1212,24 @@ fn clean_info_f64(v: f64) -> f64 {
     }
 }
 
+fn clean_sort_f64(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        f64::INFINITY
+    }
+}
+
 /// Builds a `SnapshotInfoReport` from already-loaded `(source_path, BenchmarkSnapshot)` entries.
 pub fn build_snapshot_info_report(
     mut loaded: Vec<(String, BenchmarkSnapshot)>,
-    sort: TrendSort,
+    sort: SnapshotInfoSort,
 ) -> Result<SnapshotInfoReport, String> {
     if loaded.is_empty() {
         return Err("oa snapshot-info requires at least 1 snapshot".to_string());
     }
     match sort {
-        TrendSort::Time => {
+        SnapshotInfoSort::Timestamp => {
             loaded.sort_by(|(pa, a), (pb, b)| {
                 a.created_at_unix
                     .cmp(&b.created_at_unix)
@@ -1200,7 +1237,7 @@ pub fn build_snapshot_info_report(
                     .then_with(|| pa.cmp(pb))
             });
         }
-        TrendSort::Name => {
+        SnapshotInfoSort::Name => {
             loaded.sort_by(|(pa, a), (pb, b)| {
                 a.label
                     .cmp(&b.label)
@@ -1208,7 +1245,29 @@ pub fn build_snapshot_info_report(
                     .then_with(|| pa.cmp(pb))
             });
         }
-        TrendSort::None => {}
+        SnapshotInfoSort::Median => {
+            loaded.sort_by(|(pa, a), (pb, b)| {
+                clean_sort_f64(a.wall_summary.median_ms)
+                    .total_cmp(&clean_sort_f64(b.wall_summary.median_ms))
+                    .then_with(|| a.label.cmp(&b.label))
+                    .then_with(|| pa.cmp(pb))
+            });
+        }
+        SnapshotInfoSort::Rss => {
+            loaded.sort_by(|(pa, a), (pb, b)| {
+                a.peak_rss_median_kib
+                    .is_none()
+                    .cmp(&b.peak_rss_median_kib.is_none())
+                    .then_with(|| a.peak_rss_median_kib.cmp(&b.peak_rss_median_kib))
+                    .then_with(|| {
+                        clean_sort_f64(a.wall_summary.median_ms)
+                            .total_cmp(&clean_sort_f64(b.wall_summary.median_ms))
+                    })
+                    .then_with(|| a.label.cmp(&b.label))
+                    .then_with(|| pa.cmp(pb))
+            });
+        }
+        SnapshotInfoSort::None => {}
     }
 
     let mut snapshots = Vec::with_capacity(loaded.len());
@@ -1247,13 +1306,17 @@ pub fn build_snapshot_info_report(
 
     Ok(SnapshotInfoReport {
         schema_version: SNAPSHOT_SCHEMA_VERSION,
+        sort_by: sort,
         snapshot_count: snapshots.len(),
         snapshots,
     })
 }
 
 /// Loads and inspects 1 or more saved benchmark snapshot JSON files or directories offline (`oa snapshot-info`).
-pub fn inspect_snapshots(inputs: &[String], sort: TrendSort) -> Result<SnapshotInfoReport, String> {
+pub fn inspect_snapshots(
+    inputs: &[String],
+    sort: SnapshotInfoSort,
+) -> Result<SnapshotInfoReport, String> {
     let loaded = load_snapshots_for_info(inputs)?;
     build_snapshot_info_report(loaded, sort)
 }
@@ -2562,39 +2625,70 @@ mod tests {
         let s2 = make_snap(
             "v0-early",
             1000,
-            vec![10.0, 10.2, 9.8, 10.1, 9.9],
+            vec![30.0, 30.2, 29.8, 30.1, 29.9],
             vec![],
             None,
         );
-        let rep = build_snapshot_info_report(
-            vec![("b.json".to_string(), s1), ("a.json".to_string(), s2)],
-            TrendSort::Time,
-        )
-        .expect("build snapshot info");
-        assert_eq!(rep.snapshot_count, 2);
-        assert_eq!(rep.snapshots[0].label, "v0-early");
-        assert_eq!(rep.snapshots[1].label, "v1, \"alpha\"");
-        assert_eq!(rep.snapshots[1].runs, 5);
-        assert_eq!(rep.snapshots[1].peak_rss_kib, Some(8192));
+        let s3 = make_snap(
+            "v2-lean",
+            3000,
+            vec![10.0, 10.2, 9.8, 10.1, 9.9],
+            vec![4096, 4100, 4092, 4096, 4096],
+            None,
+        );
+        let loaded = vec![
+            ("b.json".to_string(), s1.clone()),
+            ("a.json".to_string(), s2.clone()),
+            ("c.json".to_string(), s3.clone()),
+        ];
 
-        let txt = render_snapshot_info_text(&rep);
-        assert!(txt.contains("oa snapshot-info (2 snapshots)"));
+        let by_ts =
+            build_snapshot_info_report(loaded.clone(), SnapshotInfoSort::Timestamp).unwrap();
+        let ts_labels: Vec<&str> = by_ts.snapshots.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(ts_labels, vec!["v0-early", "v1, \"alpha\"", "v2-lean"]);
+        assert_eq!(by_ts.snapshots[1].runs, 5);
+        assert_eq!(by_ts.snapshots[1].peak_rss_kib, Some(8192));
+
+        let by_median =
+            build_snapshot_info_report(loaded.clone(), SnapshotInfoSort::Median).unwrap();
+        let med_labels: Vec<&str> = by_median
+            .snapshots
+            .iter()
+            .map(|s| s.label.as_str())
+            .collect();
+        assert_eq!(med_labels, vec!["v2-lean", "v1, \"alpha\"", "v0-early"]);
+
+        let by_rss = build_snapshot_info_report(loaded.clone(), SnapshotInfoSort::Rss).unwrap();
+        let rss_labels: Vec<&str> = by_rss.snapshots.iter().map(|s| s.label.as_str()).collect();
+        // Smallest RSS first, missing RSS deterministically last.
+        assert_eq!(rss_labels, vec!["v2-lean", "v1, \"alpha\"", "v0-early"]);
+
+        let by_name = build_snapshot_info_report(loaded, SnapshotInfoSort::Name).unwrap();
+        let name_labels: Vec<&str> = by_name.snapshots.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(name_labels, vec!["v0-early", "v1, \"alpha\"", "v2-lean"]);
+
+        let txt = render_snapshot_info_text(&by_ts);
+        assert!(txt.contains("oa snapshot-info (3 snapshots)"));
         assert!(txt.contains("PeakRSS : 8192 KiB median (n=5)"));
         assert!(txt.contains("SHA-256 : aaaaaaaaaaaaaaaa.."));
 
-        let md = render_snapshot_info_markdown(&rep);
-        assert!(md.starts_with("### oa Snapshot Info (2 snapshots)"));
+        let md = render_snapshot_info_markdown(&by_ts);
+        assert!(md.starts_with("### oa Snapshot Info (3 snapshots)"));
         assert!(md.contains("| Label | Path | Command | Runs |"));
 
-        let csv = render_snapshot_info_csv(&rep);
+        let csv = render_snapshot_info_csv(&by_ts);
         assert!(csv.starts_with("label,path,command,runs,sample_count,min_ms,median_ms,"));
         assert!(csv.contains("\"v1, \"\"alpha\"\"\",b.json,"));
         assert!(csv.contains(&"a".repeat(64)));
 
-        assert!(build_snapshot_info_report(Vec::new(), TrendSort::None).is_err());
+        assert!(build_snapshot_info_report(Vec::new(), SnapshotInfoSort::None).is_err());
         for ok_fmt in ["text", "json", "md", "markdown", "csv"] {
             assert!(SnapshotInfoFormat::parse_str(ok_fmt).is_ok());
         }
         assert!(SnapshotInfoFormat::parse_str("xml").is_err());
+        for ok_sort in ["none", "name", "median", "rss", "timestamp", "time"] {
+            assert!(SnapshotInfoSort::parse_str(ok_sort).is_ok());
+        }
+        assert!(SnapshotInfoSort::parse_str("bogus").is_err());
     }
 }

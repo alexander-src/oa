@@ -337,8 +337,9 @@ Inspect metadata, sample distributions (median, p95, IQR, CV%), Peak RSS, output
 .B \&.json
 snapshots) offline without executing any commands.
 Supports
-.BR \-\-sort " (" none|time|name ),
-.BR \-\-format " (" text|json|md|markdown|csv ),
+.BR \-\-sort\-by " (" name|\:median|\:rss|\:timestamp|\:none ),
+.BR \-\-sort ,
+.BR \-\-format " (" text|\:json|\:md|\:markdown|\:csv ),
 .BR \-\-csv ,
 .BR \-o / \-\-out ,
 and
@@ -364,6 +365,7 @@ Exits with code 0 when all gates pass or code 2 when any benchmark fails regress
 Supports
 .BR \-\-init ,
 .BR \-\-force ,
+.BR \-\-list ,
 .BR \-\-config ,
 .BR \-\-filter ,
 .BR \-\-tag ,
@@ -798,6 +800,8 @@ mod tests {
             "\\-\\-matrix",
             "\\-\\-summary",
             "\\-\\-summary\\-csv",
+            "\\-\\-sort\\-by",
+            "\\-\\-list",
         ] {
             assert!(page.contains(item), "manpage missing '{item}'");
         }

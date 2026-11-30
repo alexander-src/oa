@@ -41,7 +41,8 @@ use oa::session::{
 use oa::setup;
 use oa::stats::BenchVerdict;
 use oa::suite::{
-    init_suite_config, render_suite_csv, render_suite_markdown, render_suite_sarif,
+    init_suite_config, list_suite, render_suite_csv, render_suite_list_csv,
+    render_suite_list_markdown, render_suite_list_text, render_suite_markdown, render_suite_sarif,
     render_suite_summary_csv, render_suite_summary_markdown, render_suite_summary_text,
     render_suite_text, run_suite, summarize_suite, SuiteFormat, SuiteRunParams,
 };
@@ -53,8 +54,8 @@ use oa::trend::{
     render_snapshot_diff_text, render_snapshot_info_csv, render_snapshot_info_markdown,
     render_snapshot_info_text, render_trend_csv, render_trend_markdown, render_trend_sarif,
     render_trend_text, run_trend, save_snapshot, CaptureSnapshotParams, CompareSnapshotParams,
-    SnapshotDiffFormat, SnapshotDiffParams, SnapshotInfoFormat, TrendFormat, TrendParams,
-    TrendSort,
+    SnapshotDiffFormat, SnapshotDiffParams, SnapshotInfoFormat, SnapshotInfoSort, TrendFormat,
+    TrendParams, TrendSort,
 };
 
 const HELP: &str = "\
@@ -145,10 +146,10 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
             "USAGE:\n  oa snapshot-diff <BASE_SNAPSHOT> <CAND_SNAPSHOT> [OPTIONS]\n  oa snapshot-diff --baseline <BASE.json> --candidate <CAND.json> [OPTIONS]\n\nStatistically compares two saved oa benchmark JSON snapshots offline without executing commands.\nExits 0 by default, or 2 when --fail-on-regression is set and the candidate regresses.\n\nOPTIONS:\n  --baseline <FILE>                                     Baseline snapshot JSON path (alternative to 1st positional arg)\n  --candidate <FILE>                                    Candidate snapshot JSON path (alternative to 2nd positional arg)\n  --metric <wall|rss|pareto>                            Metric to compare: wall (ms, default), rss (peak KiB), or pareto\n  --min-speedup <RATIO>                                 Minimum 95% CI lower-bound ratio (default 1.03)\n  --min-effect-pct <PCT>                                Minimum effect size in percent (converts to min-speedup 1 + PCT/100)\n  --max-regression-pct <PCT>                            Fail wall guardrail if candidate median regresses more than PCT percent\n  --max-wall-regression <RATIO>                         Fail wall guardrail if candidate wall exceeds RATIO x baseline (e.g. 1.05)\n  --max-rss-pct <PCT>                                   Fail RSS guardrail if peak RSS regresses more than PCT percent\n  --max-rss-regression <RATIO>                          Fail RSS guardrail if peak RSS exceeds RATIO x baseline (e.g. 1.05)\n  --alpha <P>                                           Mann-Whitney U two-sided alpha threshold (default 0.01)\n  --check-output                                        Fail if baseline and candidate stdout SHA-256 hashes differ\n  --fail-on-regression                                  Exit non-zero (code 2) if verdict is Slower\n  --format <text|json|md|html|junit|sarif|csv|svg>      Primary output format (default text; md/markdown accepted)\n  --html <FILE>                                         Also write a self-contained dark/light HTML report to FILE\n  --junit <FILE>                                        Also write a JUnit XML report to FILE\n  --sarif <FILE>                                        Also write a SARIF 2.1.0 report to FILE\n  --csv <FILE>                                          Also write raw snapshot samples as CSV to FILE\n  --svg <FILE>                                          Also write a dark/light SVG comparison chart to FILE\n  --theme <auto|dark|light>                             Color theme for HTML/SVG output (default dark; auto -> dark)\n  --no-footer                                           Omit the one-line attribution footer from Markdown output\n  -o, --out <FILE>                                      Write primary formatted output to FILE instead of stdout\n  --json                                                Shorthand for --format json"
         ),
         "snapshot-info" => println!(
-            "USAGE:\n  oa snapshot-info <SNAPSHOT_OR_DIR...> [OPTIONS]\n\nInspects metadata, timing distributions, Peak RSS, and output SHA-256 hashes for 1 or more saved oa benchmark snapshots offline.\n\nOPTIONS:\n  --sort <none|time|name>       Snapshot ordering: none (CLI/sorted-dir order, default), time, or name\n  --format <text|json|md|csv>   Output format (default text; md/markdown accepted)\n  --csv <FILE>                  Also write RFC 4180 CSV summary to FILE\n  -o, --out <FILE>              Write summary report to FILE instead of stdout\n  --json                        Shorthand for --format json"
+            "USAGE:\n  oa snapshot-info <SNAPSHOT_OR_DIR...> [OPTIONS]\n\nInspects metadata, timing distributions, Peak RSS, and output SHA-256 hashes for 1 or more saved oa benchmark snapshots offline.\n\nOPTIONS:\n  --sort-by <name|median|rss|timestamp|none>  Deterministic snapshot ordering (alias: --sort; default none)\n  --format <text|json|md|csv>                 Output format (default text; md/markdown accepted)\n  --csv <FILE>                                Also write RFC 4180 CSV summary to FILE\n  -o, --out <FILE>                            Write summary report to FILE instead of stdout\n  --json                                      Shorthand for --format json"
         ),
         "suite" => println!(
-            "USAGE:\n  oa suite [CONFIG] [OPTIONS]\n  oa suite --init [PATH] [--force]\n\nRuns a declarative multi-benchmark suite defined in CONFIG (defaults to oa.toml).\nExits 0 when all gates pass or 2 when any benchmark fails regression, budget, or output-equivalence checks.\n\nOPTIONS:\n  --init                                        Write a documented starter oa.toml (refuses to overwrite without --force)\n  --force                                       Overwrite an existing config file when used with --init\n  --config <FILE>                               Path to oa.toml suite config (alternative to positional CONFIG)\n  --filter <NAME_OR_GLOB>                       Run only benchmarks matching name or glob (repeatable)\n  --tag <TAG>                                   Run only benchmarks with TAG (repeatable)\n  --dry-run                                     Validate oa.toml and print execution plan without running commands\n  --fail-fast                                   Stop after the first failing benchmark\n  --summary                                     Emit compact summary (counts, geomean speedup, worst regression, max RSS delta)\n  --save-snapshots <DIR>                        Save each candidate snapshot to <DIR>/<name>.json for oa trend\n  --format <text|json|md|csv|html|sarif|junit>  Output format (default text; md/markdown accepted)\n  --csv <FILE>                                  Also write RFC 4180 CSV report to FILE\n  --html <FILE>                                 Also write a self-contained dark/light HTML dashboard to FILE\n  --sarif <FILE>                                Also write a SARIF 2.1.0 report to FILE\n  --junit <FILE>                                Also write a JUnit XML report to FILE\n  --theme <auto|dark|light>                     Color theme for HTML output (default dark)\n  -o, --out <FILE>                              Write suite report to FILE instead of stdout\n  --json                                        Shorthand for --format json"
+            "USAGE:\n  oa suite [CONFIG] [OPTIONS]\n  oa suite --list [CONFIG] [--format text|json|md|csv]\n  oa suite --init [PATH] [--force]\n\nRuns a declarative multi-benchmark suite defined in CONFIG (defaults to oa.toml).\nExits 0 when all gates pass or 2 when any benchmark fails regression, budget, or output-equivalence checks.\n\nOPTIONS:\n  --init                                        Write a documented starter oa.toml (refuses to overwrite without --force)\n  --force                                       Overwrite an existing config file when used with --init\n  --list                                        Validate oa.toml and list configured benchmarks without running commands\n  --config <FILE>                               Path to oa.toml suite config (alternative to positional CONFIG)\n  --filter <NAME_OR_GLOB>                       Run only benchmarks matching name or glob (repeatable)\n  --tag <TAG>                                   Run only benchmarks with TAG (repeatable)\n  --dry-run                                     Validate oa.toml and print execution plan without running commands\n  --fail-fast                                   Stop after the first failing benchmark\n  --summary                                     Emit compact summary (counts, geomean speedup, worst regression, max RSS delta)\n  --save-snapshots <DIR>                        Save each candidate snapshot to <DIR>/<name>.json for oa trend\n  --format <text|json|md|csv|html|sarif|junit>  Output format (default text; md/markdown accepted)\n  --csv <FILE>                                  Also write RFC 4180 CSV report to FILE\n  --html <FILE>                                 Also write a self-contained dark/light HTML dashboard to FILE\n  --sarif <FILE>                                Also write a SARIF 2.1.0 report to FILE\n  --junit <FILE>                                Also write a JUnit XML report to FILE\n  --theme <auto|dark|light>                     Color theme for HTML output (default dark)\n  -o, --out <FILE>                              Write suite report to FILE instead of stdout\n  --json                                        Shorthand for --format json"
         ),
         "trend" => println!(
             "USAGE:\n  oa trend <SNAPSHOT_OR_DIR...> [OPTIONS]\n\nOPTIONS:\n  --sort <time|name|none>                       Snapshot ordering: time (default), name, or none (CLI order)\n  --metric <wall|rss|pareto>                    Metric tracked for regressions: wall (default), rss, or pareto\n  --threshold <PCT>                             Regression threshold in percent (default 5.0)\n  --alpha <P>                                   Mann-Whitney U two-sided alpha threshold (default 0.05)\n  --fail-on-regression                          Exit non-zero (code 2) if any snapshot regresses past threshold\n  --format <text|json|md|csv|html|sarif|junit>  Output format (default text; md/markdown accepted)\n  --csv <FILE>                                  Also write RFC 4180 CSV report to FILE\n  --html <FILE>                                 Also write a self-contained dark/light HTML report to FILE\n  --sarif <FILE>                                Also write a SARIF 2.1.0 report to FILE\n  --junit <FILE>                                Also write a JUnit XML report to FILE\n  --theme <dark|light>                          Color theme for HTML output (default dark)\n  -o, --out <FILE>                              Write trend report to FILE instead of stdout\n  --json                                        Shorthand for --format json"
@@ -2716,7 +2717,7 @@ fn run_cli() -> Result<ExitCode, String> {
         }
         "snapshot-info" => {
             let mut inputs: Vec<String> = Vec::new();
-            let mut sort = TrendSort::None;
+            let mut sort = SnapshotInfoSort::None;
             let mut format = SnapshotInfoFormat::Text;
             let mut out_path: Option<String> = None;
             let mut csv_out_path: Option<String> = None;
@@ -2741,9 +2742,9 @@ fn run_cli() -> Result<ExitCode, String> {
                         print_subcommand_help(cmd);
                         return Ok(ExitCode::SUCCESS);
                     }
-                    "--sort" => {
-                        let v = take_val(rest, &mut i, inline, "--sort")?;
-                        sort = TrendSort::parse_str(&v)?;
+                    "--sort-by" | "--sort" => {
+                        let v = take_val(rest, &mut i, inline, flag)?;
+                        sort = SnapshotInfoSort::parse_str(&v)?;
                     }
                     "--format" => {
                         let v = take_val(rest, &mut i, inline, "--format")?;
@@ -2802,6 +2803,7 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut tags: Vec<String> = Vec::new();
             let mut init_mode = false;
             let mut force = false;
+            let mut list_only = false;
             let mut dry_run = false;
             let mut fail_fast = false;
             let mut summary = false;
@@ -2847,6 +2849,10 @@ fn run_cli() -> Result<ExitCode, String> {
                     "--force" => {
                         reject_bool_value(flag, inline)?;
                         force = true;
+                    }
+                    "--list" => {
+                        reject_bool_value(flag, inline)?;
+                        list_only = true;
                     }
                     "--config" => {
                         config_path = Some(take_val(rest, &mut i, inline, "--config")?);
@@ -2933,6 +2939,36 @@ fn run_cli() -> Result<ExitCode, String> {
                 } else {
                     println!("Wrote starter suite config to {target}");
                     println!("Validate with: oa suite {target} --dry-run");
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            if list_only {
+                let cfg = config_path.unwrap_or_else(|| "oa.toml".to_string());
+                let rep = list_suite(&cfg, &filters, &tags)?;
+                if let Some(ref file) = csv_out_path {
+                    write_output_file(file, &render_suite_list_csv(&rep), "suite list CSV")?;
+                }
+                let rendered = match format {
+                    SuiteFormat::Text => render_suite_list_text(&rep),
+                    SuiteFormat::Json => format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+                    ),
+                    SuiteFormat::Markdown => render_suite_list_markdown(&rep),
+                    SuiteFormat::Csv => render_suite_list_csv(&rep),
+                    SuiteFormat::Html | SuiteFormat::Sarif | SuiteFormat::Junit => {
+                        return Err(
+                            "oa suite --list supports --format text, json, md, markdown, or csv"
+                                .to_string(),
+                        );
+                    }
+                };
+                if let Some(ref file) = out_path {
+                    write_output_file(file, &rendered, "suite list report")?;
+                    println!("Wrote suite list report to {file}");
+                } else {
+                    print!("{rendered}");
                 }
                 return Ok(ExitCode::SUCCESS);
             }

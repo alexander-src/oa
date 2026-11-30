@@ -282,6 +282,117 @@ pub struct SuiteSummary {
     pub max_rss_delta_pct: Option<f64>,
 }
 
+/// Resolved benchmark inventory entry returned by `oa suite --list`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuiteListEntry {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_snapshot: Option<String>,
+    pub candidate: String,
+    pub metric: MetricTarget,
+    pub runs: usize,
+    pub warmup: usize,
+    pub threshold: f64,
+    pub min_speedup: f64,
+    pub alpha: f64,
+    pub check_output: bool,
+    pub verify_equivalence: bool,
+    pub fail_on_regression: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wall_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rss_kib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_core: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+/// Validated manifest inventory produced by `oa suite --list` without running any commands.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuiteListReport {
+    pub config_path: String,
+    pub valid: bool,
+    pub total_benches: usize,
+    pub selected_benches: usize,
+    pub benches: Vec<SuiteListEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filtered_out_benches: Vec<String>,
+}
+
+/// Validates an `oa.toml` manifest and returns the resolved benchmark inventory without executing commands.
+pub fn list_suite(
+    config_path: &str,
+    filters: &[String],
+    tags: &[String],
+) -> Result<SuiteListReport, String> {
+    let cfg_path_str = if config_path.trim().is_empty() {
+        "oa.toml".to_string()
+    } else {
+        config_path.to_string()
+    };
+    let config = load_suite_config(Path::new(&cfg_path_str))?;
+    let total_benches = config.benches.len();
+    let defaults = &config.defaults;
+
+    let mut benches = Vec::with_capacity(total_benches);
+    let mut filtered_out_benches = Vec::new();
+    for b in &config.benches {
+        if !bench_matches_filters(b, filters, tags) {
+            filtered_out_benches.push(b.name.clone());
+            continue;
+        }
+        let threshold = b.threshold.unwrap_or(defaults.threshold);
+        let check_output = b.check_output.unwrap_or(defaults.check_output);
+        let mut env = defaults.env.clone();
+        for (k, v) in &b.env {
+            env.insert(k.clone(), v.clone());
+        }
+        benches.push(SuiteListEntry {
+            name: b.name.clone(),
+            baseline: b.baseline.clone(),
+            baseline_snapshot: b.baseline_snapshot.clone(),
+            candidate: b.candidate.clone(),
+            metric: b.metric.unwrap_or(defaults.metric),
+            runs: b.runs.unwrap_or(defaults.runs),
+            warmup: b.warmup.unwrap_or(defaults.warmup),
+            threshold,
+            min_speedup: 1.0 + (threshold.max(0.0) / 100.0),
+            alpha: b.alpha.unwrap_or(defaults.alpha),
+            check_output,
+            verify_equivalence: check_output,
+            fail_on_regression: b.fail_on_regression.unwrap_or(defaults.fail_on_regression),
+            max_wall_ms: b.max_wall_ms,
+            max_rss_kib: b.max_rss_kib,
+            pin_core: b.pin_core.or(defaults.pin_core),
+            cwd: b.cwd.clone(),
+            tags: b.tags.clone(),
+            env,
+        });
+    }
+
+    if benches.is_empty() {
+        return Err(format!(
+            "no benchmarks matched filters={filters:?} tags={tags:?} in '{cfg_path_str}'"
+        ));
+    }
+
+    Ok(SuiteListReport {
+        config_path: cfg_path_str,
+        valid: true,
+        total_benches,
+        selected_benches: benches.len(),
+        benches,
+        filtered_out_benches,
+    })
+}
+
 /// Computes compact suite metrics (pass/fail/error/budget counts, geometric mean speedup
 /// across passing benchmarks, worst regression, and max RSS delta) from a `SuiteReport`.
 pub fn summarize_suite(rep: &SuiteReport) -> SuiteSummary {
@@ -2380,6 +2491,164 @@ pub fn render_suite_summary_csv(rep: &SuiteReport) -> String {
     out
 }
 
+/// Renders a human-readable inventory listing for `oa suite --list`.
+pub fn render_suite_list_text(rep: &SuiteListReport) -> String {
+    let mut out = String::with_capacity(256 + rep.benches.len() * 140);
+    let _ = writeln!(
+        out,
+        "oa suite list [VALID] {} ({}/{} benchmarks selected)",
+        rep.config_path, rep.selected_benches, rep.total_benches
+    );
+    for (idx, b) in rep.benches.iter().enumerate() {
+        let base_src = b
+            .baseline_snapshot
+            .as_ref()
+            .map(|s| format!("snapshot:{s}"))
+            .or_else(|| b.baseline.clone())
+            .unwrap_or_default();
+        let mut budgets = Vec::new();
+        if let Some(w) = b.max_wall_ms {
+            if w.is_finite() {
+                budgets.push(format!("max_wall<={w:.1}ms"));
+            }
+        }
+        if let Some(m) = b.max_rss_kib {
+            budgets.push(format!("max_rss<={m}KiB"));
+        }
+        let budget_str = if budgets.is_empty() {
+            String::new()
+        } else {
+            format!(" | budgets: {}", budgets.join(", "))
+        };
+        let tags_str = if b.tags.is_empty() {
+            String::new()
+        } else {
+            format!(" | tags: {}", b.tags.join(","))
+        };
+        let _ = writeln!(
+            out,
+            "  {}. {} [metric={:?}, runs={}, warmup={}, threshold={:.1}%, min_speedup={:.2}x, equiv={}]{budget_str}{tags_str}",
+            idx + 1,
+            b.name,
+            b.metric,
+            b.runs,
+            b.warmup,
+            if b.threshold.is_finite() { b.threshold } else { 0.0 },
+            if b.min_speedup.is_finite() { b.min_speedup } else { 1.0 },
+            b.verify_equivalence
+        );
+        let _ = writeln!(out, "     baseline : {base_src}");
+        let _ = writeln!(out, "     candidate: {}", b.candidate);
+    }
+    out
+}
+
+/// Renders a GitHub-flavored Markdown inventory table for `oa suite --list --format md`.
+pub fn render_suite_list_markdown(rep: &SuiteListReport) -> String {
+    let mut out = String::with_capacity(320 + rep.benches.len() * 160);
+    let _ = writeln!(
+        out,
+        "### oa Suite Manifest ({}/{})\n",
+        rep.selected_benches, rep.total_benches
+    );
+    let _ = writeln!(
+        out,
+        "| Name | Metric | Runs | Warmup | Threshold | Min Speedup | Equivalence | Max Wall (ms) | Max RSS (KiB) | Tags | Baseline | Candidate |"
+    );
+    let _ = writeln!(
+        out,
+        "| --- | --- | ---: | ---: | ---: | ---: | :---: | ---: | ---: | --- | --- | --- |"
+    );
+    for b in &rep.benches {
+        let metric = match b.metric {
+            MetricTarget::Wall => "wall",
+            MetricTarget::Rss => "rss",
+            MetricTarget::Pareto => "pareto",
+        };
+        let base_src = b
+            .baseline_snapshot
+            .as_ref()
+            .map(|s| format!("snapshot:{s}"))
+            .or_else(|| b.baseline.clone())
+            .unwrap_or_default();
+        let wall_b = b
+            .max_wall_ms
+            .filter(|v| v.is_finite())
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_else(|| "-".to_string());
+        let rss_b = b
+            .max_rss_kib
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let tags = if b.tags.is_empty() {
+            "-".to_string()
+        } else {
+            escape_md_table_cell(&b.tags.join(", "))
+        };
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} | {} | {:.1}% | {:.2}x | {} | {} | {} | {} | {} | {} |",
+            format_md_code_span(&b.name, true),
+            metric,
+            b.runs,
+            b.warmup,
+            if b.threshold.is_finite() {
+                b.threshold
+            } else {
+                0.0
+            },
+            if b.min_speedup.is_finite() {
+                b.min_speedup
+            } else {
+                1.0
+            },
+            b.verify_equivalence,
+            wall_b,
+            rss_b,
+            tags,
+            format_md_code_span(&base_src, true),
+            format_md_code_span(&b.candidate, true),
+        );
+    }
+    out
+}
+
+/// Renders a strict RFC 4180 CSV inventory for `oa suite --list --format csv`.
+pub fn render_suite_list_csv(rep: &SuiteListReport) -> String {
+    let mut out = String::with_capacity(256 + rep.benches.len() * 180);
+    out.push_str(
+        "name,baseline,baseline_snapshot,candidate,metric,runs,warmup,threshold_pct,min_speedup,alpha,max_wall_ms,max_rss_kib,verify_equivalence,fail_on_regression,tags\n",
+    );
+    for b in &rep.benches {
+        let metric = match b.metric {
+            MetricTarget::Wall => "wall",
+            MetricTarget::Rss => "rss",
+            MetricTarget::Pareto => "pareto",
+        };
+        let tags = b.tags.join(";");
+        let _ = writeln!(
+            out,
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            escape_csv_field(&b.name),
+            escape_csv_field(b.baseline.as_deref().unwrap_or("")),
+            escape_csv_field(b.baseline_snapshot.as_deref().unwrap_or("")),
+            escape_csv_field(&b.candidate),
+            metric,
+            b.runs,
+            b.warmup,
+            fmt_opt_f64(Some(b.threshold), 2),
+            fmt_opt_f64(Some(b.min_speedup), 4),
+            fmt_opt_f64(Some(b.alpha), 4),
+            fmt_opt_f64(b.max_wall_ms, 2),
+            fmt_opt_u64(b.max_rss_kib),
+            b.verify_equivalence,
+            b.fail_on_regression,
+            escape_csv_field(&tags),
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2766,5 +3035,55 @@ cwd = "sub/dir"
         let csv = render_suite_summary_csv(&rep);
         assert!(csv.starts_with("config_path,passed,dry_run,total_benches,"));
         assert!(csv.contains("\"oa, \"\"suite\"\".toml\",false,false,4,4,3,2,1,1,1,1,0,0,0,1,1.5000,\"reg, \"\"c\"\"\",40.00,\"reg, \"\"c\"\"\",18.20"));
+    }
+
+    #[test]
+    fn suite_list_validates_manifest_and_renders_text_md_and_csv() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SUITE_LIST_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SUITE_LIST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("oa_suite_list_{}_{}", std::process::id(), seq));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cfg_path = dir.join("oa.toml");
+        fs::write(
+            &cfg_path,
+            "[defaults]\nruns = 6\nwarmup = 1\nthreshold = 10.0\n\n\
+             [[bench]]\nname = 'parse, \"v1\"'\nbaseline = \"echo a\"\ncandidate = \"echo b\"\nmax_wall_ms = 250.5\nmax_rss_kib = 32768\ntags = [\"core\", \"fast\"]\n\n\
+             [[bench]]\nname = \"snap_gate\"\nbaseline_snapshot = \"base.json\"\ncandidate = \"echo c\"\ncheck_output = false\ntags = [\"nightly\"]\n",
+        )
+        .unwrap();
+
+        let rep = list_suite(&cfg_path.to_string_lossy(), &[], &[]).expect("valid manifest");
+        assert!(rep.valid);
+        assert_eq!(rep.total_benches, 2);
+        assert_eq!(rep.selected_benches, 2);
+        assert_eq!(rep.benches[0].runs, 6);
+        assert!((rep.benches[0].min_speedup - 1.10).abs() < 1e-9);
+        assert!(rep.benches[0].verify_equivalence);
+        assert!(!rep.benches[1].verify_equivalence);
+
+        let txt = render_suite_list_text(&rep);
+        assert!(txt.contains("oa suite list [VALID]"));
+        assert!(txt.contains("min_speedup=1.10x"));
+        let md = render_suite_list_markdown(&rep);
+        assert!(md.starts_with("### oa Suite Manifest (2/2)"));
+        let csv = render_suite_list_csv(&rep);
+        assert!(csv.starts_with("name,baseline,baseline_snapshot,candidate,metric,runs,warmup,threshold_pct,min_speedup,alpha,max_wall_ms,max_rss_kib,verify_equivalence,fail_on_regression,tags\n"));
+        assert!(csv.contains("\"parse, \"\"v1\"\"\",echo a,,echo b,wall,6,1,10.00,1.1000,0.0100,250.50,32768,true,true,core;fast\n"));
+
+        // Invalid manifest (duplicate bench name) must fail cleanly.
+        let bad_path = dir.join("bad.toml");
+        fs::write(
+            &bad_path,
+            "[[bench]]\nname = \"dup\"\nbaseline = \"echo a\"\ncandidate = \"echo b\"\n\
+             [[bench]]\nname = \"dup\"\nbaseline = \"echo a\"\ncandidate = \"echo b\"\n",
+        )
+        .unwrap();
+        assert!(list_suite(&bad_path.to_string_lossy(), &[], &[]).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
