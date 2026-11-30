@@ -2660,13 +2660,12 @@ fn cli_snapshot_diff_all_formats_guardrails_and_suite_csv() {
     // 5. `oa suite --format=csv` and `--csv <FILE>` sidecar validated via Python csv.reader
     let fast_py = tmp.path.join("fast.py");
     fs::write(&fast_py, "print('ok')\n").unwrap();
-    let fast_cmd = format!("{py} '{}'", fast_py.to_string_lossy().replace('\\', "/"));
     let suite_toml = tmp.path.join("suite_csv.toml");
     fs::write(
         &suite_toml,
         format!(
             "[defaults]\nruns = 4\nwarmup = 1\nthreshold = 200.0\nalpha = 0.01\n\n\
-             [[bench]]\nname = 'parse, \"quoted\"'\nbaseline = \"{fast_cmd}\"\ncandidate = \"{fast_cmd}\"\ntags = [\"core\", \"csv\"]\n"
+             [[bench]]\nname = 'parse, \"quoted\"'\nbaseline = '{py} fast.py'\ncandidate = '{py} fast.py'\ntags = [\"core\", \"csv\"]\n"
         ),
     )
     .unwrap();
