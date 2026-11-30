@@ -330,7 +330,25 @@ roff manual page and write it to stdout or to
 .IR FILE .
 .TP
 .B mcp
-Run the stdio JSON-RPC 2.0 Model Context Protocol (MCP) server supporting both Content-Length and NDJSON framing.
+Run the stdio JSON-RPC 2.0 Model Context Protocol (MCP) server supporting both Content-Length and NDJSON framing (17 tools:
+.IR oa_init ,
+.IR oa_profile ,
+.IR oa_evaluate ,
+.IR oa_checkpoint ,
+.IR oa_ledger ,
+.IR oa_report ,
+.IR oa_status ,
+.IR oa_compare ,
+.IR oa_compare_matrix ,
+.IR oa_bisect ,
+.IR oa_trend ,
+.IR oa_verify ,
+.IR oa_diff ,
+.IR oa_discover ,
+.IR oa_benchgen ,
+.IR oa_doctor ,
+and
+.IR oa_clean ).
 .TP
 .B help [\fICOMMAND\fR]
 Print top-level or subcommand usage help.
@@ -602,6 +620,9 @@ mod tests {
             "save\\-snapshot",
             "baseline\\-snapshot",
             "\\-\\-sort",
+            "oa_compare_matrix",
+            "oa_bisect",
+            "oa_trend",
         ] {
             assert!(page.contains(item), "manpage missing '{item}'");
         }

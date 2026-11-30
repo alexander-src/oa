@@ -251,7 +251,7 @@ Running `oa report --format svg --theme dark` on a multi-step session (such as `
 | Built-in cross-language profiler + source snippets | Yes | No | No | No |
 | Peak RSS (`--metric rss` / `pareto`) on Linux, macOS, Windows | Yes | No | Partial | No |
 | Native Linux peak-live heap attribution (`--heap-track`) | Yes | No | No | No |
-| Stdio MCP server + `SKILL.md` for coding agents | Yes (14 tools) | No | No | No |
+| Stdio MCP server + `SKILL.md` for coding agents | Yes (17 tools) | No | No | No |
 | Statistical git regression bisection (`oa bisect`) | Yes (`O(log N)`) | No | No | No |
 | Markdown, SVG, offline HTML, CSV, SARIF 2.1.0, and git patch export | Yes | Markdown / CSV | HTML / JSON | No |
 
@@ -284,11 +284,11 @@ Drop `uses: alexander-src/oa@v0.12.0` into any workflow to gate pull requests ag
     fail-on-regression: true
 ```
 
-Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`), `mode: verify` (verifies an active `.oa/` session against `refs/oa/baseline`), plus optional `copy-files`, `env`, `label-a`, and `label-b` inputs. See [`action.yml`](action.yml) for all inputs and outputs (`verdict`, `ratio`, `p-value`, `wall-change-pct`, `rss-change-pct`, `peak-rss-a-kb`, `peak-rss-b-kb`, `outputs-identical`).
+Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`, single-command baseline capture via `save-snapshot`, or candidate gating against `baseline-snapshot`), `mode: verify` (verifies an active `.oa/` session against `refs/oa/baseline`), plus optional `sarif-path`, `html-path`, `baseline-snapshot`, `save-snapshot`, `label`, `copy-files`, `env`, `label-a`, and `label-b` inputs. See [`action.yml`](action.yml) for all inputs and outputs (`verdict`, `ratio`, `p-value`, `wall-change-pct`, `rss-change-pct`, `peak-rss-a-kb`, `peak-rss-b-kb`, `outputs-identical`, `sarif-path`, `html-path`, `snapshot-path`).
 
 ## MCP & CLI
 
-`oa mcp` speaks JSON-RPC 2.0 over stdio (both NDJSON and `Content-Length` framing) and exposes 14 tools:
+`oa mcp` speaks JSON-RPC 2.0 over stdio (both NDJSON and `Content-Length` framing) and exposes 17 tools:
 
 | MCP Tool | CLI Equivalent | Purpose |
 | --- | --- | --- |
@@ -303,7 +303,10 @@ Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`), `mode:
 | `oa_ledger` | `oa ledger` | Inspect experiment history, Pareto frontier IDs, and ruled-out dead ends |
 | `oa_report` | `oa report` | Export Markdown, JSON, dark/light SVG, offline HTML, RFC 4180 CSV, or SARIF 2.1.0 (`--format md\|json\|svg\|html\|csv\|sarif`) |
 | `oa_diff` | `oa diff` | Export the clean unified patch and diff stat between `refs/oa/baseline` and `refs/oa/best` |
-| `oa_compare` | `oa compare` | Standalone interleaved A/B, portable snapshot (`--save-snapshot`, `--baseline-snapshot`), or 3+ round-robin matrix across commands, `--git <rev>[..<rev2>]`, or `--git-refs <r1,r2,...>` (`--markdown`, `--svg`, `--html`, `--csv`, `--sarif`, `--env`, `--check-output`) |
+| `oa_compare` | `oa compare` | Standalone interleaved A/B across two commands, `--git <rev>[..<rev2>]`, or portable snapshots (`--save-snapshot`, `--baseline-snapshot`, `--label`) |
+| `oa_compare_matrix` | `oa compare` (3+ / `--git-refs`) | Multi-candidate cyclic round-robin matrix across 2+ commands or git revisions with statistical ranking |
+| `oa_bisect` | `oa bisect` | Statistical `O(log N)` git regression bisection across `good..bad` using detached shadow worktrees |
+| `oa_trend` | `oa trend` | Longitudinal wall-time and Peak RSS trend analysis and regression gating across 2+ saved snapshots |
 | `oa_doctor` | `oa doctor` | Inspect local hardware, profilers (`python`, `node`, `go`, `cargo`, `perf`, `pahole`, `sample`), RSS support, and agent MCP/skill configs |
 | `oa_clean` | `oa clean [--refs]` | Remove `.oa/` shadow worktrees and session state (requires `confirm: true` via MCP, preserves working tree edits) |
 

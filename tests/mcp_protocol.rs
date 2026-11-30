@@ -170,6 +170,9 @@ fn mcp_ndjson_roundtrip_and_tools() {
             "oa_report",
             "oa_status",
             "oa_compare",
+            "oa_compare_matrix",
+            "oa_bisect",
+            "oa_trend",
             "oa_verify",
             "oa_diff",
             "oa_discover",
@@ -178,6 +181,79 @@ fn mcp_ndjson_roundtrip_and_tools() {
             "oa_clean",
         ]
     );
+    assert_eq!(tools.len(), 17);
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        assert!(
+            !tool["description"].as_str().unwrap_or_default().is_empty(),
+            "tool '{name}' missing description"
+        );
+        assert_eq!(
+            tool["inputSchema"]["type"], "object",
+            "tool '{name}' inputSchema must have type=object"
+        );
+        assert!(
+            tool["inputSchema"]["properties"].is_object(),
+            "tool '{name}' inputSchema missing properties object"
+        );
+    }
+    let find_tool = |target: &str| {
+        tools
+            .iter()
+            .find(|t| t["name"].as_str() == Some(target))
+            .unwrap_or_else(|| panic!("missing tool {target}"))
+    };
+    let compare_props = find_tool("oa_compare")["inputSchema"]["properties"]
+        .as_object()
+        .unwrap();
+    for key in ["baseline_snapshot", "save_snapshot", "label"] {
+        assert!(
+            compare_props.contains_key(key),
+            "oa_compare schema missing '{key}'"
+        );
+    }
+    let matrix_props = find_tool("oa_compare_matrix")["inputSchema"]["properties"]
+        .as_object()
+        .unwrap();
+    for key in [
+        "candidates",
+        "git_refs",
+        "bench",
+        "pairs",
+        "metric",
+        "check_output",
+    ] {
+        assert!(
+            matrix_props.contains_key(key),
+            "oa_compare_matrix schema missing '{key}'"
+        );
+    }
+    let bisect_props = find_tool("oa_bisect")["inputSchema"]["properties"]
+        .as_object()
+        .unwrap();
+    for key in [
+        "good",
+        "bad",
+        "bench",
+        "metric",
+        "threshold",
+        "pairs",
+        "alpha",
+    ] {
+        assert!(
+            bisect_props.contains_key(key),
+            "oa_bisect schema missing '{key}'"
+        );
+    }
+    let trend_props = find_tool("oa_trend")["inputSchema"]["properties"]
+        .as_object()
+        .unwrap();
+    for key in ["paths", "sort", "metric", "threshold", "alpha"] {
+        assert!(
+            trend_props.contains_key(key),
+            "oa_trend schema missing '{key}'"
+        );
+    }
 
     // 3. Call oa_discover via MCP
     let discover_tool = send_recv(
@@ -637,6 +713,9 @@ fn cli_mcp_help_and_strict_format_validation() {
         "oa_report",
         "oa_status",
         "oa_compare",
+        "oa_compare_matrix",
+        "oa_bisect",
+        "oa_trend",
         "oa_verify",
         "oa_diff",
         "oa_discover",
@@ -671,4 +750,314 @@ fn cli_mcp_help_and_strict_format_validation() {
         diff_stderr.contains("invalid --format 'yaml'"),
         "unexpected stderr: {diff_stderr}"
     );
+}
+
+#[test]
+fn mcp_matrix_bisect_trend_and_snapshots() {
+    let py = python_bin();
+    let tmp = TempDir::new("matrix_bisect_trend");
+    let dir = &tmp.path;
+
+    // Create a tiny 3-commit git repo where commit 2 introduces a deterministic output change.
+    for args in [
+        &["init"][..],
+        &["config", "user.name", "Test"][..],
+        &["config", "user.email", "test@example.com"][..],
+    ] {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+
+    let commit_script = |body: &str, msg: &str| -> String {
+        fs::write(dir.join("app.py"), body).unwrap();
+        assert!(Command::new("git")
+            .args(["add", "app.py"])
+            .current_dir(dir)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(Command::new("git")
+            .args(["commit", "-m", msg])
+            .current_dir(dir)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let out = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let c1 = commit_script("print(42)\n", "baseline good");
+    let c2 = commit_script("print(99)\n", "break output");
+    let c3 = commit_script("print(99)\n# noop\n", "followup after break");
+
+    let mut child = Command::new(oa_bin())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn oa mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    fn send_recv(stdin: &mut impl Write, reader: &mut impl BufRead, req: Value) -> Value {
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("valid JSON-RPC response")
+    }
+
+    let _ = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }),
+    );
+
+    // 1. Live oa_compare_matrix with 3 candidate commands
+    let matrix_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_compare_matrix",
+                "arguments": {
+                    "candidates": [
+                        format!("{py} -c \"print(42)\""),
+                        format!("{py} -c \"print(40 + 2)\""),
+                        format!("{py} -c \"print(21 * 2)\"")
+                    ],
+                    "pairs": 3,
+                    "warmup": 0,
+                    "check_output": true
+                }
+            }
+        }),
+    );
+    assert_eq!(matrix_resp["result"]["isError"], false);
+    let matrix_json: Value = serde_json::from_str(
+        matrix_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(matrix_json["all_outputs_identical"], true);
+    assert_eq!(matrix_json["rounds"], 3);
+    assert_eq!(matrix_json["candidates"].as_array().unwrap().len(), 3);
+
+    // 2. Live oa_compare single-command save_snapshot x2 + baseline_snapshot comparison
+    let snap1 = dir.join("snap1.json");
+    let snap2 = dir.join("snap2.json");
+
+    let save1_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_compare",
+                "arguments": {
+                    "cmd_a": format!("{py} -c \"print(42)\""),
+                    "save_snapshot": snap1.to_string_lossy(),
+                    "label": "v1",
+                    "pairs": 4,
+                    "warmup": 0
+                }
+            }
+        }),
+    );
+    assert_eq!(save1_resp["result"]["isError"], false);
+    assert!(snap1.is_file(), "snap1.json should be written");
+    let snap1_json: Value =
+        serde_json::from_str(save1_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(snap1_json["label"], "v1");
+    assert_eq!(snap1_json["wall_ms"].as_array().unwrap().len(), 4);
+
+    let save2_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_compare",
+                "arguments": {
+                    "cmd_a": format!("{py} -c \"print(42)\""),
+                    "save_snapshot": snap2.to_string_lossy(),
+                    "label": "v2",
+                    "pairs": 4,
+                    "warmup": 0
+                }
+            }
+        }),
+    );
+    assert_eq!(save2_resp["result"]["isError"], false);
+    assert!(snap2.is_file(), "snap2.json should be written");
+
+    let vs_snap_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_compare",
+                "arguments": {
+                    "baseline_snapshot": snap1.to_string_lossy(),
+                    "cmd_b": format!("{py} -c \"print(42)\""),
+                    "label": "cand",
+                    "pairs": 4,
+                    "warmup": 0,
+                    "check_output": true
+                }
+            }
+        }),
+    );
+    assert_eq!(vs_snap_resp["result"]["isError"], false);
+    let vs_snap_json: Value = serde_json::from_str(
+        vs_snap_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(vs_snap_json["outputs_identical"], true);
+    assert!(vs_snap_json["stats"]["paired_ratio_median"].is_number());
+
+    // 3. Live oa_trend across the 2 saved snapshots
+    let trend_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_trend",
+                "arguments": {
+                    "paths": [
+                        snap1.to_string_lossy(),
+                        snap2.to_string_lossy()
+                    ],
+                    "sort": "none",
+                    "metric": "wall",
+                    "threshold": 5.0,
+                    "alpha": 0.05
+                }
+            }
+        }),
+    );
+    assert_eq!(trend_resp["result"]["isError"], false);
+    let trend_json: Value =
+        serde_json::from_str(trend_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(trend_json["snapshot_count"], 2);
+    assert_eq!(trend_json["baseline_label"], "v1");
+    assert_eq!(trend_json["latest_label"], "v2");
+    assert_eq!(trend_json["points"].as_array().unwrap().len(), 2);
+
+    // 4. Live oa_bisect over the 3-commit repo (deterministic check_output culprit)
+    let bisect_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_bisect",
+                "arguments": {
+                    "path": dir.to_string_lossy(),
+                    "good": c1,
+                    "bad": c3,
+                    "bench": format!("{py} app.py"),
+                    "pairs": 4,
+                    "warmup": 0,
+                    "check_output": true
+                }
+            }
+        }),
+    );
+    assert_eq!(bisect_resp["result"]["isError"], false);
+    let bisect_json: Value = serde_json::from_str(
+        bisect_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bisect_json["regression_found"], true);
+    assert_eq!(bisect_json["culprit"]["sha"], c2);
+    assert_eq!(bisect_json["culprit"]["subject"], "break output");
+    assert_eq!(bisect_json["culprit"]["outputs_identical"], false);
+
+    // 5. Invalid-argument JSON-RPC tool error checks
+    for (id, tool_name, arguments, expected_substr) in [
+        (
+            8,
+            "oa_compare_matrix",
+            json!({ "candidates": ["echo only_one"] }),
+            "at least 2",
+        ),
+        (
+            9,
+            "oa_bisect",
+            json!({ "good": "HEAD~1", "bad": "HEAD" }),
+            "bench",
+        ),
+        (10, "oa_trend", json!({ "paths": [] }), "paths"),
+        (
+            11,
+            "oa_compare",
+            json!({ "baseline_snapshot": snap1.to_string_lossy(), "git_a": "HEAD", "bench_cmd": "echo hi" }),
+            "baseline_snapshot",
+        ),
+    ] {
+        let err_resp = send_recv(
+            &mut stdin,
+            &mut reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": tool_name,
+                    "arguments": arguments
+                }
+            }),
+        );
+        assert_eq!(
+            err_resp["result"]["isError"], true,
+            "expected isError=true for {tool_name}"
+        );
+        let msg = err_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            msg.contains(expected_substr),
+            "expected '{expected_substr}' in error for {tool_name}, got: {msg}"
+        );
+    }
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
 }
