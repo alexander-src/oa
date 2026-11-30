@@ -492,6 +492,105 @@ pub fn ensure_oa_git_excluded(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Basic metadata for a single git commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitMeta {
+    pub sha: String,
+    pub short_sha: String,
+    pub author: String,
+    pub date: String,
+    pub subject: String,
+}
+
+/// Returns `true` if `ancestor` is an ancestor of (or equal to) `descendant`.
+pub fn is_ancestor(root: &Path, ancestor: &str, descendant: &str) -> Result<bool, String> {
+    let output = Command::new("git")
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "merge-base",
+            "--is-ancestor",
+            ancestor,
+            descendant,
+        ])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("failed to run git merge-base --is-ancestor: {e}"))?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            Err(format!("git merge-base --is-ancestor failed: {stderr}"))
+        }
+    }
+}
+
+/// Lists commits in `good_sha..bad_sha` ordered oldest-to-newest using `--first-parent`,
+/// falling back to `--ancestry-path` if `good_sha` is only reachable via a merged parent.
+pub fn commit_range_first_parent(
+    root: &Path,
+    good_sha: &str,
+    bad_sha: &str,
+) -> Result<Vec<String>, String> {
+    if good_sha == bad_sha {
+        return Err(format!(
+            "--good and --bad resolve to the same commit ({good_sha}); commit range is empty"
+        ));
+    }
+    if !is_ancestor(root, good_sha, bad_sha)? {
+        return Err(format!(
+            "--good commit '{good_sha}' is not an ancestor of --bad commit '{bad_sha}'"
+        ));
+    }
+    let range = format!("{good_sha}..{bad_sha}");
+    let first_parent = git_cmd(root, &["rev-list", "--first-parent", "--reverse", &range])?;
+    let mut commits: Vec<String> = first_parent
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    if commits.is_empty() {
+        let ancestry = git_cmd(root, &["rev-list", "--ancestry-path", "--reverse", &range])?;
+        commits = ancestry
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+    }
+    if commits.is_empty() {
+        return Err(format!("commit range '{range}' is empty"));
+    }
+    Ok(commits)
+}
+
+/// Reads SHA, short SHA, author, ISO committer date, and subject for a commit.
+pub fn commit_metadata(root: &Path, rev: &str) -> Result<CommitMeta, String> {
+    let raw = git_cmd(
+        root,
+        &["show", "-s", "--format=%H%n%h%n%an <%ae>%n%cI%n%s", rev],
+    )?;
+    let mut lines = raw.lines();
+    let sha = lines.next().unwrap_or(rev).trim().to_string();
+    let short_sha = lines
+        .next()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| sha.chars().take(8).collect());
+    let author = lines.next().unwrap_or("").trim().to_string();
+    let date = lines.next().unwrap_or("").trim().to_string();
+    let subject = lines.next().unwrap_or("").trim().to_string();
+    Ok(CommitMeta {
+        sha,
+        short_sha,
+        author,
+        date,
+        subject,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,5 +731,40 @@ mod tests {
             fs::read_to_string(repo.path.join(".oa").join("sub").join("ledger.jsonl")).unwrap(),
             "{\"id\":1}\n"
         );
+    }
+
+    #[test]
+    fn commit_range_first_parent_and_metadata_resolve_ordered_commits_and_reject_invalid() {
+        let repo = TempGitRepo::new("bisect_range");
+        let mut shas = Vec::new();
+        for idx in 1..=4 {
+            repo.write("f.txt", &format!("v{idx}\n"));
+            repo.git(&["add", "f.txt"]);
+            repo.git(&["commit", "-m", &format!("commit #{idx}")]);
+            shas.push(head_sha(&repo.path).expect("head sha"));
+        }
+
+        assert!(is_ancestor(&repo.path, &shas[0], &shas[3]).unwrap());
+        assert!(!is_ancestor(&repo.path, &shas[3], &shas[0]).unwrap());
+
+        let range = commit_range_first_parent(&repo.path, &shas[0], &shas[3]).unwrap();
+        assert_eq!(
+            range,
+            vec![shas[1].clone(), shas[2].clone(), shas[3].clone()]
+        );
+
+        let meta = commit_metadata(&repo.path, &shas[2]).unwrap();
+        assert_eq!(meta.sha, shas[2]);
+        assert!(!meta.short_sha.is_empty());
+        assert_eq!(meta.author, "OA Test <oa-test@example.com>");
+        assert_eq!(meta.subject, "commit #3");
+
+        // Reversed range and identical commit must error cleanly.
+        assert!(commit_range_first_parent(&repo.path, &shas[3], &shas[0])
+            .unwrap_err()
+            .contains("not an ancestor"));
+        assert!(commit_range_first_parent(&repo.path, &shas[1], &shas[1])
+            .unwrap_err()
+            .contains("same commit"));
     }
 }

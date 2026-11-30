@@ -48,7 +48,7 @@ _oa_completions() {
         prev="${COMP_WORDS[COMP_CWORD-1]}"
     fi
 
-    local subcommands="init discover benchgen run profile evaluate bench checkpoint verify status ledger report diff clean compare demo doctor setup completions mcp help"
+    local subcommands="init discover benchgen run profile evaluate bench checkpoint verify status ledger report diff clean compare bisect demo doctor setup completions mcp help"
 
     if [ "${COMP_CWORD}" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "${subcommands} --help --version" -- "${cur}") )
@@ -70,7 +70,7 @@ _oa_completions() {
             --diff-from) choices="baseline best" ;;
             --format)
                 case "${cmd}" in
-                    report) choices="md markdown json svg html" ;;
+                    report) choices="md markdown json svg html csv sarif" ;;
                     diff) choices="patch json stat" ;;
                 esac
                 ;;
@@ -84,9 +84,15 @@ _oa_completions() {
                 COMPREPLY=( $(compgen -d -P "${flag}=" -- "${val}") )
                 return 0
                 ;;
-            --out|--patch|--svg|--diff-svg|--html|--csv|--output-file|--lock|--copy)
+            --out|--patch|--svg|--diff-svg|--html|--csv|--sarif|--output-file|--lock|--copy)
                 COMPREPLY=( $(compgen -f -P "${flag}=" -- "${val}") )
                 return 0
+                ;;
+            --markdown)
+                if [ "${cmd}" = "bisect" ]; then
+                    COMPREPLY=( $(compgen -f -P "${flag}=" -- "${val}") )
+                    return 0
+                fi
                 ;;
         esac
         if [ -n "${choices}" ]; then
@@ -119,7 +125,7 @@ _oa_completions() {
             ;;
         --format)
             case "${cmd}" in
-                report) COMPREPLY=( $(compgen -W "md markdown json svg html" -- "${cur}") ) ;;
+                report) COMPREPLY=( $(compgen -W "md markdown json svg html csv sarif" -- "${cur}") ) ;;
                 diff) COMPREPLY=( $(compgen -W "patch json stat" -- "${cur}") ) ;;
             esac
             return 0
@@ -135,9 +141,15 @@ _oa_completions() {
             COMPREPLY=( $(compgen -d -- "${cur}") )
             return 0
             ;;
-        --out|--patch|--svg|--diff-svg|--html|--csv|--output-file|--lock|--copy)
+        --out|--patch|--svg|--diff-svg|--html|--csv|--sarif|--output-file|--lock|--copy)
             COMPREPLY=( $(compgen -f -- "${cur}") )
             return 0
+            ;;
+        --markdown)
+            if [ "${cmd}" = "bisect" ]; then
+                COMPREPLY=( $(compgen -f -- "${cur}") )
+                return 0
+            fi
             ;;
     esac
 
@@ -158,7 +170,7 @@ _oa_completions() {
             COMPREPLY=( $(compgen -W "--path --json --help" -- "${cur}") )
             ;;
         report)
-            COMPREPLY=( $(compgen -W "--format --theme --svg --html --out --path --help" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "--format --theme --svg --html --csv --sarif --out --path --help" -- "${cur}") )
             ;;
         diff)
             COMPREPLY=( $(compgen -W "--format --out --patch --stat --path --json --help" -- "${cur}") )
@@ -182,7 +194,10 @@ _oa_completions() {
             COMPREPLY=( $(compgen -W "--path --json --help" -- "${cur}") )
             ;;
         compare)
-            COMPREPLY=( $(compgen -W "-a --a --cmd-a -b --b --cmd-b --git --git-refs --bench --build --copy --env --metric --max-rss-regression --max-wall-regression --pairs --warmup --min-speedup --alpha --pin-core --check-output --heap-track --fail-on-regression --markdown --md --no-footer --svg --diff-svg --html --theme --csv --path --json --help" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "-a --a --cmd-a -b --b --cmd-b --git --git-refs --bench --build --copy --env --metric --max-rss-regression --max-wall-regression --pairs --warmup --min-speedup --alpha --pin-core --check-output --heap-track --fail-on-regression --markdown --md --no-footer --svg --diff-svg --html --theme --csv --sarif --path --json --help" -- "${cur}") )
+            ;;
+        bisect)
+            COMPREPLY=( $(compgen -W "--good --bad --bench --build --runs --warmup --threshold --alpha --max-rss-regression --check-output --pin-core --copy --env --markdown --html --theme --path --json --help" -- "${cur}") )
             ;;
         demo)
             COMPREPLY=( $(compgen -W "--json --help" -- "${cur}") )
@@ -226,10 +241,11 @@ _oa() {
         'verify:Fresh end-to-end verification of HEAD vs baseline'
         'status:Inspect live session health, locks, and cumulative gain'
         'ledger:Inspect experiment ledger, Pareto frontier, and dead ends'
-        'report:Generate Markdown, JSON, HTML, or dark/light SVG chart report'
+        'report:Generate Markdown, JSON, HTML, CSV, SARIF 2.1.0, or dark/light SVG report'
         'diff:Export unified patch between baseline and best'
         'clean:Remove .oa/ shadow worktrees and session state'
         'compare:Standalone interleaved A/B or matrix comparison of commands or git revisions'
+        'bisect:Statistically bisect a git commit range to find the first regression'
         'demo:Run a self-contained live demo'
         'doctor:Inspect local profilers, RSS support, and agent configs'
         'setup:Register oa MCP server and SKILL.md for supported coding agents'
@@ -319,10 +335,12 @@ _oa() {
             ;;
         report)
             _arguments \
-                '--format=[Output format]:format:(md markdown json svg html)' \
+                '--format=[Output format]:format:(md markdown json svg html csv sarif)' \
                 '--theme=[Color theme]:theme:(dark light)' \
                 '--svg=[Write SVG report to file]:file:_files' \
                 '--html=[Write HTML report to file]:file:_files' \
+                '--csv=[Write CSV report to file]:file:_files' \
+                '--sarif=[Write SARIF 2.1.0 report to file]:file:_files' \
                 '--out=[Write report to file]:file:_files' \
                 '--path=[Target repository directory]:directory:_directories' \
                 '(-h --help)'{-h,--help}'[Show help]'
@@ -420,7 +438,30 @@ _oa() {
                 '--html=[Write self-contained HTML report]:file:_files' \
                 '--theme=[Color theme]:theme:(dark light)' \
                 '--csv=[Write raw samples as CSV]:file:_files' \
+                '--sarif=[Write SARIF 2.1.0 report]:file:_files' \
                 '--path=[Working directory or git repo path]:directory:_directories' \
+                '--json[Emit raw JSON output]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        bisect)
+            _arguments \
+                '--good=[Known-good ancestor git revision]:rev:' \
+                '--bad=[Known-bad descendant git revision]:rev:' \
+                '--bench=[Benchmark command per commit]:command:' \
+                '--build=[Optional build command per commit]:command:' \
+                '--runs=[Interleaved runs per step]:count:' \
+                '--warmup=[Warmup pairs per step]:count:' \
+                '--threshold=[Wall-time regression threshold in percent]:pct:' \
+                '--alpha=[Mann-Whitney U alpha threshold]:alpha:' \
+                '--max-rss-regression=[Peak RSS regression threshold in percent]:pct:' \
+                '--check-output[Flag stdout SHA-256 divergence as regression]' \
+                '--pin-core=[Pin runs to Linux CPU core]:core:' \
+                '*--copy=[Copy untracked file into detached worktrees]:file:_files' \
+                '*--env=[Set environment variable KEY=VAL]:env:' \
+                '--markdown=[Write Markdown bisection report]:file:_files' \
+                '--html=[Write self-contained HTML bisection report]:file:_files' \
+                '--theme=[Color theme]:theme:(dark light)' \
+                '--path=[Git repository directory]:directory:_directories' \
                 '--json[Emit raw JSON output]' \
                 '(-h --help)'{-h,--help}'[Show help]'
             ;;
@@ -462,7 +503,7 @@ fi
 const FISH_COMPLETIONS: &str = r#"# Fish completion for oa (Optimize Anything)
 # Load with: oa completions fish | source
 
-set -l oa_subcommands init discover benchgen run profile evaluate bench checkpoint verify status ledger report diff clean compare demo doctor setup completions mcp help
+set -l oa_subcommands init discover benchgen run profile evaluate bench checkpoint verify status ledger report diff clean compare bisect demo doctor setup completions mcp help
 
 complete -c oa -f
 
@@ -478,10 +519,11 @@ complete -c oa -n "__fish_use_subcommand" -a checkpoint -d "Keep verified optimi
 complete -c oa -n "__fish_use_subcommand" -a verify -d "Fresh end-to-end verification of HEAD vs baseline"
 complete -c oa -n "__fish_use_subcommand" -a status -d "Inspect live session health, locks, and cumulative gain"
 complete -c oa -n "__fish_use_subcommand" -a ledger -d "Inspect experiment ledger, Pareto frontier, and dead ends"
-complete -c oa -n "__fish_use_subcommand" -a report -d "Generate Markdown, JSON, HTML, or dark/light SVG chart report"
+complete -c oa -n "__fish_use_subcommand" -a report -d "Generate Markdown, JSON, HTML, CSV, SARIF 2.1.0, or dark/light SVG report"
 complete -c oa -n "__fish_use_subcommand" -a diff -d "Export unified patch between baseline and best"
 complete -c oa -n "__fish_use_subcommand" -a clean -d "Remove .oa/ shadow worktrees and session state"
 complete -c oa -n "__fish_use_subcommand" -a compare -d "Standalone interleaved A/B or matrix comparison of commands or git revisions"
+complete -c oa -n "__fish_use_subcommand" -a bisect -d "Statistically bisect a git commit range to find the first regression"
 complete -c oa -n "__fish_use_subcommand" -a demo -d "Run a self-contained live demo"
 complete -c oa -n "__fish_use_subcommand" -a doctor -d "Inspect local profilers, RSS support, and agent configs"
 complete -c oa -n "__fish_use_subcommand" -a setup -d "Register oa MCP server and SKILL.md for coding agents"
@@ -556,10 +598,12 @@ complete -c oa -n "__fish_seen_subcommand_from ledger status discover" -l json -
 complete -c oa -n "__fish_seen_subcommand_from ledger status discover" -s h -l help -d "Show help"
 
 # report
-complete -c oa -n "__fish_seen_subcommand_from report" -l format -x -a "md markdown json svg html" -d "Output format"
+complete -c oa -n "__fish_seen_subcommand_from report" -l format -x -a "md markdown json svg html csv sarif" -d "Output format"
 complete -c oa -n "__fish_seen_subcommand_from report" -l theme -x -a "dark light" -d "Color theme"
 complete -c oa -n "__fish_seen_subcommand_from report" -l svg -r -F -d "Write SVG report to file"
 complete -c oa -n "__fish_seen_subcommand_from report" -l html -r -F -d "Write HTML report to file"
+complete -c oa -n "__fish_seen_subcommand_from report" -l csv -r -F -d "Write CSV report to file"
+complete -c oa -n "__fish_seen_subcommand_from report" -l sarif -r -F -d "Write SARIF 2.1.0 report to file"
 complete -c oa -n "__fish_seen_subcommand_from report" -l out -r -F -d "Write report to file"
 complete -c oa -n "__fish_seen_subcommand_from report" -l path -r -a "(__fish_complete_directories)" -d "Target repository directory"
 complete -c oa -n "__fish_seen_subcommand_from report" -s h -l help -d "Show help"
@@ -651,9 +695,31 @@ complete -c oa -n "__fish_seen_subcommand_from compare" -l diff-svg -r -F -d "Wr
 complete -c oa -n "__fish_seen_subcommand_from compare" -l html -r -F -d "Write self-contained HTML report"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l theme -x -a "dark light" -d "Color theme"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l csv -r -F -d "Write raw samples as CSV"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l sarif -r -F -d "Write SARIF 2.1.0 report"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l path -r -a "(__fish_complete_directories)" -d "Working directory or git repo path"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l json -d "Emit raw JSON output"
 complete -c oa -n "__fish_seen_subcommand_from compare" -s h -l help -d "Show help"
+
+# bisect
+complete -c oa -n "__fish_seen_subcommand_from bisect" -l good -r -d "Known-good ancestor git revision"
+complete -c oa -n "__fish_seen_subcommand_from bisect" -l bad -r -d "Known-bad descendant git revision"
+complete -c oa -n "__fish_seen_subcommand_from bisect" -l bench -r -d "Benchmark command per commit"
+complete -c oa -n "__fish_seen_subcommand_from bisect" -l build -r -d "Optional build command per commit"
+complete -c oa -n "__fish_seen_subcommand_from bisect" -l runs -r -d "Interleaved runs per step"
+complete -c oa -n "__fish_seen_subcommand_from bisect" -l warmup -r -d "Warmup pairs per step"
+complete -c oa -n "__fish_seen_subcommand_from bisect" -l threshold -r -d "Wall-time regression threshold in percent"
+complete -c oa -n "__fish_seen_subcommand_from bisect" -l alpha -r -d "Mann-Whitney U alpha"
+complete -c oa -n "__fish_seen_subcommand_from bisect" -l max-rss-regression -r -d "Peak RSS regression threshold in percent"
+complete -c oa -n "__fish_seen_subcommand_from bisect" -l check-output -d "Flag stdout SHA-256 divergence as regression"
+complete -c oa -n "__fish_seen_subcommand_from bisect" -l pin-core -r -d "Pin runs to Linux CPU core"
+complete -c oa -n "__fish_seen_subcommand_from bisect" -l copy -r -F -d "Copy untracked file into detached worktrees"
+complete -c oa -n "__fish_seen_subcommand_from bisect" -l env -r -d "Set environment variable KEY=VAL"
+complete -c oa -n "__fish_seen_subcommand_from bisect" -l markdown -r -F -d "Write Markdown bisection report"
+complete -c oa -n "__fish_seen_subcommand_from bisect" -l html -r -F -d "Write self-contained HTML bisection report"
+complete -c oa -n "__fish_seen_subcommand_from bisect" -l theme -x -a "dark light" -d "Color theme"
+complete -c oa -n "__fish_seen_subcommand_from bisect" -l path -r -a "(__fish_complete_directories)" -d "Git repository directory"
+complete -c oa -n "__fish_seen_subcommand_from bisect" -l json -d "Emit raw JSON output"
+complete -c oa -n "__fish_seen_subcommand_from bisect" -s h -l help -d "Show help"
 
 # demo / doctor
 complete -c oa -n "__fish_seen_subcommand_from demo doctor" -l json -d "Emit raw JSON output"
@@ -712,6 +778,7 @@ mod tests {
             "diff",
             "clean",
             "compare",
+            "bisect",
             "demo",
             "doctor",
             "setup",
@@ -743,6 +810,8 @@ mod tests {
             "zsh",
             "fish",
             "html",
+            "csv",
+            "sarif",
         ];
         let required_flags_tail = [
             "pairs",
@@ -755,6 +824,11 @@ mod tests {
             "fail-on-regression",
             "git-refs",
             "html",
+            "sarif",
+            "good",
+            "bad",
+            "threshold",
+            "runs",
             "agent",
             "out",
             "json",

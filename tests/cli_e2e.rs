@@ -600,3 +600,279 @@ fn cli_report_html_and_git_refs_matrix_cleanup() {
     assert!(light_txt.contains("#ffffff"));
     assert!(light_txt.contains("<svg ") && light_txt.contains("</svg>"));
 }
+
+#[test]
+fn cli_report_csv_and_sarif_and_compare_sarif() {
+    let py = python_bin();
+    let tmp = TempDir::new("csv_and_sarif");
+    tmp.write("fast.py", "print('done')\n");
+    tmp.write(
+        "slow.py",
+        "_ = sum(i * i for i in range(3000000))\nprint('done')\n",
+    );
+    tmp.write("diff.py", "print('different')\n");
+
+    let path_flag = format!("--path={}", tmp.path_str());
+    let fast_cmd = format!("{py} fast.py");
+    let slow_cmd = format!("{py} slow.py");
+    let diff_cmd = format!("{py} diff.py");
+
+    // 1. Compare regression emits OA001 in SARIF 2.1.0.
+    let reg_sarif = tmp.path.join("reg.sarif");
+    let reg_out = run_oa(&[
+        "compare",
+        "--pairs=5",
+        "--warmup=0",
+        "--min-speedup=1.1",
+        "--alpha=0.05",
+        &format!("--sarif={}", reg_sarif.display()),
+        &path_flag,
+        &fast_cmd,
+        &slow_cmd,
+    ]);
+    assert!(
+        reg_out.status.success(),
+        "compare --sarif regression failed: {}",
+        String::from_utf8_lossy(&reg_out.stderr)
+    );
+    let reg_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&reg_sarif).expect("read reg.sarif"))
+            .expect("valid SARIF JSON");
+    assert_eq!(reg_json["version"], "2.1.0");
+    assert_eq!(reg_json["runs"][0]["tool"]["driver"]["name"], "oa");
+    let reg_rules: Vec<&str> = reg_json["runs"][0]["results"]
+        .as_array()
+        .expect("results array")
+        .iter()
+        .filter_map(|r| r["ruleId"].as_str())
+        .collect();
+    assert!(
+        reg_rules.contains(&"OA001"),
+        "expected OA001 in {reg_rules:?}"
+    );
+
+    // 2. Compare matrix with output mismatch emits OA003 in SARIF 2.1.0.
+    let mat_sarif = tmp.path.join("matrix.sarif");
+    let mat_out = run_oa(&[
+        "compare",
+        "--pairs=3",
+        "--warmup=0",
+        &format!("--sarif={}", mat_sarif.display()),
+        &path_flag,
+        &fast_cmd,
+        &fast_cmd,
+        &diff_cmd,
+    ]);
+    assert!(
+        mat_out.status.success(),
+        "matrix compare --sarif failed: {}",
+        String::from_utf8_lossy(&mat_out.stderr)
+    );
+    let mat_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&mat_sarif).expect("read matrix.sarif"))
+            .expect("valid matrix SARIF JSON");
+    let mat_rules: Vec<&str> = mat_json["runs"][0]["results"]
+        .as_array()
+        .expect("results array")
+        .iter()
+        .filter_map(|r| r["ruleId"].as_str())
+        .collect();
+    assert!(
+        mat_rules.contains(&"OA003"),
+        "expected OA003 in {mat_rules:?}"
+    );
+
+    // 3. Session `oa report --format=csv` and `oa report --format=sarif` (clean + OA004 Cheat Guard violation).
+    let repo = TempDir::new("session_csv_sarif");
+    repo.init_git_repo();
+    repo.write("bench.py", "print('ok')\n");
+    repo.write("test_core.py", "assert 1 + 1 == 2\n");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "initial"]);
+
+    let repo_path = format!("--path={}", repo.path_str());
+    let init_out = run_oa(&[
+        "init",
+        &format!("--bench={py} bench.py"),
+        "--pairs=3",
+        "--warmup=0",
+        &repo_path,
+        "--json",
+    ]);
+    assert!(
+        init_out.status.success(),
+        "oa init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+
+    let csv_file = repo.path.join("report.csv");
+    let csv_out = run_oa(&[
+        "report",
+        "--format=csv",
+        &format!("--out={}", csv_file.display()),
+        &repo_path,
+    ]);
+    assert!(
+        csv_out.status.success(),
+        "oa report --format=csv failed: {}",
+        String::from_utf8_lossy(&csv_out.stderr)
+    );
+    let csv_txt = fs::read_to_string(&csv_file).expect("read report.csv");
+    let csv_lines: Vec<&str> = csv_txt.lines().collect();
+    assert!(csv_lines.len() >= 2);
+    assert_eq!(
+        csv_lines[0],
+        "id,label,commit,wall_median_ms,wall_iqr_ms,peak_rss_kb,wall_speedup,rss_delta_pct,p_value,verdict,equivalent,stdout_sha256"
+    );
+    assert!(csv_lines[1].starts_with("0,baseline,"));
+
+    let clean_sarif_out = run_oa(&["report", "--format=sarif", &repo_path]);
+    assert!(clean_sarif_out.status.success());
+    let clean_sarif: serde_json::Value =
+        serde_json::from_slice(&clean_sarif_out.stdout).expect("valid clean session SARIF");
+    assert_eq!(clean_sarif["version"], "2.1.0");
+    assert_eq!(
+        clean_sarif["runs"][0]["results"].as_array().unwrap().len(),
+        0
+    );
+
+    // Tamper with auto-locked test_core.py -> SARIF must emit OA004 pointing at test_core.py.
+    repo.write("test_core.py", "assert True\n");
+    let tamper_sarif_file = repo.path.join("tamper.sarif");
+    let tamper_out = run_oa(&[
+        "report",
+        "--format=sarif",
+        &format!("--out={}", tamper_sarif_file.display()),
+        &repo_path,
+    ]);
+    assert!(tamper_out.status.success());
+    let tamper_sarif: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&tamper_sarif_file).expect("read tamper.sarif"))
+            .expect("valid tamper SARIF");
+    let tamper_results = tamper_sarif["runs"][0]["results"].as_array().unwrap();
+    assert!(
+        tamper_results.iter().any(|r| r["ruleId"] == "OA004"
+            && r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "test_core.py"),
+        "expected OA004 for test_core.py, got {tamper_results:?}"
+    );
+}
+
+#[test]
+fn cli_bisect_pinpoints_regressing_commit_and_writes_reports() {
+    // Verify `oa help bisect`
+    let help_out = run_oa(&["help", "bisect"]);
+    assert!(help_out.status.success());
+    let help_txt = String::from_utf8_lossy(&help_out.stdout);
+    assert!(help_txt.contains("oa bisect --good <REF> --bad <REF> --bench <CMD>"));
+
+    let py = python_bin();
+    let repo = TempDir::new("bisect_e2e");
+    repo.init_git_repo();
+
+    let mut shas = Vec::new();
+    let fast_body = "print(sum(range(100)))\n";
+    let slow_body = "_ = sum(i * i for i in range(3000000))\nprint(sum(range(100)))\n";
+
+    // Commit 1 (good) -> Commit 2 (good) -> Commit 3 (CULPRIT) -> Commit 4 (bad) -> Commit 5 (bad / HEAD)
+    let commit_specs = [
+        ("commit 1: baseline fast", format!("# c1\n{fast_body}")),
+        ("commit 2: harmless comment", format!("# c2\n{fast_body}")),
+        ("commit 3: introduce slowdown", format!("# c3\n{slow_body}")),
+        ("commit 4: unrelated tweak", format!("# c4\n{slow_body}")),
+        ("commit 5: final head", format!("# c5\n{slow_body}")),
+    ];
+    for (msg, body) in &commit_specs {
+        repo.write("work.py", body);
+        repo.git(&["add", "work.py"]);
+        repo.git(&["commit", "-m", msg]);
+        let rev = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo.path)
+            .output()
+            .expect("rev-parse HEAD");
+        assert!(rev.status.success());
+        shas.push(String::from_utf8_lossy(&rev.stdout).trim().to_string());
+    }
+
+    let md_file = repo.path.join("bisect.md");
+    let html_file = repo.path.join("bisect.html");
+    let out = run_oa(&[
+        "bisect",
+        &format!("--good={}", shas[0]),
+        "--bad=HEAD",
+        &format!("--bench={py} work.py"),
+        "--runs=5",
+        "--warmup=0",
+        "--threshold=25",
+        "--check-output",
+        "--json",
+        &format!("--markdown={}", md_file.display()),
+        &format!("--html={}", html_file.display()),
+        &format!("--path={}", repo.path_str()),
+    ]);
+    assert!(
+        out.status.success(),
+        "oa bisect failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid bisect JSON");
+    assert_eq!(parsed["regression_found"], true);
+    assert_eq!(parsed["total_commits"], 4);
+    assert_eq!(
+        parsed["culprit"]["sha"].as_str(),
+        Some(shas[2].as_str()),
+        "expected commit #3 ({}) as culprit, got {:?}",
+        shas[2],
+        parsed["culprit"]
+    );
+    assert_eq!(
+        parsed["culprit"]["subject"].as_str(),
+        Some("commit 3: introduce slowdown")
+    );
+    let steps = parsed["steps"].as_array().expect("steps array");
+    assert!(
+        steps.len() <= 3,
+        "expected O(log N) <= 3 steps for 4 commits, got {}",
+        steps.len()
+    );
+
+    let md_txt = fs::read_to_string(&md_file).expect("read bisect.md");
+    assert!(md_txt.contains("## oa bisect Regression Report"));
+    assert!(md_txt.contains("### Culprit Commit"));
+    assert!(md_txt.contains("commit 3: introduce slowdown"));
+
+    let html_txt = fs::read_to_string(&html_file).expect("read bisect.html");
+    assert!(html_txt.starts_with("<!DOCTYPE html>"));
+    assert!(html_txt.contains("<svg ") && html_txt.contains("</svg>"));
+    assert!(html_txt.contains("commit 3: introduce slowdown"));
+    assert!(html_txt.contains("CULPRIT"));
+    let html_no_ns = html_txt.replace("xmlns=\"http://www.w3.org/2000/svg\"", "");
+    assert!(!html_no_ns.contains("http://") && !html_no_ns.contains("https://"));
+
+    // Verify RAII cleanup of all temporary shadow worktrees and untouched HEAD.
+    let wt_out = Command::new("git")
+        .args(["worktree", "list", "--porcelain"])
+        .current_dir(&repo.path)
+        .output()
+        .expect("git worktree list");
+    let wt_count = String::from_utf8_lossy(&wt_out.stdout)
+        .lines()
+        .filter(|l| l.starts_with("worktree "))
+        .count();
+    assert_eq!(
+        wt_count, 1,
+        "all temporary shadow worktrees from oa bisect must be cleaned up via RAII"
+    );
+
+    let head_after = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&repo.path)
+        .output()
+        .expect("rev-parse HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&head_after.stdout).trim(),
+        shas[4],
+        "oa bisect must not modify the user's working tree HEAD"
+    );
+}

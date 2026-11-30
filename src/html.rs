@@ -1,3 +1,4 @@
+use crate::bisect::{BisectOutcome, BisectResult};
 use crate::guard::hash_prefix;
 use crate::session::{
     build_session_svg_data, BaselineRecord, CompareMatrixResult, CompareResult, LedgerResponse,
@@ -5,7 +6,8 @@ use crate::session::{
 };
 use crate::stats::BenchVerdict;
 use crate::svg::{
-    render_compare_svg, render_heap_diff_svg, render_matrix_svg, render_session_svg, SvgTheme,
+    render_bisect_svg, render_compare_svg, render_heap_diff_svg, render_matrix_svg,
+    render_session_svg, SvgTheme,
 };
 
 /// Strictly escapes HTML special characters (`&`, `<`, `>`, `"`, `'`) to prevent XSS.
@@ -1179,6 +1181,206 @@ pub fn render_matrix_html(res: &CompareMatrixResult, theme: SvgTheme) -> String 
     )
 }
 
+/// Renders a self-contained dark or light HTML report for an `oa bisect` regression bisection.
+pub fn render_bisect_html(res: &BisectResult, theme: SvgTheme) -> String {
+    let chart_svg = render_bisect_svg(res, theme);
+    let threshold = sanitize_non_negative(res.threshold_pct);
+    let alpha = sanitize_prob(res.alpha);
+    let good_sha_short = hash_prefix(&res.good_sha, 10);
+    let bad_sha_short = hash_prefix(&res.bad_sha, 10);
+    let good_out_short = hash_prefix(&res.good_stdout_sha256, 16);
+
+    let (culprit_val, culprit_sub, culprit_tone) = match &res.culprit {
+        Some(c) => (c.short_sha.clone(), c.subject.clone(), "tone-bad"),
+        None => (
+            "None".to_string(),
+            "No regression reproduced at --bad".to_string(),
+            "tone-good",
+        ),
+    };
+    let (impact_val, impact_sub, impact_tone) = match &res.culprit {
+        Some(c) => (
+            format!("{:+.1}%", sanitize_signed(c.wall_delta_pct)),
+            format!(
+                "{:.2} -> {:.2} ms (p={:.4})",
+                sanitize_non_negative(c.good_median_ms),
+                sanitize_non_negative(c.commit_median_ms),
+                sanitize_prob(c.mann_whitney_p)
+            ),
+            "tone-bad",
+        ),
+        None => (
+            "0.0%".to_string(),
+            format!("Threshold >+{threshold:.1}% at alpha={alpha:.3}"),
+            "tone-neutral",
+        ),
+    };
+
+    let mut body = String::with_capacity(8192);
+    body.push_str("    <section class=\"kpi-grid\">\n");
+    body.push_str(&format!(
+        "      <div class=\"kpi-card\">\n\
+         <div class=\"kpi-label\">First Regressing Commit</div>\n\
+         <div class=\"kpi-value {culprit_tone}\">{}</div>\n\
+         <div class=\"kpi-sub\">{}</div>\n\
+         </div>\n",
+        escape_html(&culprit_val),
+        escape_html(&culprit_sub)
+    ));
+    body.push_str(&format!(
+        "      <div class=\"kpi-card\">\n\
+         <div class=\"kpi-label\">Wall Impact</div>\n\
+         <div class=\"kpi-value {impact_tone}\">{}</div>\n\
+         <div class=\"kpi-sub\">{}</div>\n\
+         </div>\n",
+        escape_html(&impact_val),
+        escape_html(&impact_sub)
+    ));
+    body.push_str(&format!(
+        "      <div class=\"kpi-card\">\n\
+         <div class=\"kpi-label\">Binary Search Efficiency</div>\n\
+         <div class=\"kpi-value\">{} / {}</div>\n\
+         <div class=\"kpi-sub\">step(s) evaluated across {} commit(s)</div>\n\
+         </div>\n",
+        res.steps.len(),
+        res.total_commits,
+        res.total_commits
+    ));
+    body.push_str(&format!(
+        "      <div class=\"kpi-card\">\n\
+         <div class=\"kpi-label\">Statistical Gate</div>\n\
+         <div class=\"kpi-value\">&gt;+{threshold:.1}%</div>\n\
+         <div class=\"kpi-sub\">n={} interleaved runs | alpha={alpha:.3}</div>\n\
+         </div>\n",
+        res.runs
+    ));
+    body.push_str("    </section>\n");
+
+    body.push_str("    <section class=\"chart-wrap\">\n");
+    body.push_str(&chart_svg);
+    body.push_str("    </section>\n");
+
+    body.push_str("    <section class=\"meta-panel\">\n      <dl class=\"meta-grid\">\n");
+    body.push_str(&format!(
+        "        <div class=\"meta-item\"><dt>Range</dt><dd><code>{}</code> (<code>{}</code>) .. <code>{}</code> (<code>{}</code>)</dd></div>\n",
+        escape_html(&res.good_ref),
+        escape_html(good_sha_short),
+        escape_html(&res.bad_ref),
+        escape_html(bad_sha_short)
+    ));
+    body.push_str(&format!(
+        "        <div class=\"meta-item\"><dt>Benchmark Command</dt><dd><code>{}</code></dd></div>\n",
+        escape_html(&res.bench_cmd)
+    ));
+    body.push_str(&format!(
+        "        <div class=\"meta-item\"><dt>Host</dt><dd><code>{} {}</code> ({}, {} CPUs)</dd></div>\n",
+        escape_html(&res.host.os),
+        escape_html(&res.host.arch),
+        escape_html(&res.host.cpu_model),
+        res.host.logical_cpus
+    ));
+    body.push_str(&format!(
+        "        <div class=\"meta-item\"><dt>Good Output SHA-256</dt><dd><code>{}</code></dd></div>\n",
+        escape_html(good_out_short)
+    ));
+    if let Some(ref c) = res.culprit {
+        body.push_str(&format!(
+            "        <div class=\"meta-item\"><dt>Culprit Author</dt><dd>{} ({})</dd></div>\n",
+            escape_html(&c.author),
+            escape_html(&c.date)
+        ));
+        body.push_str(&format!(
+            "        <div class=\"meta-item\"><dt>Culprit Reason</dt><dd>{}</dd></div>\n",
+            escape_html(&c.reason)
+        ));
+    }
+    body.push_str("      </dl>\n    </section>\n");
+
+    body.push_str("    <h2>Bisection Step History</h2>\n    <div class=\"table-wrap\">\n");
+    if res.steps.is_empty() {
+        body.push_str("      <p class=\"empty-note\">No commits evaluated.</p>\n");
+    } else {
+        body.push_str(
+            "      <table>\n        <thead>\n          <tr>\n\
+             <th class=\"num\">Step</th>\n\
+             <th>Commit</th>\n\
+             <th>Subject</th>\n\
+             <th>Outcome</th>\n\
+             <th class=\"num\">Good (ms)</th>\n\
+             <th class=\"num\">Commit (ms)</th>\n\
+             <th class=\"num\">Wall Delta</th>\n\
+             <th class=\"num\">95% CI</th>\n\
+             <th class=\"num\">p-value</th>\n\
+             <th class=\"num\">RSS Delta</th>\n\
+             <th>Output</th>\n\
+             </tr>\n        </thead>\n        <tbody>\n",
+        );
+        let culprit_sha = res.culprit.as_ref().map(|c| c.sha.as_str());
+        for s in &res.steps {
+            let is_culprit = culprit_sha == Some(s.sha.as_str());
+            let (badge_class, outcome_text) = match s.outcome {
+                BisectOutcome::Good => ("badge-good", "GOOD"),
+                BisectOutcome::Bad => ("badge-bad", "BAD"),
+            };
+            let culprit_badge = if is_culprit {
+                " <span class=\"badge badge-warn\">CULPRIT</span>"
+            } else {
+                ""
+            };
+            let good_ms = sanitize_non_negative(s.good_median_ms);
+            let comm_ms = sanitize_non_negative(s.commit_median_ms);
+            let wall_delta = sanitize_signed(s.wall_delta_pct);
+            let ci_lo = sanitize_non_negative(s.ci95_low);
+            let ci_hi = sanitize_non_negative(s.ci95_high);
+            let p_val = sanitize_prob(s.mann_whitney_p);
+            let rss_cell = s
+                .rss_delta_pct
+                .map(|p| format!("{:+.1}%", sanitize_signed(p)))
+                .unwrap_or_else(|| "-".to_string());
+            let out_cell = if s.outputs_identical {
+                "<span class=\"badge badge-good\">identical</span>".to_string()
+            } else {
+                format!(
+                    "<span class=\"badge badge-bad\">differs</span> <code>{}</code>",
+                    escape_html(hash_prefix(&s.stdout_sha256, 10))
+                )
+            };
+
+            body.push_str(&format!(
+                "          <tr>\n\
+                 <td class=\"num\">{}</td>\n\
+                 <td><code>{}</code></td>\n\
+                 <td>{}</td>\n\
+                 <td><span class=\"badge {badge_class}\">{outcome_text}</span>{culprit_badge}</td>\n\
+                 <td class=\"num\">{good_ms:.2}</td>\n\
+                 <td class=\"num\">{comm_ms:.2}</td>\n\
+                 <td class=\"num\">{wall_delta:+.1}%</td>\n\
+                 <td class=\"num\">[{ci_lo:.2}x, {ci_hi:.2}x]</td>\n\
+                 <td class=\"num\">{p_val:.4}</td>\n\
+                 <td class=\"num\">{rss_cell}</td>\n\
+                 <td>{out_cell}</td>\n\
+                 </tr>\n",
+                s.step,
+                escape_html(&s.short_sha),
+                escape_html(&s.subject),
+            ));
+        }
+        body.push_str("        </tbody>\n      </table>\n");
+    }
+    body.push_str("    </div>\n");
+
+    render_html_shell(
+        &format!("oa bisect: {}..{}", res.good_ref, res.bad_ref),
+        &format!(
+            "Statistical git regression bisection ({} commits, {} tested)",
+            res.total_commits,
+            res.steps.len()
+        ),
+        theme,
+        &body,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1622,6 +1824,75 @@ mod tests {
                     "{name}: missing theme bg {expected_bg}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bisect_html_escapes_xss_guards_nonfinite_and_supports_themes() {
+        use crate::bisect::{BisectOutcome, BisectResult, BisectStep};
+
+        let xss = "<script>alert('b')&\"q\"</script>";
+        let step = BisectStep {
+            step: 1,
+            commit_index: 2,
+            sha: "abcdef1234567890".to_string(),
+            short_sha: "abcdef12".to_string(),
+            author: format!("Author {xss}"),
+            date: "2026-11-30T00:00:00Z".to_string(),
+            subject: format!("commit {xss}"),
+            outcome: BisectOutcome::Bad,
+            reason: format!("slow {xss}"),
+            good_median_ms: f64::NAN,
+            commit_median_ms: f64::INFINITY,
+            wall_delta_pct: f64::NEG_INFINITY,
+            paired_ratio_median: f64::NAN,
+            ci95_low: f64::NEG_INFINITY,
+            ci95_high: f64::INFINITY,
+            mann_whitney_p: f64::NAN,
+            good_peak_rss_kb: Some(4096),
+            commit_peak_rss_kb: Some(8192),
+            rss_delta_pct: Some(f64::INFINITY),
+            stdout_sha256: "0123456789abcdef".to_string(),
+            outputs_identical: true,
+        };
+        let res = BisectResult {
+            repo_root: "/tmp/r".to_string(),
+            host: sample_host(xss),
+            good_ref: format!("good-{xss}"),
+            good_sha: "000011112222".to_string(),
+            bad_ref: "HEAD".to_string(),
+            bad_sha: "abcdef1234567890".to_string(),
+            bench_cmd: format!("bench {xss}"),
+            total_commits: 5,
+            runs: 7,
+            warmup: 1,
+            threshold_pct: f64::NAN,
+            alpha: f64::INFINITY,
+            max_rss_regression_pct: None,
+            check_output: false,
+            good_stdout_sha256: "0123456789abcdef".to_string(),
+            regression_found: true,
+            culprit: Some(step.clone()),
+            steps: vec![step],
+            summary: format!("summary {xss}"),
+        };
+
+        for (theme, expected_attr, expected_bg) in [
+            (SvgTheme::Dark, "data-theme=\"dark\"", "#0d1117"),
+            (SvgTheme::Light, "data-theme=\"light\"", "#ffffff"),
+        ] {
+            let html = render_bisect_html(&res, theme);
+            assert!(html.starts_with("<!DOCTYPE html>"));
+            assert!(html.contains(expected_attr));
+            assert!(html.contains(expected_bg));
+            assert!(html.contains("<svg ") && html.contains("</svg>"));
+            assert!(!html.contains("<script>"));
+            assert!(
+                html.contains("&lt;script&gt;alert(&#39;b&#39;)&amp;&quot;q&quot;&lt;/script&gt;")
+            );
+            assert!(!html.contains("NaN") && !html.contains("Infinity") && !html.contains("inf%"));
+            let without_ns = html.replace("xmlns=\"http://www.w3.org/2000/svg\"", "");
+            assert!(!without_ns.contains("http://") && !without_ns.contains("https://"));
         }
     }
 }
