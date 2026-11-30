@@ -72,7 +72,13 @@ _oa_completions() {
             --theme) choices="auto dark light" ;;
             --against) choices="best baseline" ;;
             --diff-from) choices="baseline best" ;;
-            --sort) choices="time name none" ;;
+            --sort)
+                case "${cmd}" in
+                    snapshot-info) choices="name median rss timestamp none" ;;
+                    *) choices="time name none" ;;
+                esac
+                ;;
+            --sort-by) choices="name median rss timestamp none" ;;
             --format)
                 case "${cmd}" in
                     report) choices="md markdown json svg html csv sarif junit" ;;
@@ -135,7 +141,14 @@ _oa_completions() {
             return 0
             ;;
         --sort)
-            COMPREPLY=( $(compgen -W "time name none" -- "${cur}") )
+            case "${cmd}" in
+                snapshot-info) COMPREPLY=( $(compgen -W "name median rss timestamp none" -- "${cur}") ) ;;
+                *) COMPREPLY=( $(compgen -W "time name none" -- "${cur}") ) ;;
+            esac
+            return 0
+            ;;
+        --sort-by)
+            COMPREPLY=( $(compgen -W "name median rss timestamp none" -- "${cur}") )
             return 0
             ;;
         --format)
@@ -233,14 +246,14 @@ _oa_completions() {
             ;;
         snapshot-info)
             if [[ "${cur}" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--sort --format --csv -o --out --json --help" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "--sort-by --sort --format --csv -o --out --json --help" -- "${cur}") )
             else
                 COMPREPLY=( $(compgen -f -- "${cur}") )
             fi
             ;;
         suite)
             if [[ "${cur}" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--init --force --config --filter --tag --dry-run --fail-fast --summary --save-snapshots --format --csv --html --sarif --junit --theme -o --out --json --help" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "--init --force --list --config --filter --tag --dry-run --fail-fast --summary --save-snapshots --format --csv --html --sarif --junit --theme -o --out --json --help" -- "${cur}") )
             else
                 COMPREPLY=( $(compgen -f -- "${cur}") )
             fi
@@ -547,7 +560,8 @@ _oa() {
             ;;
         snapshot-info)
             _arguments \
-                '--sort=[Snapshot ordering]:sort:(none time name)' \
+                '--sort-by=[Deterministic snapshot ordering]:sort:(name median rss timestamp none)' \
+                '--sort=[Snapshot ordering alias]:sort:(name median rss timestamp none)' \
                 '--format=[Output format]:format:(text json md markdown csv)' \
                 '--csv=[Also write RFC 4180 CSV summary]:file:_files' \
                 '(-o --out)'{-o,--out}'=[Write summary report to file]:file:_files' \
@@ -559,6 +573,7 @@ _oa() {
             _arguments \
                 '--init[Write a starter oa.toml configuration file]' \
                 '--force[Overwrite existing oa.toml when used with --init]' \
+                '--list[Validate oa.toml and list configured benchmarks without executing commands]' \
                 '--config=[Path to oa.toml suite config]:file:_files' \
                 '*--filter=[Filter benchmarks by name or glob]:pattern:' \
                 '*--tag=[Filter benchmarks by tag]:tag:' \
@@ -914,7 +929,8 @@ complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -s h -l help -d "S
 
 # snapshot-info
 complete -c oa -n "__fish_seen_subcommand_from snapshot-info" -F
-complete -c oa -n "__fish_seen_subcommand_from snapshot-info" -l sort -x -a "none time name" -d "Snapshot ordering"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-info" -l sort-by -x -a "name median rss timestamp none" -d "Deterministic snapshot ordering"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-info" -l sort -x -a "name median rss timestamp none" -d "Snapshot ordering alias"
 complete -c oa -n "__fish_seen_subcommand_from snapshot-info" -l format -x -a "text json md markdown csv" -d "Output format"
 complete -c oa -n "__fish_seen_subcommand_from snapshot-info" -l csv -r -F -d "Also write RFC 4180 CSV summary"
 complete -c oa -n "__fish_seen_subcommand_from snapshot-info" -s o -l out -r -F -d "Write summary report to file"
@@ -925,6 +941,7 @@ complete -c oa -n "__fish_seen_subcommand_from snapshot-info" -s h -l help -d "S
 complete -c oa -n "__fish_seen_subcommand_from suite" -F
 complete -c oa -n "__fish_seen_subcommand_from suite" -l init -d "Write a starter oa.toml configuration file"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l force -d "Overwrite existing oa.toml when used with --init"
+complete -c oa -n "__fish_seen_subcommand_from suite" -l list -d "Validate oa.toml and list configured benchmarks without running"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l config -r -F -d "Path to oa.toml config"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l filter -r -d "Filter benchmarks by name or glob"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l tag -r -d "Filter benchmarks by tag"
@@ -1074,8 +1091,8 @@ Register-ArgumentCompleter -Native -CommandName oa -ScriptBlock {
         'clean'        = @('--refs', '--path', '--json', '--help')
         'compare'       = @('-a', '--a', '--cmd-a', '-b', '--b', '--cmd-b', '--matrix', '--git', '--git-refs', '--save-snapshot', '--baseline-snapshot', '--label', '--bench', '--build', '--copy', '--env', '--metric', '--max-rss-regression', '--max-wall-regression', '--pairs', '--warmup', '--min-speedup', '--alpha', '--pin-core', '--check-output', '--heap-track', '--fail-on-regression', '--format', '-o', '--out', '--markdown', '--md', '--no-footer', '--svg', '--diff-svg', '--html', '--theme', '--csv', '--summary-csv', '--sarif', '--junit', '--path', '--json', '--help')
         'snapshot-diff' = @('--baseline', '--candidate', '--metric', '--min-speedup', '--min-effect-pct', '--max-regression-pct', '--max-wall-regression', '--max-rss-pct', '--max-rss-regression', '--alpha', '--check-output', '--fail-on-regression', '--format', '--html', '--junit', '--sarif', '--csv', '--svg', '--theme', '--no-footer', '-o', '--out', '--json', '--help')
-        'snapshot-info' = @('--sort', '--format', '--csv', '-o', '--out', '--json', '--help')
-        'suite'         = @('--init', '--force', '--config', '--filter', '--tag', '--dry-run', '--fail-fast', '--summary', '--save-snapshots', '--format', '--csv', '--html', '--sarif', '--junit', '--theme', '-o', '--out', '--json', '--help')
+        'snapshot-info' = @('--sort-by', '--sort', '--format', '--csv', '-o', '--out', '--json', '--help')
+        'suite'         = @('--init', '--force', '--list', '--config', '--filter', '--tag', '--dry-run', '--fail-fast', '--summary', '--save-snapshots', '--format', '--csv', '--html', '--sarif', '--junit', '--theme', '-o', '--out', '--json', '--help')
         'trend'        = @('--sort', '--metric', '--threshold', '--alpha', '--fail-on-regression', '--format', '--csv', '--html', '--sarif', '--junit', '--theme', '-o', '--out', '--json', '--help')
         'bisect'       = @('--good', '--bad', '--bench', '--build', '--runs', '--warmup', '--threshold', '--alpha', '--max-rss-regression', '--check-output', '--pin-core', '--copy', '--env', '--markdown', '--html', '--theme', '--path', '--json', '--help')
         'demo'         = @('--json', '--help')
@@ -1118,7 +1135,11 @@ Register-ArgumentCompleter -Native -CommandName oa -ScriptBlock {
             '--theme'     { return @('auto', 'dark', 'light') }
             '--against'   { return @('best', 'baseline') }
             '--diff-from' { return @('baseline', 'best') }
-            '--sort'      { return @('time', 'name', 'none') }
+            '--sort-by'   { return @('name', 'median', 'rss', 'timestamp', 'none') }
+            '--sort' {
+                if ($subcmd -eq 'snapshot-info') { return @('name', 'median', 'rss', 'timestamp', 'none') }
+                return @('time', 'name', 'none')
+            }
             '--format' {
                 switch ($subcmd) {
                     'report'        { return @('md', 'markdown', 'json', 'svg', 'html', 'csv', 'sarif', 'junit') }
@@ -1292,6 +1313,10 @@ mod tests {
             "max-rss-pct",
             "summary-csv",
             "summary",
+            "sort-by",
+            "list",
+            "median",
+            "timestamp",
         ];
 
         for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {

@@ -29,7 +29,8 @@ use crate::session::{
     VerifyParams,
 };
 use crate::suite::{
-    render_suite_csv, render_suite_markdown, render_suite_sarif, render_suite_summary_csv,
+    list_suite, render_suite_csv, render_suite_list_csv, render_suite_list_markdown,
+    render_suite_list_text, render_suite_markdown, render_suite_sarif, render_suite_summary_csv,
     render_suite_summary_markdown, render_suite_summary_text, render_suite_text, run_suite,
     summarize_suite, SuiteFormat, SuiteRunParams,
 };
@@ -451,6 +452,7 @@ fn tool_schemas() -> Value {
                     "filters": { "type": "array", "items": { "type": "string" }, "description": "Optional benchmark name or glob filters." },
                     "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional benchmark tags to select." },
                     "dry_run": { "type": "boolean", "description": "Validate oa.toml and return execution plan without running benchmarks." },
+                    "list_only": { "type": "boolean", "description": "Validate oa.toml and list configured benchmark manifest entries without executing commands (supports json, text, md, and csv)." },
                     "fail_fast": { "type": "boolean", "description": "Stop executing remaining benchmarks after the first failure." },
                     "summary": { "type": "boolean", "description": "Emit compact summary (counts, geometric mean speedup across passing benchmarks, worst regression, and max RSS delta)." },
                     "save_snapshots": { "type": "string", "description": "Optional directory path to save candidate snapshots (<dir>/<name>.json) for oa trend." },
@@ -1290,6 +1292,10 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 .get("dry_run")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let list_only = args
+                .get("list_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let fail_fast = args
                 .get("fail_fast")
                 .and_then(|v| v.as_bool())
@@ -1307,6 +1313,22 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 Some(t) => SvgTheme::parse_str(&t)?,
                 None => SvgTheme::Dark,
             };
+
+            if list_only {
+                let list_rep = list_suite(&config_path, &filters, &tags)?;
+                return match format {
+                    SuiteFormat::Json => {
+                        serde_json::to_string_pretty(&list_rep).map_err(|e| e.to_string())
+                    }
+                    SuiteFormat::Text => Ok(render_suite_list_text(&list_rep)),
+                    SuiteFormat::Markdown => Ok(render_suite_list_markdown(&list_rep)),
+                    SuiteFormat::Csv => Ok(render_suite_list_csv(&list_rep)),
+                    SuiteFormat::Html | SuiteFormat::Sarif | SuiteFormat::Junit => Err(
+                        "oa_suite list_only=true supports format json, text, md, or csv"
+                            .to_string(),
+                    ),
+                };
+            }
 
             let rep = run_suite(SuiteRunParams {
                 config_path,

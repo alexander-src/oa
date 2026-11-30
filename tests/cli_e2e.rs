@@ -3227,3 +3227,237 @@ fn cli_matrix_csv_and_suite_summary_with_fail_fast() {
     assert_eq!(ff_rows[1][11], "1"); // budget_exceeded_count
     assert_eq!(ff_rows[1][14], "2"); // skipped_count
 }
+
+#[test]
+fn cli_suite_list_and_snapshot_info_sort_by() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let py = python_bin();
+    let tmp = TempDir::new("suite_list_and_snapshot_sort_by");
+    let out_dir = tmp.path.join("out");
+
+    let parse_csv_with_py = |raw: &str| -> Vec<Vec<String>> {
+        let mut child = Command::new(&py)
+            .args([
+                "-c",
+                "import csv, json, sys; print(json.dumps(list(csv.reader(sys.stdin))))",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn python csv.reader");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(raw.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "python csv.reader failed:\nstderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    // 1. `oa suite --list` across text, json, md, csv (without executing commands!)
+    //    Use intentionally nonexistent commands to PROVE `--list` never executes any benchmark!
+    let list_toml = tmp.path.join("manifest.toml");
+    fs::write(
+        &list_toml,
+        "[defaults]\nruns = 8\nwarmup = 2\nthreshold = 7.5\ncheck_output = true\n\n\
+         [[bench]]\nname = 'parse, \"v2\"'\nbaseline = \"nonexistent_base_cmd\"\ncandidate = \"nonexistent_cand_cmd\"\nmax_wall_ms = 120.5\nmax_rss_kib = 65536\ntags = [\"core\", \"ci\"]\n\n\
+         [[bench]]\nname = \"snap_only\"\nbaseline_snapshot = \"base.json\"\ncandidate = \"nonexistent_snap_cmd\"\ncheck_output = false\ntags = [\"nightly\"]\n",
+    )
+    .unwrap();
+
+    let list_txt_out = run_oa(&["suite", "--list", &list_toml.to_string_lossy()]);
+    assert!(
+        list_txt_out.status.success(),
+        "oa suite --list text failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&list_txt_out.stdout),
+        String::from_utf8_lossy(&list_txt_out.stderr)
+    );
+    let list_txt = String::from_utf8_lossy(&list_txt_out.stdout);
+    assert!(list_txt.contains("oa suite list [VALID]"));
+    assert!(list_txt.contains("parse, \"v2\""));
+    assert!(list_txt.contains("snap_only"));
+
+    let list_json_out = run_oa(&[
+        "suite",
+        "--list",
+        &list_toml.to_string_lossy(),
+        "--tag=core",
+        "--json",
+    ]);
+    assert!(list_json_out.status.success());
+    let list_json: serde_json::Value =
+        serde_json::from_slice(&list_json_out.stdout).expect("valid suite --list JSON");
+    assert_eq!(list_json["valid"], true);
+    assert_eq!(list_json["total_benches"], 2);
+    assert_eq!(list_json["selected_benches"], 1);
+    assert_eq!(list_json["benches"][0]["name"], "parse, \"v2\"");
+    assert_eq!(list_json["benches"][0]["runs"], 8);
+    assert_eq!(list_json["benches"][0]["verify_equivalence"], true);
+    assert_eq!(list_json["benches"][0]["max_rss_kib"], 65536);
+
+    let list_md_out = run_oa(&[
+        "suite",
+        "--list",
+        &list_toml.to_string_lossy(),
+        "--format=md",
+    ]);
+    assert!(list_md_out.status.success());
+    assert!(String::from_utf8_lossy(&list_md_out.stdout).starts_with("### oa Suite Manifest (2/2)"));
+
+    let list_csv_sidecar = out_dir.join("manifest.csv");
+    let list_csv_out = run_oa(&[
+        "suite",
+        "--list",
+        &list_toml.to_string_lossy(),
+        "--format=csv",
+        &format!("--csv={}", list_csv_sidecar.display()),
+    ]);
+    assert!(list_csv_out.status.success());
+    let list_csv_stdout = String::from_utf8_lossy(&list_csv_out.stdout);
+    assert_eq!(
+        fs::read_to_string(&list_csv_sidecar).expect("read sidecar manifest.csv"),
+        list_csv_stdout
+    );
+    let list_rows = parse_csv_with_py(&list_csv_stdout);
+    assert_eq!(list_rows.len(), 3);
+    assert_eq!(list_rows[0].len(), list_rows[1].len());
+    assert_eq!(list_rows[0][0], "name");
+    assert_eq!(list_rows[1][0], "parse, \"v2\"");
+    assert_eq!(list_rows[1][10], "120.50");
+    assert_eq!(list_rows[1][11], "65536");
+    assert_eq!(list_rows[1][12], "true");
+    assert_eq!(list_rows[2][0], "snap_only");
+    assert_eq!(list_rows[2][2], "base.json");
+    assert_eq!(list_rows[2][12], "false");
+
+    // Invalid manifest must exit non-zero with clear error
+    let bad_toml = tmp.path.join("bad.toml");
+    fs::write(
+        &bad_toml,
+        "[[bench]]\nname = \"dup\"\nbaseline = \"a\"\ncandidate = \"b\"\nmax_wall_ms = -5.0\n",
+    )
+    .unwrap();
+    let bad_list = run_oa(&["suite", "--list", &bad_toml.to_string_lossy()]);
+    assert!(!bad_list.status.success());
+    assert!(
+        !String::from_utf8_lossy(&bad_list.stderr).trim().is_empty(),
+        "invalid manifest must print clear error"
+    );
+
+    // 2. `oa snapshot-info --sort-by <name|median|rss|timestamp>` across text/json/md/csv
+    let snaps = tmp.path.join("snaps");
+    fs::create_dir_all(&snaps).unwrap();
+    let write_snap = |file: &str, label: &str, ts: u64, wall: Vec<f64>, rss: Vec<u64>| {
+        let sum = oa::stats::summarize(&wall);
+        let rss_sum = if rss.is_empty() {
+            serde_json::Value::Null
+        } else {
+            let rf: Vec<f64> = rss.iter().map(|&v| v as f64).collect();
+            serde_json::to_value(oa::stats::summarize(&rf)).unwrap()
+        };
+        let rss_med = if rss.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(rss[0])
+        };
+        fs::write(
+            snaps.join(file),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": 1,
+                "created_at": oa::trend::format_unix_iso8601(ts),
+                "created_at_unix": ts,
+                "label": label,
+                "command": "bench",
+                "host": { "os": "linux", "arch": "x86_64", "cpu_model": "CI", "logical_cpus": 4 },
+                "wall_ms": wall,
+                "peak_rss_kib": rss,
+                "wall_summary": sum,
+                "peak_rss_summary": rss_sum,
+                "peak_rss_median_kib": rss_med
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    write_snap(
+        "s1.json",
+        "zeta",
+        1_700_000_300,
+        vec![12.0, 12.1, 11.9],
+        vec![16384, 16384, 16384],
+    );
+    write_snap(
+        "s2.json",
+        "alpha",
+        1_700_000_100,
+        vec![35.0, 35.1, 34.9],
+        vec![],
+    );
+    write_snap(
+        "s3.json",
+        "middle",
+        1_700_000_200,
+        vec![22.0, 22.1, 21.9],
+        vec![4096, 4096, 4096],
+    );
+
+    for (sort_key, expected_order) in [
+        ("name", vec!["alpha", "middle", "zeta"]),
+        ("median", vec!["zeta", "middle", "alpha"]),
+        ("rss", vec!["middle", "zeta", "alpha"]),
+        ("timestamp", vec!["alpha", "middle", "zeta"]),
+    ] {
+        let out = run_oa(&[
+            "snapshot-info",
+            &snaps.to_string_lossy(),
+            &format!("--sort-by={sort_key}"),
+            "--json",
+        ]);
+        assert!(
+            out.status.success(),
+            "snapshot-info --sort-by={sort_key} failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["sort_by"], sort_key);
+        let labels: Vec<&str> = j["snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            labels, expected_order,
+            "unexpected order for --sort-by={sort_key}"
+        );
+    }
+
+    // Verify CSV ordering matches `--sort-by=rss` via Python csv.reader
+    let rss_csv_out = run_oa(&[
+        "snapshot-info",
+        &snaps.to_string_lossy(),
+        "--sort-by=rss",
+        "--format=csv",
+    ]);
+    assert!(rss_csv_out.status.success());
+    let rss_rows = parse_csv_with_py(&String::from_utf8_lossy(&rss_csv_out.stdout));
+    assert_eq!(rss_rows.len(), 4);
+    assert_eq!(rss_rows[1][0], "middle");
+    assert_eq!(rss_rows[2][0], "zeta");
+    assert_eq!(rss_rows[3][0], "alpha");
+
+    // Reject bogus --sort-by value cleanly
+    let bad_sort = run_oa(&["snapshot-info", &snaps.to_string_lossy(), "--sort-by=bogus"]);
+    assert_eq!(bad_sort.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad_sort.stderr).contains("invalid --sort-by"));
+}

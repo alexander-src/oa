@@ -31,9 +31,10 @@ use oa::stats::{
     ComparisonStats, SampleSummary,
 };
 use oa::suite::{
-    parse_suite_toml, render_suite_csv, render_suite_markdown, render_suite_sarif,
-    render_suite_summary_csv, render_suite_summary_markdown, render_suite_summary_text,
-    render_suite_text, summarize_suite, SuiteBenchResult, SuiteBenchStatus, SuiteReport,
+    parse_suite_toml, render_suite_csv, render_suite_list_csv, render_suite_list_markdown,
+    render_suite_list_text, render_suite_markdown, render_suite_sarif, render_suite_summary_csv,
+    render_suite_summary_markdown, render_suite_summary_text, render_suite_text, summarize_suite,
+    SuiteBenchResult, SuiteBenchStatus, SuiteListEntry, SuiteListReport, SuiteReport,
 };
 use oa::svg::{
     render_bisect_svg, render_compare_svg, render_matrix_svg, render_profile_hotspot_diff_svg,
@@ -43,8 +44,8 @@ use oa::svg::{
 use oa::trend::{
     build_snapshot_info_report, compare_snapshots, parse_snapshot_str, render_snapshot_diff_text,
     render_snapshot_info_csv, render_snapshot_info_markdown, render_snapshot_info_text,
-    render_trend_csv, render_trend_markdown, render_trend_text, BenchmarkSnapshot, TrendPoint,
-    TrendReport, TrendSort, SNAPSHOT_SCHEMA_VERSION,
+    render_trend_csv, render_trend_markdown, render_trend_text, BenchmarkSnapshot,
+    SnapshotInfoSort, TrendPoint, TrendReport, TrendSort, SNAPSHOT_SCHEMA_VERSION,
 };
 
 struct Rng(u64);
@@ -1168,15 +1169,16 @@ fn fuzz_malformed_snapshots_and_trend_renders_over_1500_cases() {
         assert!(diff_junit.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
         assert!(!diff_junit.contains("<script>"));
 
-        let info_rep = build_snapshot_info_report(
-            vec![(adv_a.clone(), s1), (adv_b.clone(), s2)],
-            if iter % 2 == 0 {
-                TrendSort::Time
-            } else {
-                TrendSort::Name
-            },
-        )
-        .expect("valid build_snapshot_info_report");
+        let info_sort = match iter % 5 {
+            0 => SnapshotInfoSort::None,
+            1 => SnapshotInfoSort::Name,
+            2 => SnapshotInfoSort::Median,
+            3 => SnapshotInfoSort::Rss,
+            _ => SnapshotInfoSort::Timestamp,
+        };
+        let info_rep =
+            build_snapshot_info_report(vec![(adv_a.clone(), s1), (adv_b.clone(), s2)], info_sort)
+                .expect("valid build_snapshot_info_report");
         let info_txt = render_snapshot_info_text(&info_rep);
         let info_md = render_snapshot_info_markdown(&info_rep);
         let info_csv = render_snapshot_info_csv(&info_rep);
@@ -1525,6 +1527,45 @@ fn fuzz_suite_toml_and_renders_over_1500_cases() {
         assert!(sum_csv.starts_with("config_path,passed,dry_run,total_benches,"));
         assert!(
             !sum_csv.contains(",NaN,") && !sum_csv.contains(",inf,") && !sum_csv.contains(",-inf,")
+        );
+        let list_rep = SuiteListReport {
+            config_path: adv_a.clone(),
+            valid: true,
+            total_benches: 1,
+            selected_benches: 1,
+            benches: vec![SuiteListEntry {
+                name: adv_a.clone(),
+                baseline: Some(adv_a.clone()),
+                baseline_snapshot: None,
+                candidate: adv_b.clone(),
+                metric: MetricTarget::Pareto,
+                runs: 5,
+                warmup: 1,
+                threshold: f1,
+                min_speedup: f2,
+                alpha: f1,
+                check_output: true,
+                verify_equivalence: true,
+                fail_on_regression: true,
+                max_wall_ms: Some(f1),
+                max_rss_kib: Some(1024),
+                pin_core: None,
+                cwd: None,
+                tags: vec![adv_b.clone()],
+                env: BTreeMap::new(),
+            }],
+            filtered_out_benches: Vec::new(),
+        };
+        let list_txt = render_suite_list_text(&list_rep);
+        let list_md = render_suite_list_markdown(&list_rep);
+        let list_csv = render_suite_list_csv(&list_rep);
+        assert!(list_txt.starts_with("oa suite list [VALID]"));
+        assert!(list_md.starts_with("### oa Suite Manifest"));
+        assert!(list_csv.starts_with("name,baseline,baseline_snapshot,candidate,"));
+        assert!(
+            !list_csv.contains(",NaN,")
+                && !list_csv.contains(",inf,")
+                && !list_csv.contains(",-inf,")
         );
         assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>\n"));
         assert!(!svg.contains("<script>"));

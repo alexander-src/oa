@@ -1303,6 +1303,61 @@ fn mcp_matrix_bisect_trend_and_snapshots() {
     assert_eq!(suite_sum_json["skipped_count"], 1);
     assert_eq!(suite_sum_json["failed_total"], 0);
 
+    let suite_list_json_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 781,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_suite",
+                "arguments": {
+                    "config": suite_cfg.to_string_lossy(),
+                    "list_only": true
+                }
+            }
+        }),
+    );
+    assert_eq!(suite_list_json_resp["result"]["isError"], false);
+    let suite_list_json: Value = serde_json::from_str(
+        suite_list_json_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(suite_list_json["valid"], true);
+    assert_eq!(suite_list_json["selected_benches"], 1);
+    assert_eq!(suite_list_json["benches"][0]["name"], "mcp_smoke");
+    assert_eq!(suite_list_json["benches"][0]["runs"], 3);
+
+    let suite_list_csv_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 782,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_suite",
+                "arguments": {
+                    "config": suite_cfg.to_string_lossy(),
+                    "list_only": true,
+                    "format": "csv"
+                }
+            }
+        }),
+    );
+    assert_eq!(suite_list_csv_resp["result"]["isError"], false);
+    let suite_list_csv = suite_list_csv_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        suite_list_csv.starts_with("name,baseline,baseline_snapshot,candidate,")
+            && suite_list_csv.contains("mcp_smoke,"),
+        "unexpected oa_suite list_only csv: {suite_list_csv}"
+    );
+
     // 4d. Live oa_snapshot_diff via MCP (JSON + JUnit + SARIF + CSV)
     let diff_base = dir.join("diff_base.json");
     let diff_cand = dir.join("diff_cand.json");
