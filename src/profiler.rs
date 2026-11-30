@@ -126,6 +126,40 @@ fn read_source_snippet(root: &Path, file: &str, line: usize, radius: usize) -> O
     Some(out)
 }
 
+fn contains_unquoted_shell_operator(cmd: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = cmd.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if in_double {
+            if c == '"' {
+                in_double = false;
+            } else if c == '\\' && matches!(chars.peek(), Some('"' | '\\' | '$' | '`')) {
+                let _ = chars.next();
+            }
+            continue;
+        }
+        match c {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '\\' => {
+                let _ = chars.next();
+            }
+            '|' | ';' | '&' | '>' | '<' | '`' => return true,
+            '$' if chars.peek() == Some(&'(') => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn split_shell_words(cmd: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
     let mut cur = String::new();
@@ -200,15 +234,23 @@ fn split_shell_words(cmd: &str) -> Option<Vec<String>> {
 }
 
 fn detect_python_invocation(cmd: &str) -> Option<(String, Vec<String>)> {
-    let tokens = split_shell_words(cmd.trim())?;
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() || contains_unquoted_shell_operator(trimmed) {
+        return None;
+    }
+    let tokens = split_shell_words(trimmed)?;
     if tokens.len() < 2 {
         return None;
     }
     let bin = Path::new(&tokens[0])
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("");
-    if !matches!(bin, "python" | "python3" | "python.exe" | "python3.exe") {
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(
+        bin.as_str(),
+        "python" | "python3" | "python.exe" | "python3.exe"
+    ) {
         return None;
     }
     // Skip simple boolean interpreter flags (-u, -O, -B, -E, -I, -s) before -c/-m/script.
@@ -242,7 +284,15 @@ import cProfile, json, os, pstats, runpy, sys, time, tracemalloc
 
 out_path = sys.argv[1]
 project_root = os.path.realpath(sys.argv[2])
+project_root_norm = os.path.normcase(project_root)
+project_prefix = project_root_norm if project_root_norm.endswith(os.sep) else project_root_norm + os.sep
 target_args = sys.argv[3:]
+
+def _is_in_project(path):
+    if not path or path.startswith("<"):
+        return False
+    norm = os.path.normcase(path)
+    return norm == project_root_norm or norm.startswith(project_prefix)
 
 tracemalloc.start()
 pr = cProfile.Profile()
@@ -289,7 +339,7 @@ total_tt = sum(v[2] for v in stats.stats.values()) or 1e-9
 rows = []
 for (filename, lineno, func), (cc, nc, tt, ct, callers) in stats.stats.items():
     real = os.path.realpath(filename) if filename and not filename.startswith("<") else filename
-    in_proj = bool(real and real.startswith(project_root + os.sep))
+    in_proj = _is_in_project(real)
     display_file = os.path.relpath(real, project_root) if in_proj else filename
     rows.append({
         "function": func,
@@ -308,7 +358,7 @@ allocs = []
 for st in snap.statistics("lineno")[:10]:
     fr = st.traceback[0]
     real = os.path.realpath(fr.filename) if fr.filename and not fr.filename.startswith("<") else fr.filename
-    in_proj = bool(real and real.startswith(project_root + os.sep))
+    in_proj = _is_in_project(real)
     display_file = os.path.relpath(real, project_root) if in_proj else fr.filename
     allocs.append({
         "file": display_file,
@@ -507,7 +557,30 @@ fn classify_python_profile(hotspots: &[Hotspot], peak_alloc_kb: f64) -> (String,
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn normalize_perf_event(raw: &str) -> &str {
+    let mut s = raw.trim();
+    for prefix in ["cpu_core/", "cpu_atom/", "cpu/"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+            break;
+        }
+    }
+    if let Some((before_slash, _)) = s.split_once('/') {
+        s = before_slash;
+    }
+    if let Some((before_colon, _)) = s.split_once(':') {
+        s = before_colon;
+    }
+    s.trim()
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn accumulate_counter(slot: &mut Option<u64>, value: u64) {
+    *slot = Some(slot.unwrap_or(0).saturating_add(value));
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_perf_stat_csv(stderr: &str) -> Option<HardwareCounters> {
     let mut counters = HardwareCounters::default();
     let mut found_any = false;
@@ -516,22 +589,43 @@ fn parse_perf_stat_csv(stderr: &str) -> Option<HardwareCounters> {
         if cols.len() < 3 {
             continue;
         }
-        let val = cols[0].trim().parse::<u64>().ok();
-        let event = cols[2].trim();
-        let Some(v) = val else { continue };
-        found_any = true;
-        if event.starts_with("cycles") {
-            counters.cycles = Some(v);
-        } else if event.starts_with("instructions") {
-            counters.instructions = Some(v);
-        } else if event.starts_with("branch-misses") {
-            counters.branch_misses = Some(v);
-        } else if event.starts_with("branches") {
-            counters.branches = Some(v);
-        } else if event.starts_with("cache-misses") {
-            counters.cache_misses = Some(v);
-        } else if event.starts_with("cache-references") {
-            counters.cache_references = Some(v);
+        let raw_val = cols[0].trim();
+        if raw_val.is_empty()
+            || raw_val.eq_ignore_ascii_case("<not counted>")
+            || raw_val.eq_ignore_ascii_case("<not supported>")
+        {
+            continue;
+        }
+        let Ok(v) = raw_val.parse::<u64>() else {
+            continue;
+        };
+        let event = normalize_perf_event(cols[2]);
+        match event {
+            "cycles" | "cpu-cycles" => {
+                accumulate_counter(&mut counters.cycles, v);
+                found_any = true;
+            }
+            "instructions" => {
+                accumulate_counter(&mut counters.instructions, v);
+                found_any = true;
+            }
+            "branch-misses" => {
+                accumulate_counter(&mut counters.branch_misses, v);
+                found_any = true;
+            }
+            "branches" | "branch-instructions" => {
+                accumulate_counter(&mut counters.branches, v);
+                found_any = true;
+            }
+            "cache-misses" => {
+                accumulate_counter(&mut counters.cache_misses, v);
+                found_any = true;
+            }
+            "cache-references" => {
+                accumulate_counter(&mut counters.cache_references, v);
+                found_any = true;
+            }
+            _ => {}
         }
     }
     if !found_any {
@@ -821,15 +915,30 @@ pub fn parse_pahole_packable(raw: &str, top_k: usize) -> Vec<StructPadding> {
     rows
 }
 
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((name, _)) = tok.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {
+            chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        _ => false,
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn detect_local_elf_binary(cmd: &str, cwd: &Path) -> Option<std::path::PathBuf> {
     let trimmed = cmd.trim();
-    if trimmed.contains('|') || trimmed.contains("&&") || trimmed.contains(';') {
+    if trimmed.is_empty() || contains_unquoted_shell_operator(trimmed) {
         return None;
     }
-    for tok in trimmed.split_whitespace() {
+    let tokens = split_shell_words(trimmed)?;
+    for tok in &tokens {
         // Skip leading KEY=VAL env prefixes.
-        if tok.contains('=') && !tok.starts_with('/') && !tok.starts_with('.') {
+        if is_env_assignment(tok) {
             continue;
         }
         let candidate = if Path::new(tok).is_absolute() {
@@ -1192,26 +1301,119 @@ fn classify_native_profile(
     )
 }
 
+fn is_disallowed_node_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-e" | "--eval"
+            | "-p"
+            | "--print"
+            | "-c"
+            | "--check"
+            | "-i"
+            | "--interactive"
+            | "-v"
+            | "--version"
+            | "-h"
+            | "--help"
+            | "--v8-options"
+            | "--prof-process"
+            | "--completion-bash"
+    ) || flag.starts_with("--eval=")
+        || flag.starts_with("--print=")
+}
+
+fn is_node_value_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-r" | "--require"
+            | "--import"
+            | "--loader"
+            | "--experimental-loader"
+            | "--env-file"
+            | "--env-file-if-exists"
+            | "-C"
+            | "--conditions"
+            | "--input-type"
+            | "--redirect-warnings"
+            | "--title"
+            | "--max-old-space-size"
+            | "--max-semi-space-size"
+            | "--v8-pool-size"
+            | "--diagnostic-dir"
+    )
+}
+
+fn is_node_standalone_flag(flag: &str) -> bool {
+    (flag.starts_with("--") && flag.contains('='))
+        || flag.starts_with("--experimental-")
+        || flag.starts_with("--no-")
+        || flag.starts_with("--trace-")
+        || flag.starts_with("--allow-")
+        || matches!(
+            flag,
+            "--expose-gc"
+                | "--enable-source-maps"
+                | "--preserve-symlinks"
+                | "--preserve-symlinks-main"
+                | "--zero-fill-buffers"
+                | "--throw-deprecation"
+                | "--pending-deprecation"
+                | "--jitless"
+                | "--frozen-intrinsics"
+                | "--use-openssl-ca"
+                | "--use-bundled-ca"
+                | "--harmony"
+                | "--test"
+        )
+}
+
 fn detect_node_invocation(cmd: &str) -> Option<(String, Vec<String>)> {
     let trimmed = cmd.trim();
-    if trimmed.contains('|') || trimmed.contains("&&") || trimmed.contains(';') {
+    if trimmed.is_empty() || contains_unquoted_shell_operator(trimmed) {
         return None;
     }
-    let tokens: Vec<String> = trimmed.split_whitespace().map(str::to_string).collect();
+    let tokens = split_shell_words(trimmed)?;
     if tokens.len() < 2 {
         return None;
     }
     let bin = Path::new(&tokens[0])
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("");
-    if matches!(bin, "node" | "node.exe") {
-        if tokens[1] == "-e" || tokens[1] == "--eval" {
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(bin.as_str(), "node" | "node.exe") {
+        return None;
+    }
+    let mut idx = 1usize;
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if is_disallowed_node_flag(tok) {
             return None;
         }
-        return Some((tokens[0].clone(), tokens[1..].to_vec()));
+        if tok == "--" {
+            idx += 1;
+            break;
+        }
+        if is_node_value_flag(tok) {
+            if idx + 1 >= tokens.len() {
+                return None;
+            }
+            idx += 2;
+            continue;
+        }
+        if is_node_standalone_flag(tok) {
+            idx += 1;
+            continue;
+        }
+        if tok.starts_with('-') {
+            return None;
+        }
+        break;
     }
-    None
+    if idx >= tokens.len() {
+        return None;
+    }
+    Some((tokens[0].clone(), tokens[1..].to_vec()))
 }
 
 #[derive(Deserialize)]
@@ -1590,10 +1792,10 @@ fn profile_node(
 
 fn detect_go_test_invocation(cmd: &str) -> Option<(String, Vec<String>)> {
     let trimmed = cmd.trim();
-    if trimmed.contains('|') || trimmed.contains("&&") || trimmed.contains(';') {
+    if trimmed.is_empty() || contains_unquoted_shell_operator(trimmed) {
         return None;
     }
-    let tokens: Vec<String> = trimmed.split_whitespace().map(str::to_string).collect();
+    let tokens = split_shell_words(trimmed)?;
     if tokens.len() < 2 {
         return None;
     }
@@ -1849,6 +2051,40 @@ pub fn parse_go_pprof_mem_top(
     Ok(((total_kb * 100.0).round() / 100.0, sites))
 }
 
+fn strip_go_flag(args: &[String], flag_name: &str) -> Vec<String> {
+    let single = format!("-{flag_name}");
+    let single_eq = format!("-{flag_name}=");
+    let double = format!("--{flag_name}");
+    let double_eq = format!("--{flag_name}=");
+    let mut out = Vec::with_capacity(args.len());
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "-args" {
+            out.extend(args[idx..].iter().cloned());
+            break;
+        }
+        if arg == &single || arg == &double {
+            idx += 1;
+            if idx < args.len() {
+                idx += 1;
+            }
+            continue;
+        }
+        if arg.starts_with(&single_eq) || arg.starts_with(&double_eq) {
+            idx += 1;
+            continue;
+        }
+        out.push(arg.clone());
+        idx += 1;
+    }
+    out
+}
+
+fn strip_go_cpuprofile_args(args: &[String]) -> Vec<String> {
+    strip_go_flag(args, "cpuprofile")
+}
+
 fn profile_go(
     go_bin: &str,
     test_args: &[String],
@@ -1866,11 +2102,8 @@ fn profile_go(
         format!("-cpuprofile={}", prof_path.to_string_lossy()),
         format!("-memprofile={}", mem_path.to_string_lossy()),
     ];
-    for a in test_args {
-        if !a.starts_with("-cpuprofile") && !a.starts_with("-memprofile") {
-            args.push(a.clone());
-        }
-    }
+    let cleaned = strip_go_flag(&strip_go_cpuprofile_args(test_args), "memprofile");
+    args.extend(cleaned);
 
     let t0 = std::time::Instant::now();
     let run_out = Command::new(go_bin)
@@ -1952,6 +2185,119 @@ fn profile_go(
     Ok(report)
 }
 
+fn parse_macos_call_graph_frame(frame_str: &str) -> (String, String, bool) {
+    let trimmed = frame_str.trim();
+    if trimmed.starts_with("Thread_") {
+        return (trimmed.to_string(), String::new(), true);
+    }
+    if let Some(idx) = trimmed.rfind("(in ") {
+        let sym = trimmed[..idx].trim().to_string();
+        let after = &trimmed[idx + 4..];
+        let module = after
+            .split_once(')')
+            .map(|(m, _)| m.trim())
+            .unwrap_or_else(|| after.trim())
+            .to_string();
+        return (sym, module, false);
+    }
+    let no_addr = trimmed.split(" [").next().unwrap_or(trimmed).trim();
+    let no_offset = no_addr.split(" + ").next().unwrap_or(no_addr).trim();
+    (no_offset.to_string(), String::new(), false)
+}
+
+fn parse_macos_call_graph(raw_text: &str) -> Vec<(String, String, u64)> {
+    struct FrameNode {
+        depth: usize,
+        func: String,
+        module: String,
+        count: u64,
+        children_count: u64,
+        is_thread: bool,
+    }
+
+    fn flush_stack(stack: &mut Vec<FrameNode>, agg: &mut BTreeMap<(String, String), u64>) {
+        while let Some(node) = stack.pop() {
+            let self_samples = node.count.saturating_sub(node.children_count);
+            if !node.is_thread && self_samples > 0 && !node.func.is_empty() {
+                *agg.entry((node.func, node.module)).or_insert(0) += self_samples;
+            }
+        }
+    }
+
+    let mut agg: BTreeMap<(String, String), u64> = BTreeMap::new();
+    let mut stack: Vec<FrameNode> = Vec::new();
+    let mut in_call_graph = false;
+
+    for line in raw_text.lines() {
+        let trimmed = line.trim();
+        if !in_call_graph {
+            if trimmed.starts_with("Call graph:") {
+                in_call_graph = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with("Total number in stack")
+            || trimmed.starts_with("Sort by top of stack")
+            || trimmed.starts_with("Binary Images:")
+            || trimmed.starts_with("Sample analysis of process")
+        {
+            break;
+        }
+        if trimmed.is_empty() {
+            flush_stack(&mut stack, &mut agg);
+            continue;
+        }
+
+        let prefix_bytes = line
+            .bytes()
+            .take_while(|b| matches!(b, b' ' | b'\t' | b'+' | b'!' | b':' | b'|'))
+            .count();
+        let rest = &line[prefix_bytes..];
+        let Some((count_str, frame_raw)) = rest.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(count) = count_str.parse::<u64>() else {
+            continue;
+        };
+        if count == 0 {
+            continue;
+        }
+        let (func, module, is_thread) = parse_macos_call_graph_frame(frame_raw);
+        if func.is_empty() {
+            continue;
+        }
+
+        while stack
+            .last()
+            .map(|top| top.depth >= prefix_bytes)
+            .unwrap_or(false)
+        {
+            let node = stack.pop().unwrap();
+            let self_samples = node.count.saturating_sub(node.children_count);
+            if !node.is_thread && self_samples > 0 && !node.func.is_empty() {
+                *agg.entry((node.func, node.module)).or_insert(0) += self_samples;
+            }
+        }
+        if let Some(parent) = stack.last_mut() {
+            parent.children_count = parent.children_count.saturating_add(count);
+        }
+        stack.push(FrameNode {
+            depth: prefix_bytes,
+            func,
+            module,
+            count,
+            children_count: 0,
+            is_thread,
+        });
+    }
+
+    flush_stack(&mut stack, &mut agg);
+
+    agg.into_iter()
+        .map(|((func, module), samples)| (func, module, samples))
+        .collect()
+}
+
 /// Parses macOS `/usr/bin/sample` output into a structured `ProfileReport`.
 ///
 /// Supports the standard `Sort by top of stack, same collapsed (when >= 5):`
@@ -2000,8 +2346,16 @@ pub fn parse_macos_sample(
         }
     }
 
+    if entries.is_empty() {
+        entries = parse_macos_call_graph(raw_text);
+    }
+
     let total_samples: u64 = entries.iter().map(|e| e.2).sum();
-    entries.sort_by_key(|a| std::cmp::Reverse(a.2));
+    entries.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
 
     let mut hotspots = Vec::new();
     for (func, module, samples) in entries.into_iter().take(top_k) {
@@ -2185,6 +2539,22 @@ pub fn run_profile(
     run_profile_with_options(cmd, cwd, mode, top_k, false)
 }
 
+fn append_heap_track_skipped_note(report: &mut ProfileReport, reason: &str) {
+    let msg = format!("Note: --heap-track was not applied: {reason}.");
+    if report.diagnosis.is_empty() {
+        report.diagnosis = msg;
+    } else {
+        if !report.diagnosis.ends_with(['.', '!', '?']) {
+            report.diagnosis.push('.');
+        }
+        report.diagnosis.push(' ');
+        report.diagnosis.push_str(&msg);
+    }
+    report
+        .notes
+        .push(format!("--heap-track skipped: {reason}."));
+}
+
 /// Runs the best available profiler adapter for `cmd`, optionally enabling the native
 /// `LD_PRELOAD` peak-live heap interposer (`heap_track = true` or `mode = "heaptrack"`).
 pub fn run_profile_with_options(
@@ -2194,7 +2564,6 @@ pub fn run_profile_with_options(
     top_k: usize,
     heap_track: bool,
 ) -> Result<ProfileReport, String> {
-    let _ = heap_track;
     let selected = mode.to_ascii_lowercase();
     if selected == "heaptrack" {
         let base = run_command(cmd, cwd, None, true)?;
@@ -2251,7 +2620,14 @@ pub fn run_profile_with_options(
 
     if selected == "python" || (selected == "auto" && detect_python_invocation(cmd).is_some()) {
         if let Some((py_bin, target_args)) = detect_python_invocation(cmd) {
-            return profile_python(&py_bin, &target_args, cwd, top_k);
+            let mut report = profile_python(&py_bin, &target_args, cwd, top_k)?;
+            if heap_track {
+                append_heap_track_skipped_note(
+                    &mut report,
+                    "native Linux LD_PRELOAD heap tracking does not run under Python profiling (tracemalloc is used instead)",
+                );
+            }
+            return Ok(report);
         }
         if selected == "python" {
             return Err(
@@ -2263,7 +2639,14 @@ pub fn run_profile_with_options(
 
     if selected == "node" || (selected == "auto" && detect_node_invocation(cmd).is_some()) {
         if let Some((node_bin, target_args)) = detect_node_invocation(cmd) {
-            return profile_node(&node_bin, &target_args, cwd, top_k);
+            let mut report = profile_node(&node_bin, &target_args, cwd, top_k)?;
+            if heap_track {
+                append_heap_track_skipped_note(
+                    &mut report,
+                    "native Linux LD_PRELOAD heap tracking does not run under Node.js profiling (V8 --heap-prof is used instead)",
+                );
+            }
+            return Ok(report);
         }
         if selected == "node" {
             return Err("node profiler requires a direct 'node <script> ...' command".to_string());
@@ -2275,7 +2658,14 @@ pub fn run_profile_with_options(
         || (selected == "auto" && detect_go_test_invocation(cmd).is_some())
     {
         if let Some((go_bin, test_args)) = detect_go_test_invocation(cmd) {
-            return profile_go(&go_bin, &test_args, cwd, top_k);
+            let mut report = profile_go(&go_bin, &test_args, cwd, top_k)?;
+            if heap_track {
+                append_heap_track_skipped_note(
+                    &mut report,
+                    "native Linux LD_PRELOAD heap tracking does not run under Go profiling (pprof -memprofile is used instead)",
+                );
+            }
+            return Ok(report);
         }
         if selected == "go" || selected == "pprof" {
             return Err("go profiler requires a direct 'go test ...' command".to_string());
@@ -2309,7 +2699,7 @@ pub fn run_profile_with_options(
                         }
                     }
                     Err(e) => {
-                        report.notes.push(format!("--heap-track skipped: {e}"));
+                        append_heap_track_skipped_note(&mut report, &e);
                     }
                 }
             }
@@ -2320,13 +2710,20 @@ pub fn run_profile_with_options(
     #[cfg(target_os = "macos")]
     {
         if selected == "auto" || selected == "sample" || selected == "native" {
-            return profile_macos_native(cmd, cwd, top_k);
+            let mut report = profile_macos_native(cmd, cwd, top_k)?;
+            if heap_track {
+                append_heap_track_skipped_note(
+                    &mut report,
+                    "native LD_PRELOAD heap tracking is only supported on Linux",
+                );
+            }
+            return Ok(report);
         }
     }
 
     let base = run_command(cmd, cwd, None, true)?;
     let (bottleneck_class, diagnosis) = classify_native_profile(&base, None, &[]);
-    Ok(ProfileReport {
+    let mut report = ProfileReport {
         profiler: format!("{}:rusage", std::env::consts::OS),
         wall_ms: base.wall_ms,
         user_ms: base.user_ms,
@@ -2340,7 +2737,21 @@ pub fn run_profile_with_options(
         alloc_sites: Vec::new(),
         struct_padding: Vec::new(),
         notes: Vec::new(),
-    })
+    };
+    if heap_track {
+        let reason = if cfg!(target_os = "linux") {
+            format!(
+                "native LD_PRELOAD heap tracking is not available for profiler mode '{selected}'"
+            )
+        } else {
+            format!(
+                "native LD_PRELOAD heap tracking is only supported on Linux (current OS: {})",
+                std::env::consts::OS
+            )
+        };
+        append_heap_track_skipped_note(&mut report, &reason);
+    }
+    Ok(report)
 }
 
 /// Computes hotspot deltas between a prior profile and the current profile.
@@ -2453,5 +2864,327 @@ mod tests {
             .iter()
             .any(|h| h.function == "work" || h.function == "<genexpr>"));
         assert!(!rep.diagnosis.contains("Some("));
+    }
+
+    #[test]
+    fn contains_unquoted_shell_operator_respects_quotes_and_escapes() {
+        assert!(!contains_unquoted_shell_operator(
+            "go test -run 'TestA|TestB' ./..."
+        ));
+        assert!(!contains_unquoted_shell_operator(
+            r#"node "my dir/a;b|c&&d.js" --flag=1"#
+        ));
+        assert!(!contains_unquoted_shell_operator(
+            r#"node "a\"|b.js" --arg 'x>y<z'"#
+        ));
+        assert!(!contains_unquoted_shell_operator(
+            r#"echo a\;b\|c\&d\>e\<f"#
+        ));
+
+        assert!(contains_unquoted_shell_operator("node bench.js | head"));
+        assert!(contains_unquoted_shell_operator("node bench.js || true"));
+        assert!(contains_unquoted_shell_operator("node bench.js && echo ok"));
+        assert!(contains_unquoted_shell_operator("node bench.js; echo ok"));
+        assert!(contains_unquoted_shell_operator("node bench.js > out.txt"));
+        assert!(contains_unquoted_shell_operator("node bench.js < in.txt"));
+        assert!(contains_unquoted_shell_operator(r#"node "a\\"|cat"#));
+        assert!(contains_unquoted_shell_operator(r#"echo 'a\' | cat"#));
+        assert!(contains_unquoted_shell_operator("node $(which bench.js)"));
+        assert!(contains_unquoted_shell_operator("node `which bench.js`"));
+    }
+
+    #[test]
+    fn detect_node_invocation_handles_quotes_flags_and_rejects_pipelines() {
+        let (bin, args) =
+            detect_node_invocation(r#"node "my dir/bench.js" --iters 50"#).expect("quoted path");
+        assert_eq!(bin, "node");
+        assert_eq!(args, vec!["my dir/bench.js", "--iters", "50"]);
+
+        let (bin, args) = detect_node_invocation(
+            r#""/opt/node 20/bin/node" --max-old-space-size=4096 --experimental-vm-modules --expose-gc -r dotenv/config "my dir/bench.js" --mode fast"#,
+        )
+        .expect("node with runtime flags");
+        assert_eq!(bin, "/opt/node 20/bin/node");
+        assert_eq!(
+            args,
+            vec![
+                "--max-old-space-size=4096",
+                "--experimental-vm-modules",
+                "--expose-gc",
+                "-r",
+                "dotenv/config",
+                "my dir/bench.js",
+                "--mode",
+                "fast",
+            ]
+        );
+
+        let (bin, args) =
+            detect_node_invocation(r#"node.exe --max-old-space-size=2048 -- "my dir/app.js""#)
+                .expect("windows node.exe with -- separator");
+        assert_eq!(bin, "node.exe");
+        assert_eq!(
+            args,
+            vec!["--max-old-space-size=2048", "--", "my dir/app.js"]
+        );
+
+        assert!(detect_node_invocation("node -e 'console.log(1)'").is_none());
+        assert!(detect_node_invocation("node --expose-gc -e 'console.log(1)'").is_none());
+        assert!(detect_node_invocation("node --max-old-space-size=4096").is_none());
+        assert!(detect_node_invocation("node -r dotenv/config").is_none());
+        assert!(detect_node_invocation("node bench.js | head -n 5").is_none());
+        assert!(detect_node_invocation("node bench.js && echo done").is_none());
+        assert!(detect_node_invocation("node bench.js; echo done").is_none());
+    }
+
+    #[test]
+    fn detect_go_test_invocation_handles_quoted_regex_and_rejects_pipelines() {
+        let (bin, args) = detect_go_test_invocation("go test -run 'TestA|TestB' ./...")
+            .expect("quoted go test regex");
+        assert_eq!(bin, "go");
+        assert_eq!(args, vec!["-run", "TestA|TestB", "./..."]);
+
+        let (bin, args) = detect_go_test_invocation(
+            r#""/opt/go 1.22/bin/go" test -bench "BenchmarkA|BenchmarkB" -cpuprofile cpu.out ./..."#,
+        )
+        .expect("quoted go bin and bench regex");
+        assert_eq!(bin, "/opt/go 1.22/bin/go");
+        assert_eq!(
+            args,
+            vec![
+                "-bench",
+                "BenchmarkA|BenchmarkB",
+                "-cpuprofile",
+                "cpu.out",
+                "./...",
+            ]
+        );
+
+        assert!(detect_go_test_invocation("go test ./... | tee out.log").is_none());
+        assert!(detect_go_test_invocation("go test ./... && echo ok").is_none());
+        assert!(detect_go_test_invocation("go test ./...; echo ok").is_none());
+    }
+
+    #[test]
+    fn detect_local_elf_binary_handles_quoted_paths_with_spaces() {
+        let tmp = std::env::temp_dir().join(format!(
+            "oa_elf_detect_{}_{}",
+            std::process::id(),
+            PROF_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let build_dir = tmp.join("my build");
+        fs::create_dir_all(&build_dir).expect("create temp dir");
+        let elf_path = build_dir.join("app");
+        fs::write(&elf_path, b"\x7fELF\x02\x01\x01\x00").expect("write mock elf");
+        let script_path = build_dir.join("script.sh");
+        fs::write(&script_path, b"#!/bin/sh\necho hi\n").expect("write non-elf");
+
+        let expected = fs::canonicalize(&elf_path).expect("canonicalize elf");
+
+        let found = detect_local_elf_binary(r#""./my build/app" --iters 10"#, &tmp)
+            .expect("detect quoted relative elf");
+        assert_eq!(
+            fs::canonicalize(&found).expect("canonicalize found"),
+            expected
+        );
+
+        let found_env = detect_local_elf_binary(r#"RUST_LOG=info "my build/app""#, &tmp)
+            .expect("detect elf after env assignment");
+        assert_eq!(
+            fs::canonicalize(&found_env).expect("canonicalize found_env"),
+            expected
+        );
+
+        assert!(detect_local_elf_binary(r#""my build/app" | cat"#, &tmp).is_none());
+        assert!(detect_local_elf_binary(r#""my build/script.sh""#, &tmp).is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_perf_stat_csv_handles_standard_user_hybrid_and_unsupported() {
+        let standard = "\
+1000000,,cycles,5000000,100.00,,
+2500000,,instructions,5000000,100.00,2.50,insn per cycle
+200000,,branches,5000000,100.00,,
+5000,,branch-misses,5000000,100.00,2.50,of all branches
+100000,,cache-references,5000000,100.00,,
+10000,,cache-misses,5000000,100.00,10.00,of all cache refs
+";
+        let c = parse_perf_stat_csv(standard).expect("parse standard perf stat");
+        assert_eq!(c.cycles, Some(1_000_000));
+        assert_eq!(c.instructions, Some(2_500_000));
+        assert!((c.ipc.unwrap() - 2.5).abs() < 1e-6);
+        assert!((c.branch_miss_pct.unwrap() - 2.5).abs() < 1e-6);
+        assert!((c.cache_miss_pct.unwrap() - 10.0).abs() < 1e-6);
+
+        let user_only = "\
+400000,,cycles:u,1000000,100.00,,
+800000,,instructions:u,1000000,100.00,,
+";
+        let cu = parse_perf_stat_csv(user_only).expect("parse :u perf stat");
+        assert_eq!(cu.cycles, Some(400_000));
+        assert_eq!(cu.instructions, Some(800_000));
+        assert!((cu.ipc.unwrap() - 2.0).abs() < 1e-6);
+
+        let hybrid = "\
+1000000,,cpu_core/cycles:u/,,5000000,100.00,,
+500000,,cpu_atom/cycles:u/,,5000000,100.00,,
+2400000,,cpu_core/instructions/u,,5000000,100.00,,
+600000,,cpu_atom/instructions/u,,5000000,100.00,,
+<not counted>,,cpu_atom/branches:uh/,,0,100.00,,
+100000,,cpu_core/branches:uh/,,5000000,100.00,,
+4000,,cpu_core/branch-misses:u/,,5000000,100.00,,
+<not supported>,,cpu_atom/branch-misses:u/,,0,100.00,,
+50000,,cpu/cache-references:k/,,5000000,100.00,,
+5000,,cpu_core/cache-misses/,,5000000,100.00,,
+2500,,cpu_atom/cache-misses/,,5000000,100.00,,
+";
+        let ch = parse_perf_stat_csv(hybrid).expect("parse hybrid perf stat");
+        assert_eq!(ch.cycles, Some(1_500_000));
+        assert_eq!(ch.instructions, Some(3_000_000));
+        assert!((ch.ipc.unwrap() - 2.0).abs() < 1e-6);
+        assert_eq!(ch.branches, Some(100_000));
+        assert_eq!(ch.branch_misses, Some(4_000));
+        assert!((ch.branch_miss_pct.unwrap() - 4.0).abs() < 1e-6);
+        assert_eq!(ch.cache_references, Some(50_000));
+        assert_eq!(ch.cache_misses, Some(7_500));
+        assert!((ch.cache_miss_pct.unwrap() - 15.0).abs() < 1e-6);
+
+        let unsupported_only = "\
+<not supported>,,cycles,0,100.00,,
+<not counted>,,instructions,0,100.00,,
+";
+        assert!(parse_perf_stat_csv(unsupported_only).is_none());
+    }
+
+    #[test]
+    fn strip_go_cpuprofile_args_strips_single_and_two_token_forms() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            strip_go_cpuprofile_args(&to_vec(&["-cpuprofile=cpu.out", "-bench=.", "./..."])),
+            to_vec(&["-bench=.", "./..."])
+        );
+        assert_eq!(
+            strip_go_cpuprofile_args(&to_vec(&["-cpuprofile", "cpu.out", "-bench=.", "./..."])),
+            to_vec(&["-bench=.", "./..."])
+        );
+        assert_eq!(
+            strip_go_cpuprofile_args(&to_vec(&[
+                "--cpuprofile=a.prof",
+                "--cpuprofile",
+                "b.prof",
+                "-run",
+                "TestA|TestB",
+                "./..."
+            ])),
+            to_vec(&["-run", "TestA|TestB", "./..."])
+        );
+        assert_eq!(
+            strip_go_cpuprofile_args(&to_vec(&["-bench=.", "-cpuprofile"])),
+            to_vec(&["-bench=."])
+        );
+        assert_eq!(
+            strip_go_cpuprofile_args(&to_vec(&["-v", "-args", "-cpuprofile", "keep.out"])),
+            to_vec(&["-v", "-args", "-cpuprofile", "keep.out"])
+        );
+    }
+
+    #[test]
+    fn parse_macos_sample_handles_top_of_stack_and_call_graph_fallback() {
+        let with_top = "\
+Call graph:
+    100 Thread_100: Main Thread
+    + 100 start  (in dyld) + 2360  [0x1945060e0]
+    +   100 hot_fn  (in app) + 12  [0x100401000]
+
+Sort by top of stack, same collapsed (when >= 5):
+        hot_fn  (in app)        80
+        _platform_memmove  (in libsystem_platform.dylib)        20
+
+Binary Images:
+";
+        let rep_top = parse_macos_sample(with_top, 100.0, 5).expect("parse top of stack");
+        assert_eq!(rep_top.hotspots.len(), 2);
+        assert_eq!(rep_top.hotspots[0].function, "hot_fn");
+        assert_eq!(rep_top.hotspots[0].calls, 80);
+        assert!((rep_top.hotspots[0].self_pct - 80.0).abs() < 0.01);
+
+        // Sort by top of stack absent altogether: fall back to Call graph leaf & self samples.
+        let call_graph_only = "\
+Sampling process 4321 for 1 seconds with 1 millisecond of run time between samples
+Call graph:
+    42 Thread_81921   DispatchQueue_1: com.apple.main-thread  (serial)
+    + 42 start  (in dyld) + 2360  [0x1945060e0]
+    +   42 main  (in oa_bench) + 64  [0x100401200]
+    +     30 hot_compute  (in oa_bench) + 128  [0x100401480]
+    +     ! 18 inner_leaf  (in oa_bench) + 44  [0x100401600]
+    +     ! 7 _platform_memmove  (in libsystem_platform.dylib) + 16  [0x1948c1010]
+    +     12 parse_loop  (in oa_bench) + 88  [0x100401320]
+    8 Thread_81922
+      8 thread_start  (in libsystem_pthread.dylib) + 8  [0x19488a008]
+        8 inner_leaf  (in oa_bench) + 52  [0x100401608]
+
+Binary Images:
+";
+        let rep_cg = parse_macos_sample(call_graph_only, 200.0, 5).expect("parse call graph");
+        assert_eq!(rep_cg.profiler, "macos:sample");
+        assert_eq!(rep_cg.bottleneck_class, "CPU_ALGORITHMIC");
+        assert_eq!(rep_cg.hotspots.len(), 4);
+        assert_eq!(rep_cg.hotspots[0].function, "inner_leaf");
+        assert_eq!(rep_cg.hotspots[0].file, "oa_bench");
+        assert_eq!(rep_cg.hotspots[0].calls, 26);
+        assert!((rep_cg.hotspots[0].self_pct - 52.0).abs() < 0.01);
+        assert!(rep_cg.hotspots[0].in_project);
+
+        assert_eq!(rep_cg.hotspots[1].function, "parse_loop");
+        assert_eq!(rep_cg.hotspots[1].calls, 12);
+
+        assert_eq!(rep_cg.hotspots[2].function, "_platform_memmove");
+        assert_eq!(rep_cg.hotspots[2].calls, 7);
+        assert!(!rep_cg.hotspots[2].in_project);
+
+        assert_eq!(rep_cg.hotspots[3].function, "hot_compute");
+        assert_eq!(rep_cg.hotspots[3].calls, 5);
+
+        // Sort by top of stack present but empty (< 5 samples collapsed): still falls back.
+        let empty_top_section = "\
+Call graph:
+    3 Thread_99: Main Thread
+    + 3 start  (in dyld) + 10  [0x1]
+    +   3 short_leaf  (in oa_bench) + 8  [0x2]
+
+Total number in stack (recursive counted multiple, when >=5):
+
+Sort by top of stack, same collapsed (when >= 5):
+
+Binary Images:
+";
+        let rep_empty_top =
+            parse_macos_sample(empty_top_section, 15.0, 5).expect("fallback on empty top section");
+        assert_eq!(rep_empty_top.hotspots.len(), 1);
+        assert_eq!(rep_empty_top.hotspots[0].function, "short_leaf");
+        assert_eq!(rep_empty_top.hotspots[0].calls, 3);
+        assert!((rep_empty_top.hotspots[0].self_pct - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn python_harness_normcase_and_heap_track_diagnostic_note() {
+        assert!(PYTHON_PROFILE_HARNESS.contains("os.path.normcase"));
+
+        let dir = std::env::temp_dir();
+        let py = if cfg!(windows) { "python" } else { "python3" };
+        let cmd =
+            format!("{py} -c 'def work(): return sum(i*i for i in range(10000))\nprint(work())'");
+        let rep =
+            run_profile_with_options(&cmd, &dir, "auto", 5, true).expect("python with heap_track");
+        assert_eq!(rep.profiler, "python:cProfile+tracemalloc");
+        assert!(
+            rep.diagnosis.contains("--heap-track"),
+            "expected --heap-track diagnostic note in diagnosis: {}",
+            rep.diagnosis
+        );
+        assert!(rep.notes.iter().any(|n| n.contains("--heap-track")));
     }
 }
