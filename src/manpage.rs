@@ -319,7 +319,7 @@ Supports
 .BR \-\-alpha ,
 .BR \-\-check\-output ,
 .BR \-\-fail\-on\-regression ,
-.BR \-\-format " (" text|json|md|markdown|html|junit|sarif|csv|svg ),
+.BR \-\-format " (" text|\:json|\:md|\:markdown|\:html|\:junit|\:sarif|\:csv|\:svg ),
 .BR \-\-html ,
 .BR \-\-junit ,
 .BR \-\-sarif ,
