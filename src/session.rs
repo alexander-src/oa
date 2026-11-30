@@ -1,5 +1,6 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fmt::Write as FmtWrite;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1246,19 +1247,34 @@ pub fn evaluate_session(params: EvaluateParams) -> Result<EvalRecord, String> {
 
 fn read_ledger_entries(root: &Path) -> Result<Vec<LedgerEntry>, String> {
     let path = oa_path(root, "ledger.jsonl");
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let raw = fs::read_to_string(&path).map_err(|e| format!("failed to read ledger.jsonl: {e}"))?;
-    let mut entries = Vec::new();
-    for (idx, line) in raw.lines().enumerate() {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
+    let file = match File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("failed to read ledger.jsonl: {e}")),
+    };
+    let est_cap = file
+        .metadata()
+        .map(|m| (m.len() / 512).min(1_048_576) as usize)
+        .unwrap_or(0);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut entries = Vec::with_capacity(est_cap);
+    let mut line = String::with_capacity(512);
+    let mut idx = 0usize;
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("failed to read ledger.jsonl: {e}"))?;
+        if n == 0 {
+            break;
         }
-        let item: LedgerEntry = serde_json::from_str(t)
-            .map_err(|e| format!("failed to parse ledger.jsonl line {}: {e}", idx + 1))?;
-        entries.push(item);
+        let t = line.trim();
+        if !t.is_empty() {
+            let item: LedgerEntry = serde_json::from_str(t)
+                .map_err(|e| format!("failed to parse ledger.jsonl line {}: {e}", idx + 1))?;
+            entries.push(item);
+        }
+        idx += 1;
     }
     Ok(entries)
 }
@@ -1425,55 +1441,138 @@ pub fn checkpoint_session(params: CheckpointParams) -> Result<CheckpointResponse
     }
 }
 
-fn compute_pareto_frontier(entries: &[LedgerEntry]) -> Vec<u32> {
-    let kept: Vec<&LedgerEntry> = entries
-        .iter()
-        .filter(|e| e.action == "KEPT" && e.candidate_median_ms.is_some())
-        .collect();
-
-    let mut frontier = Vec::new();
-    for a in &kept {
-        let a_ms = a.candidate_median_ms.unwrap_or(f64::INFINITY);
-        let a_rss = a.candidate_peak_rss_kb.unwrap_or(u64::MAX);
-        let dominated = kept.iter().any(|b| {
-            if b.id == a.id {
-                return false;
-            }
-            let b_ms = b.candidate_median_ms.unwrap_or(f64::INFINITY);
-            let b_rss = b.candidate_peak_rss_kb.unwrap_or(u64::MAX);
-            b_ms <= a_ms && b_rss <= a_rss && (b_ms < a_ms || b_rss < a_rss)
-        });
-        if !dominated {
-            frontier.push(a.id);
-        }
-    }
-    frontier
+#[derive(Clone, Copy, Default)]
+struct MinTwoRss {
+    best: Option<(u64, u32)>,
+    second: Option<(u64, u32)>,
 }
 
-pub fn get_ledger(path: Option<&str>) -> Result<LedgerResponse, String> {
-    let root = resolve_root(path)?;
-    let config: SessionConfig = read_json(&oa_path(&root, "config.json"))?;
-    let baseline: BaselineRecord = read_json(&oa_path(&root, "baseline.json"))?;
-    let entries = read_ledger_entries(&root)?;
+impl MinTwoRss {
+    #[inline]
+    fn insert(&mut self, rss: u64, id: u32) {
+        match self.best {
+            None => self.best = Some((rss, id)),
+            Some((b_rss, b_id)) => {
+                if b_id == id {
+                    if rss < b_rss {
+                        self.best = Some((rss, id));
+                    }
+                } else if rss < b_rss {
+                    self.second = self.best;
+                    self.best = Some((rss, id));
+                } else if self.second.map_or(true, |(s_rss, _)| rss < s_rss) {
+                    self.second = Some((rss, id));
+                }
+            }
+        }
+    }
 
-    let kept_count = entries.iter().filter(|e| e.action == "KEPT").count();
-    let reverted_count = entries.iter().filter(|e| e.action == "REVERTED").count();
-    let pareto_frontier_ids = compute_pareto_frontier(&entries);
-    let dead_ends: Vec<String> = entries
-        .iter()
-        .filter(|e| e.action == "REVERTED")
-        .map(|e| {
-            let why = e.dead_end.as_deref().unwrap_or("reverted");
-            format!("#{} ({}): {}", e.id, e.hypothesis, why)
-        })
-        .collect();
+    #[inline]
+    fn min_excluding(&self, excluded_id: u32) -> Option<u64> {
+        match self.best {
+            Some((b_rss, b_id)) if b_id != excluded_id => Some(b_rss),
+            _ => self.second.map(|(s_rss, _)| s_rss),
+        }
+    }
+}
 
-    let cumulative_speedup = cumulative_gain(&config, &baseline);
+fn compute_pareto_frontier(entries: &[LedgerEntry]) -> Vec<u32> {
+    // O(K log K) 2D Skyline sweep producing identical IDs in original ledger order.
+    let mut points: Vec<(f64, u64, u32, usize)> = Vec::new();
+    let mut kept_frontier: Vec<(usize, u32)> = Vec::new();
+
+    for (orig_pos, e) in entries.iter().enumerate() {
+        if e.action != "KEPT" {
+            continue;
+        }
+        let Some(raw_ms) = e.candidate_median_ms else {
+            continue;
+        };
+        if raw_ms.is_nan() {
+            // NaN is never dominated under IEEE-754 ordering and dominates nothing.
+            kept_frontier.push((orig_pos, e.id));
+            continue;
+        }
+        // Canonicalize -0.0 to +0.0 so total_cmp agrees with IEEE-754 `==` and `<`.
+        let ms = if raw_ms == 0.0 { 0.0 } else { raw_ms };
+        let rss = e.candidate_peak_rss_kb.unwrap_or(u64::MAX);
+        points.push((ms, rss, e.id, orig_pos));
+    }
+
+    points.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut prev_min = MinTwoRss::default();
+    let mut i = 0usize;
+    while i < points.len() {
+        let group_ms = points[i].0;
+        let mut j = i + 1;
+        while j < points.len() && points[j].0 == group_ms {
+            j += 1;
+        }
+
+        let mut group_min = MinTwoRss::default();
+        for &(_, rss, id, _) in &points[i..j] {
+            group_min.insert(rss, id);
+        }
+
+        for &(_, rss, id, orig_pos) in &points[i..j] {
+            let dominated_by_prev = prev_min
+                .min_excluding(id)
+                .is_some_and(|min_rss| min_rss <= rss);
+            let dominated_in_group = group_min
+                .min_excluding(id)
+                .is_some_and(|min_rss| min_rss < rss);
+            if !dominated_by_prev && !dominated_in_group {
+                kept_frontier.push((orig_pos, id));
+            }
+        }
+
+        if let Some((rss, id)) = group_min.best {
+            prev_min.insert(rss, id);
+        }
+        if let Some((rss, id)) = group_min.second {
+            prev_min.insert(rss, id);
+        }
+        i = j;
+    }
+
+    kept_frontier.sort_unstable_by_key(|&(orig_pos, _)| orig_pos);
+    kept_frontier.into_iter().map(|(_, id)| id).collect()
+}
+
+fn build_ledger_from_parts(
+    root: &Path,
+    config: &SessionConfig,
+    baseline: &BaselineRecord,
+    compute_pareto: bool,
+    include_dead_ends: bool,
+) -> Result<LedgerResponse, String> {
+    let entries = read_ledger_entries(root)?;
+    let mut kept_count = 0usize;
+    let mut reverted_count = 0usize;
+    let mut dead_ends = Vec::new();
+    for e in &entries {
+        if e.action == "KEPT" {
+            kept_count += 1;
+        } else if e.action == "REVERTED" {
+            reverted_count += 1;
+            if include_dead_ends {
+                let why = e.dead_end.as_deref().unwrap_or("reverted");
+                dead_ends.push(format!("#{} ({}): {}", e.id, e.hypothesis, why));
+            }
+        }
+    }
+    let pareto_frontier_ids = if compute_pareto {
+        compute_pareto_frontier(&entries)
+    } else {
+        Vec::new()
+    };
+    let cumulative_speedup = cumulative_gain(config, baseline);
 
     Ok(LedgerResponse {
         repo_root: root.to_string_lossy().to_string(),
-        baseline_commit: config.baseline_commit,
-        best_commit: config.best_commit,
+        baseline_commit: config.baseline_commit.clone(),
+        best_commit: config.best_commit.clone(),
         baseline_median_ms: baseline.timing.median_ms,
         best_median_ms: config.best_median_ms,
         cumulative_speedup,
@@ -1484,6 +1583,13 @@ pub fn get_ledger(path: Option<&str>) -> Result<LedgerResponse, String> {
         pareto_frontier_ids,
         dead_ends,
     })
+}
+
+pub fn get_ledger(path: Option<&str>) -> Result<LedgerResponse, String> {
+    let root = resolve_root(path)?;
+    let config: SessionConfig = read_json(&oa_path(&root, "config.json"))?;
+    let baseline: BaselineRecord = read_json(&oa_path(&root, "baseline.json"))?;
+    build_ledger_from_parts(&root, &config, &baseline, true, true)
 }
 
 fn collapse_md_newlines(s: &str) -> String {
@@ -1512,9 +1618,12 @@ fn collapse_md_newlines(s: &str) -> String {
     out.trim_end().to_string()
 }
 
-pub(crate) fn escape_md_table_cell(s: &str) -> String {
+fn write_md_table_cell(out: &mut String, s: &str) {
+    if !s.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'|' | b'`')) {
+        out.push_str(s.trim_end());
+        return;
+    }
     let single_line = collapse_md_newlines(s);
-    let mut out = String::with_capacity(single_line.len());
     for ch in single_line.chars() {
         match ch {
             '|' => out.push_str("\\|"),
@@ -1522,7 +1631,37 @@ pub(crate) fn escape_md_table_cell(s: &str) -> String {
             _ => out.push(ch),
         }
     }
+}
+
+pub(crate) fn escape_md_table_cell(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    write_md_table_cell(&mut out, s);
     out
+}
+
+fn write_md_files_code_span(out: &mut String, files: &[String]) {
+    if files.is_empty() {
+        out.push_str("`-`");
+        return;
+    }
+    let simple = files
+        .iter()
+        .all(|f| !f.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'|' | b'`')))
+        && files
+            .last()
+            .is_some_and(|last| !last.is_empty() && !last.ends_with(char::is_whitespace));
+    if simple {
+        out.push('`');
+        for (i, f) in files.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(f);
+        }
+        out.push('`');
+    } else {
+        out.push_str(&format_md_code_span(&files.join(", "), true));
+    }
 }
 
 pub(crate) fn format_md_code_span(s: &str, in_table: bool) -> String {
@@ -1558,57 +1697,62 @@ fn render_markdown_report_from_parts(
     baseline: &BaselineRecord,
     ledger: &LedgerResponse,
 ) -> String {
-    let mut md = String::new();
+    let est_cap = 1024 + ledger.entries.len() * 140 + ledger.dead_ends.len() * 80;
+    let mut md = String::with_capacity(est_cap);
     md.push_str("# oa Optimization Report\n\n");
-    md.push_str(&format!(
-        "- Repository: {}\n",
+    let _ = writeln!(
+        md,
+        "- Repository: {}",
         format_md_code_span(repo_name, false)
-    ));
-    md.push_str(&format!(
-        "- Host: {} ({}, {} CPUs)\n",
+    );
+    let _ = writeln!(
+        md,
+        "- Host: {} ({}, {} CPUs)",
         format_md_code_span(&format!("{} {}", config.host.os, config.host.arch), false),
         collapse_md_newlines(&config.host.cpu_model),
         config.host.logical_cpus
-    ));
-    md.push_str(&format!(
-        "- Benchmark command: {}\n",
+    );
+    let _ = writeln!(
+        md,
+        "- Benchmark command: {}",
         format_md_code_span(&config.bench_cmd, false)
-    ));
+    );
     if let Some(ref tc) = config.test_cmd {
-        md.push_str(&format!(
-            "- Test command: {}\n",
-            format_md_code_span(tc, false)
-        ));
+        let _ = writeln!(md, "- Test command: {}", format_md_code_span(tc, false));
     }
-    md.push_str(&format!(
-        "- Baseline commit: `{}` -> Best commit: `{}`\n",
+    let _ = writeln!(
+        md,
+        "- Baseline commit: `{}` -> Best commit: `{}`",
         short_sha(&ledger.baseline_commit),
         short_sha(&ledger.best_commit)
-    ));
-    md.push_str(&format!(
-        "- Output equivalence SHA-256: `{}` (exit {})\n\n",
+    );
+    let _ = writeln!(
+        md,
+        "- Output equivalence SHA-256: `{}` (exit {})\n",
         guard::hash_prefix(&baseline.output_snapshot.stdout_sha256, 16),
         baseline.output_snapshot.exit_code
-    ));
+    );
 
     md.push_str("## Summary\n\n");
     md.push_str("| Metric | Baseline | Best | Delta |\n");
     md.push_str("| --- | ---: | ---: | ---: |\n");
     if config.metric == MetricTarget::Wall {
-        md.push_str(&format!(
-            "| Median wall time | {:.2} ms | {:.2} ms | **{:.2}x** |\n",
+        let _ = writeln!(
+            md,
+            "| Median wall time | {:.2} ms | {:.2} ms | **{:.2}x** |",
             ledger.baseline_median_ms, ledger.best_median_ms, ledger.cumulative_speedup
-        ));
+        );
     } else {
         let wall_ratio = if ledger.best_median_ms > 1e-9 {
             ledger.baseline_median_ms / ledger.best_median_ms
         } else {
             1.0
         };
-        md.push_str(&format!(
-            "| Median wall time | {:.2} ms | {:.2} ms | {:.2}x |\n",
+        let _ = writeln!(
+            md,
+            "| Median wall time | {:.2} ms | {:.2} ms | {:.2}x |",
             ledger.baseline_median_ms, ledger.best_median_ms, wall_ratio
-        ));
+        );
     }
     if let (Some(b_rss), Some(best_rss)) = (baseline.peak_rss_kb, config.best_peak_rss_kb) {
         let delta_pct = if b_rss > 0 {
@@ -1618,24 +1762,27 @@ fn render_markdown_report_from_parts(
         };
         if config.metric == MetricTarget::Rss && best_rss > 0 {
             let ratio = b_rss as f64 / best_rss as f64;
-            md.push_str(&format!(
-                "| Peak RSS | {} KiB | {} KiB | **{:.2}x** ({:+.1}%) |\n",
+            let _ = writeln!(
+                md,
+                "| Peak RSS | {} KiB | {} KiB | **{:.2}x** ({:+.1}%) |",
                 b_rss, best_rss, ratio, delta_pct
-            ));
+            );
         } else {
-            md.push_str(&format!(
-                "| Peak RSS | {} KiB | {} KiB | {:+.1}% |\n",
+            let _ = writeln!(
+                md,
+                "| Peak RSS | {} KiB | {} KiB | {:+.1}% |",
                 b_rss, best_rss, delta_pct
-            ));
+            );
         }
     }
-    md.push_str(&format!(
-        "| Experiments | 0 | {} ({} kept, {} reverted) | Pareto IDs: {:?} |\n\n",
+    let _ = writeln!(
+        md,
+        "| Experiments | 0 | {} ({} kept, {} reverted) | Pareto IDs: {:?} |\n",
         ledger.total_experiments,
         ledger.kept_count,
         ledger.reverted_count,
         ledger.pareto_frontier_ids
-    ));
+    );
 
     md.push_str("## Experiment Ledger\n\n");
     if ledger.entries.is_empty() {
@@ -1645,38 +1792,47 @@ fn render_markdown_report_from_parts(
             MetricTarget::Wall | MetricTarget::Pareto => ("Speedup", "Median ms"),
             MetricTarget::Rss => ("Reduction", "Median KiB"),
         };
-        md.push_str(&format!(
-            "| # | Status | Hypothesis | Files | {gain_col} | 95% CI | p-value | {med_col} |\n"
-        ));
+        let _ = writeln!(
+            md,
+            "| # | Status | Hypothesis | Files | {gain_col} | 95% CI | p-value | {med_col} |"
+        );
         md.push_str("| ---: | --- | --- | --- | ---: | --- | ---: | ---: |\n");
         for e in &ledger.entries {
-            let files = if e.changed_files.is_empty() {
-                "`-`".to_string()
-            } else {
-                format_md_code_span(&e.changed_files.join(", "), true)
-            };
-            let hyp = escape_md_table_cell(&e.hypothesis);
-            let action = escape_md_table_cell(&e.action);
-            let sp = e
-                .speedup_vs_prev
-                .map(|v| format!("{v:.2}x"))
-                .unwrap_or_else(|| "-".to_string());
-            let ci = match (e.ci95_low, e.ci95_high) {
-                (Some(lo), Some(hi)) => format!("[{lo:.2}x, {hi:.2}x]"),
-                _ => "-".to_string(),
-            };
-            let pval = e
-                .mann_whitney_p
-                .map(|v| format!("{v:.4}"))
-                .unwrap_or_else(|| "-".to_string());
-            let med = e
-                .candidate_median_ms
-                .map(|v| format!("{v:.2}"))
-                .unwrap_or_else(|| "-".to_string());
-            md.push_str(&format!(
-                "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
-                e.id, action, hyp, files, sp, ci, pval, med
-            ));
+            let _ = write!(md, "| {} | ", e.id);
+            write_md_table_cell(&mut md, &e.action);
+            md.push_str(" | ");
+            write_md_table_cell(&mut md, &e.hypothesis);
+            md.push_str(" | ");
+            write_md_files_code_span(&mut md, &e.changed_files);
+            md.push_str(" | ");
+            match e.speedup_vs_prev {
+                Some(v) => {
+                    let _ = write!(md, "{v:.2}x");
+                }
+                None => md.push('-'),
+            }
+            md.push_str(" | ");
+            match (e.ci95_low, e.ci95_high) {
+                (Some(lo), Some(hi)) => {
+                    let _ = write!(md, "[{lo:.2}x, {hi:.2}x]");
+                }
+                _ => md.push('-'),
+            }
+            md.push_str(" | ");
+            match e.mann_whitney_p {
+                Some(v) => {
+                    let _ = write!(md, "{v:.4}");
+                }
+                None => md.push('-'),
+            }
+            md.push_str(" | ");
+            match e.candidate_median_ms {
+                Some(v) => {
+                    let _ = write!(md, "{v:.2}");
+                }
+                None => md.push('-'),
+            }
+            md.push_str(" |\n");
         }
         md.push('\n');
     }
@@ -1684,7 +1840,9 @@ fn render_markdown_report_from_parts(
     if !ledger.dead_ends.is_empty() {
         md.push_str("## Dead Ends Ruled Out\n\n");
         for d in &ledger.dead_ends {
-            md.push_str(&format!("- {}\n", escape_md_table_cell(d)));
+            md.push_str("- ");
+            write_md_table_cell(&mut md, d);
+            md.push('\n');
         }
         md.push('\n');
     }
@@ -1699,7 +1857,7 @@ pub fn render_markdown_report(path: Option<&str>) -> Result<String, String> {
     let root = resolve_root(path)?;
     let config: SessionConfig = read_json(&oa_path(&root, "config.json"))?;
     let baseline: BaselineRecord = read_json(&oa_path(&root, "baseline.json"))?;
-    let ledger = get_ledger(path)?;
+    let ledger = build_ledger_from_parts(&root, &config, &baseline, true, true)?;
     let repo_name = root
         .file_name()
         .and_then(|s| s.to_str())
@@ -1729,8 +1887,18 @@ pub(crate) fn build_session_svg_data(
         ),
     };
 
-    let mut steps = Vec::new();
-    for e in ledger.entries.iter().filter(|e| e.action == "KEPT") {
+    // The SVG bar chart displays at most the last 6 kept steps; avoid cloning earlier entries.
+    let mut last_kept: Vec<&LedgerEntry> = ledger
+        .entries
+        .iter()
+        .rev()
+        .filter(|e| e.action == "KEPT")
+        .take(6)
+        .collect();
+    last_kept.reverse();
+
+    let mut steps = Vec::with_capacity(last_kept.len());
+    for e in last_kept {
         let is_best = e.commit.as_deref() == Some(config.best_commit.as_str());
         let raw_val = match config.metric {
             MetricTarget::Wall | MetricTarget::Pareto => {
@@ -1802,7 +1970,7 @@ pub fn render_svg_report(
     let config: SessionConfig = read_json(&oa_path(&root, "config.json"))?;
     let baseline: BaselineRecord = read_json(&oa_path(&root, "baseline.json"))?;
     let locks: FileLocks = read_json(&oa_path(&root, "locks.json"))?;
-    let ledger = get_ledger(path)?;
+    let ledger = build_ledger_from_parts(&root, &config, &baseline, false, false)?;
 
     let repo_name = root
         .file_name()
@@ -1822,7 +1990,7 @@ pub fn render_html_report(
     let config: SessionConfig = read_json(&oa_path(&root, "config.json"))?;
     let baseline: BaselineRecord = read_json(&oa_path(&root, "baseline.json"))?;
     let locks: FileLocks = read_json(&oa_path(&root, "locks.json"))?;
-    let ledger = get_ledger(path)?;
+    let ledger = build_ledger_from_parts(&root, &config, &baseline, true, true)?;
 
     let repo_name = root
         .file_name()
@@ -1839,29 +2007,41 @@ pub fn render_html_report(
     ))
 }
 
-/// Quotes a single field according to RFC 4180 CSV rules (escapes `"`, `,`, `\n`, `\r`).
-pub fn escape_csv_field(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) {
-        let mut out = String::with_capacity(s.len() + 2);
-        out.push('"');
-        for ch in s.chars() {
-            if ch == '"' {
-                out.push_str("\"\"");
-            } else {
-                out.push(ch);
-            }
-        }
-        out.push('"');
-        out
-    } else {
-        s.to_string()
+fn write_csv_field(out: &mut String, s: &str) {
+    if !s.bytes().any(|b| matches!(b, b',' | b'"' | b'\n' | b'\r')) {
+        out.push_str(s);
+        return;
     }
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'"' {
+            if last < i {
+                out.push_str(&s[last..i]);
+            }
+            out.push_str("\"\"");
+            last = i + 1;
+        }
+    }
+    if last < bytes.len() {
+        out.push_str(&s[last..]);
+    }
+    out.push('"');
 }
 
-fn fmt_csv_opt_f64(val: Option<f64>, decimals: usize) -> String {
-    match val {
-        Some(v) if v.is_finite() => format!("{v:.decimals$}"),
-        _ => String::new(),
+/// Quotes a single field according to RFC 4180 CSV rules (escapes `"`, `,`, `\n`, `\r`).
+pub fn escape_csv_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    write_csv_field(&mut out, s);
+    out
+}
+
+fn write_csv_opt_f64(out: &mut String, val: Option<f64>, decimals: usize) {
+    if let Some(v) = val {
+        if v.is_finite() {
+            let _ = write!(out, "{v:.decimals$}");
+        }
     }
 }
 
@@ -1879,50 +2059,59 @@ pub fn render_session_csv(
     baseline: &BaselineRecord,
     ledger: &LedgerResponse,
 ) -> String {
-    let mut out = String::from(
+    let mut out = String::with_capacity(256 + ledger.entries.len() * 140);
+    out.push_str(
         "id,label,commit,wall_median_ms,wall_iqr_ms,peak_rss_kb,wall_speedup,rss_delta_pct,p_value,verdict,equivalent,stdout_sha256\n",
     );
 
-    let base_wall = fmt_csv_opt_f64(Some(ledger.baseline_median_ms), 4);
-    let base_iqr = fmt_csv_opt_f64(Some(baseline.timing.iqr_ms), 4);
-    let base_rss = baseline
-        .peak_rss_kb
-        .map(|kb| kb.to_string())
-        .unwrap_or_default();
-    let base_rss_delta = if baseline.peak_rss_kb.is_some() {
-        "0.00"
-    } else {
-        ""
-    };
-    out.push_str(&format!(
-        "0,baseline,{},{},{},{},1.0000,{},1.000000,BASELINE,true,{}\n",
-        escape_csv_field(&ledger.baseline_commit),
-        base_wall,
-        base_iqr,
-        base_rss,
-        base_rss_delta,
-        escape_csv_field(&baseline.output_snapshot.stdout_sha256),
-    ));
+    out.push_str("0,baseline,");
+    write_csv_field(&mut out, &ledger.baseline_commit);
+    out.push(',');
+    write_csv_opt_f64(&mut out, Some(ledger.baseline_median_ms), 4);
+    out.push(',');
+    write_csv_opt_f64(&mut out, Some(baseline.timing.iqr_ms), 4);
+    out.push(',');
+    if let Some(kb) = baseline.peak_rss_kb {
+        let _ = write!(out, "{kb}");
+    }
+    out.push_str(",1.0000,");
+    if baseline.peak_rss_kb.is_some() {
+        out.push_str("0.00");
+    }
+    out.push_str(",1.000000,BASELINE,true,");
+    write_csv_field(&mut out, &baseline.output_snapshot.stdout_sha256);
+    out.push('\n');
 
+    let is_rss_metric = config.metric == MetricTarget::Rss;
     for e in &ledger.entries {
-        let wall_med = if config.metric == MetricTarget::Rss {
-            String::new()
-        } else {
-            fmt_csv_opt_f64(e.candidate_median_ms, 4)
-        };
-        let rss_kb = e
-            .candidate_peak_rss_kb
-            .map(|kb| kb.to_string())
-            .unwrap_or_default();
-        let wall_speedup = fmt_csv_opt_f64(e.speedup_vs_baseline.or(e.speedup_vs_prev), 4);
-        let rss_delta = match (baseline.peak_rss_kb, e.candidate_peak_rss_kb) {
-            (Some(b), Some(c)) if b > 0 => {
+        let _ = write!(out, "{},", e.id);
+        write_csv_field(&mut out, &e.hypothesis);
+        out.push(',');
+        if let Some(commit) = e.commit.as_deref() {
+            write_csv_field(&mut out, commit);
+        }
+        out.push(',');
+        if !is_rss_metric {
+            write_csv_opt_f64(&mut out, e.candidate_median_ms, 4);
+        }
+        out.push_str(",,");
+        if let Some(kb) = e.candidate_peak_rss_kb {
+            let _ = write!(out, "{kb}");
+        }
+        out.push(',');
+        write_csv_opt_f64(&mut out, e.speedup_vs_baseline.or(e.speedup_vs_prev), 4);
+        out.push(',');
+        if let (Some(b), Some(c)) = (baseline.peak_rss_kb, e.candidate_peak_rss_kb) {
+            if b > 0 {
                 let pct = ((c as f64 - b as f64) / b as f64) * 100.0;
-                fmt_csv_opt_f64(Some(pct), 2)
+                write_csv_opt_f64(&mut out, Some(pct), 2);
             }
-            _ => String::new(),
-        };
-        let p_val = fmt_csv_opt_f64(e.mann_whitney_p, 6);
+        }
+        out.push(',');
+        write_csv_opt_f64(&mut out, e.mann_whitney_p, 6);
+        out.push(',');
+        write_csv_field(&mut out, &e.verdict);
+        out.push(',');
         let equiv = if e.verdict.eq_ignore_ascii_case("equivalencefail")
             || e.verdict.eq_ignore_ascii_case("equivalence_fail")
         {
@@ -1932,23 +2121,12 @@ pub fn render_session_csv(
         } else {
             ""
         };
-        let sha = e.stdout_sha256.as_deref().unwrap_or("");
-        let commit = e.commit.as_deref().unwrap_or("");
-
-        out.push_str(&format!(
-            "{},{},{},{},,{},{},{},{},{},{},{}\n",
-            e.id,
-            escape_csv_field(&e.hypothesis),
-            escape_csv_field(commit),
-            wall_med,
-            rss_kb,
-            wall_speedup,
-            rss_delta,
-            p_val,
-            escape_csv_field(&e.verdict),
-            equiv,
-            escape_csv_field(sha),
-        ));
+        out.push_str(equiv);
+        out.push(',');
+        if let Some(sha) = e.stdout_sha256.as_deref() {
+            write_csv_field(&mut out, sha);
+        }
+        out.push('\n');
     }
 
     out
@@ -1959,7 +2137,7 @@ pub fn render_csv_report(path: Option<&str>) -> Result<String, String> {
     let root = resolve_root(path)?;
     let config: SessionConfig = read_json(&oa_path(&root, "config.json"))?;
     let baseline: BaselineRecord = read_json(&oa_path(&root, "baseline.json"))?;
-    let ledger = get_ledger(path)?;
+    let ledger = build_ledger_from_parts(&root, &config, &baseline, false, false)?;
     Ok(render_session_csv(&config, &baseline, &ledger))
 }
 
@@ -2222,7 +2400,7 @@ pub fn render_sarif_report(path: Option<&str>) -> Result<String, String> {
     let config: SessionConfig = read_json(&oa_path(&root, "config.json"))?;
     let baseline: BaselineRecord = read_json(&oa_path(&root, "baseline.json"))?;
     let locks: FileLocks = read_json(&oa_path(&root, "locks.json"))?;
-    let ledger = get_ledger(path)?;
+    let ledger = build_ledger_from_parts(&root, &config, &baseline, false, false)?;
     let violations = guard::check_locks(&root, &locks);
     let last_eval: Option<EvalRecord> = read_json(&oa_path(&root, "last_eval.json")).ok();
     Ok(render_session_sarif(
@@ -2388,7 +2566,7 @@ pub fn session_status(path: Option<&str>) -> Result<SessionStatus, String> {
     let config: SessionConfig = read_json(&oa_path(&root, "config.json"))?;
     let baseline: BaselineRecord = read_json(&oa_path(&root, "baseline.json"))?;
     let locks: FileLocks = read_json(&oa_path(&root, "locks.json"))?;
-    let ledger = get_ledger(path)?;
+    let ledger = build_ledger_from_parts(&root, &config, &baseline, true, false)?;
 
     let violations = guard::check_locks(&root, &locks);
     let cheat_violations: Vec<String> = violations
@@ -3012,12 +3190,14 @@ pub fn render_compare_markdown_with_footer(res: &CompareResult, include_footer: 
 /// Formats raw interleaved pair samples from `oa compare` as RFC 4180 CSV.
 pub fn render_compare_csv(res: &CompareResult) -> String {
     let unit = res.metric.unit();
-    let mut out = format!("pair,order,a_{unit},b_{unit},ratio\n");
+    let mut out = String::with_capacity(64 + res.pair_samples.len() * 48);
+    let _ = writeln!(out, "pair,order,a_{unit},b_{unit},ratio");
     for s in &res.pair_samples {
-        out.push_str(&format!(
-            "{},{},{:.4},{:.4},{:.6}\n",
+        let _ = writeln!(
+            out,
+            "{},{},{:.4},{:.4},{:.6}",
             s.pair, s.order, s.value_a, s.value_b, s.ratio
-        ));
+        );
     }
     out
 }
@@ -3696,16 +3876,22 @@ pub fn render_matrix_markdown_with_footer(
 pub fn render_matrix_csv(res: &CompareMatrixResult) -> String {
     let unit = res.metric.unit();
     let count = res.candidates.len();
-    let mut out = String::from("round,order");
+    let mut out = String::with_capacity(64 + res.round_samples.len() * (24 + count * 12));
+    out.push_str("round,order");
     for idx in 0..count {
-        out.push_str(&format!(",cand_{idx}_{unit}"));
+        let _ = write!(out, ",cand_{idx}_{unit}");
     }
     out.push('\n');
     for s in &res.round_samples {
-        let order_str: Vec<String> = s.order.iter().map(|i| i.to_string()).collect();
-        out.push_str(&format!("{},{}", s.round, order_str.join("-")));
+        let _ = write!(out, "{},", s.round);
+        for (i, ord) in s.order.iter().enumerate() {
+            if i > 0 {
+                out.push('-');
+            }
+            let _ = write!(out, "{ord}");
+        }
         for v in &s.values {
-            out.push_str(&format!(",{v:.4}"));
+            let _ = write!(out, ",{v:.4}");
         }
         out.push('\n');
     }
@@ -4935,5 +5121,114 @@ mod tests {
                 ["artifactLocation"]["uri"],
             "tests/test_core.py"
         );
+    }
+
+    #[test]
+    fn pareto_skyline_matches_quadratic_reference_on_random_and_edge_cases() {
+        let reference_pareto = |entries: &[LedgerEntry]| -> Vec<u32> {
+            let kept: Vec<&LedgerEntry> = entries
+                .iter()
+                .filter(|e| e.action == "KEPT" && e.candidate_median_ms.is_some())
+                .collect();
+            let mut frontier = Vec::new();
+            for a in &kept {
+                let a_ms = a.candidate_median_ms.unwrap_or(f64::INFINITY);
+                let a_rss = a.candidate_peak_rss_kb.unwrap_or(u64::MAX);
+                let dominated = kept.iter().any(|b| {
+                    if b.id == a.id {
+                        return false;
+                    }
+                    let b_ms = b.candidate_median_ms.unwrap_or(f64::INFINITY);
+                    let b_rss = b.candidate_peak_rss_kb.unwrap_or(u64::MAX);
+                    b_ms <= a_ms && b_rss <= a_rss && (b_ms < a_ms || b_rss < a_rss)
+                });
+                if !dominated {
+                    frontier.push(a.id);
+                }
+            }
+            frontier
+        };
+
+        let make_entry = |id: u32, action: &str, ms: Option<f64>, rss: Option<u64>| LedgerEntry {
+            id,
+            timestamp_unix: 0,
+            action: action.to_string(),
+            verdict: "KeepRecommended".to_string(),
+            hypothesis: format!("exp {id}"),
+            dead_end: None,
+            commit: Some(format!("{id:08x}")),
+            changed_files: Vec::new(),
+            speedup_vs_prev: None,
+            speedup_vs_baseline: None,
+            ci95_low: None,
+            ci95_high: None,
+            mann_whitney_p: None,
+            candidate_median_ms: ms,
+            candidate_peak_rss_kb: rss,
+            stdout_sha256: None,
+        };
+
+        // Edge cases: empty, NaN, -0.0/+0.0, +inf, None RSS, ties, duplicate IDs, REVERTED mixed.
+        let edge_entries = vec![
+            make_entry(1, "KEPT", Some(f64::NAN), Some(100)),
+            make_entry(2, "KEPT", Some(-0.0), Some(200)),
+            make_entry(3, "KEPT", Some(0.0), Some(200)),
+            make_entry(4, "KEPT", Some(0.0), Some(300)),
+            make_entry(5, "KEPT", Some(f64::INFINITY), None),
+            make_entry(6, "REVERTED", Some(0.0), Some(1)),
+            make_entry(7, "KEPT", None, Some(1)),
+            make_entry(8, "KEPT", Some(10.0), Some(500)),
+            make_entry(8, "KEPT", Some(20.0), Some(600)), // duplicate ID
+            make_entry(9, "KEPT", Some(10.0), None),
+        ];
+        assert_eq!(
+            compute_pareto_frontier(&edge_entries),
+            reference_pareto(&edge_entries)
+        );
+        assert_eq!(compute_pareto_frontier(&[]), Vec::<u32>::new());
+
+        // 250 deterministic random ledgers covering ties, missing RSS, NaNs, and duplicate IDs.
+        let mut seed = 0x5eed_cafe_1234_9876u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for trial in 0..250 {
+            let count = (next_u64() % 45) as usize;
+            let mut entries = Vec::with_capacity(count);
+            for i in 0..count {
+                let id = if trial % 10 == 0 && i > 0 && (next_u64() % 5 == 0) {
+                    (next_u64() % (i as u64 + 1)) as u32 + 1
+                } else {
+                    (i + 1) as u32
+                };
+                let action = if next_u64() % 4 == 0 {
+                    "REVERTED"
+                } else {
+                    "KEPT"
+                };
+                let ms = match next_u64() % 12 {
+                    0 => None,
+                    1 => Some(f64::NAN),
+                    2 => Some(-0.0),
+                    3 => Some(0.0),
+                    _ => Some((next_u64() % 8) as f64 * 1.5),
+                };
+                let rss = match next_u64() % 8 {
+                    0 => None,
+                    _ => Some((next_u64() % 6) * 100),
+                };
+                entries.push(make_entry(id, action, ms, rss));
+            }
+            let fast = compute_pareto_frontier(&entries);
+            let expected = reference_pareto(&entries);
+            assert_eq!(
+                fast, expected,
+                "pareto skyline mismatch on random trial {trial}"
+            );
+        }
     }
 }

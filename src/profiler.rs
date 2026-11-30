@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -659,10 +659,11 @@ fn strip_perf_sym_prefix(raw: &str) -> String {
     t.to_string()
 }
 
-fn parse_perf_srcline(
-    srcline: &str,
+fn parse_perf_srcline<'a>(
+    srcline: &'a str,
     cwd: &Path,
     canon_cwd: &Path,
+    file_cache: &mut HashMap<&'a str, (String, bool)>,
 ) -> Option<(String, usize, bool)> {
     let t = srcline.trim();
     if t.is_empty()
@@ -674,12 +675,12 @@ fn parse_perf_srcline(
         return None;
     }
     let (file_part, line_part) = t.rsplit_once(':')?;
-    let digits: String = line_part
-        .trim()
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    let line_no = digits.parse::<usize>().ok()?;
+    let trimmed_line = line_part.trim();
+    let digit_end = trimmed_line
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    let line_no = trimmed_line[..digit_end].parse::<usize>().ok()?;
     if line_no == 0 {
         return None;
     }
@@ -689,17 +690,21 @@ fn parse_perf_srcline(
         return None;
     }
 
-    let p = Path::new(file_trimmed);
-    if p.is_absolute() {
-        let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        if let Ok(rel) = canon.strip_prefix(canon_cwd) {
-            return Some((rel.to_string_lossy().to_string(), line_no, true));
+    let (display_file, in_project) = file_cache.entry(file_trimmed).or_insert_with(|| {
+        let p = Path::new(file_trimmed);
+        if p.is_absolute() {
+            let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            if let Ok(rel) = canon.strip_prefix(canon_cwd) {
+                (rel.to_string_lossy().to_string(), true)
+            } else {
+                (file_trimmed.to_string(), false)
+            }
+        } else {
+            let in_project = cwd.join(p).is_file();
+            (file_trimmed.to_string(), in_project)
         }
-        return Some((file_trimmed.to_string(), line_no, false));
-    }
-
-    let in_project = cwd.join(p).is_file();
-    Some((file_trimmed.to_string(), line_no, in_project))
+    });
+    Some((display_file.clone(), line_no, *in_project))
 }
 
 /// Parses `perf report --stdio --no-children -s dso,symbol,srcline --full-source-path -t '\t'`
@@ -711,7 +716,8 @@ pub fn parse_perf_report_srcline(
     top_k: usize,
 ) -> Vec<Hotspot> {
     let canon_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let mut hotspots = Vec::new();
+    let mut file_cache: HashMap<&str, (String, bool)> = HashMap::new();
+    let mut hotspots = Vec::with_capacity(top_k.min(64));
     let mut snippet_count = 0usize;
 
     for line in raw.lines() {
@@ -721,14 +727,18 @@ pub fn parse_perf_report_srcline(
         }
 
         if line.contains('\t') {
-            let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
-            if cols.len() >= 3 && cols[0].ends_with('%') {
-                if let Ok(pct) = cols[0].trim_end_matches('%').parse::<f64>() {
-                    let dso = cols[1].to_string();
-                    let sym = strip_perf_sym_prefix(cols[2]);
-                    let srcline = cols.get(3).copied().unwrap_or("");
+            let mut cols = line.split('\t').map(str::trim);
+            let (Some(col0), Some(col1), Some(col2)) = (cols.next(), cols.next(), cols.next())
+            else {
+                continue;
+            };
+            let srcline = cols.next().unwrap_or("");
+            if col0.ends_with('%') {
+                if let Ok(pct) = col0.trim_end_matches('%').parse::<f64>() {
+                    let sym = strip_perf_sym_prefix(col2);
                     let (file, line_no, in_project) =
-                        parse_perf_srcline(srcline, cwd, &canon_cwd).unwrap_or((dso, 0, false));
+                        parse_perf_srcline(srcline, cwd, &canon_cwd, &mut file_cache)
+                            .unwrap_or_else(|| (col1.to_string(), 0, false));
                     let snippet = if in_project && line_no > 0 && snippet_count < 5 {
                         let s = read_source_snippet(cwd, &file, line_no, 5);
                         if s.is_some() {
@@ -793,6 +803,7 @@ pub fn parse_perf_page_faults(
     top_k: usize,
 ) -> (Option<f64>, Vec<AllocSite>) {
     let canon_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let mut file_cache: HashMap<&str, (String, bool)> = HashMap::new();
     let mut agg: BTreeMap<(String, usize, String, bool), (u64, f64)> = BTreeMap::new();
     let mut total_kb = 0.0f64;
 
@@ -801,25 +812,34 @@ pub fn parse_perf_page_faults(
         if t.is_empty() || t.starts_with('#') || !line.contains('\t') {
             continue;
         }
-        let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
         // Format: Overhead, Samples, Period, DSO, Symbol, Source:Line [, IPC]
-        if cols.len() < 6 || !cols[0].ends_with('%') {
+        let mut cols = line.split('\t').map(str::trim);
+        let (Some(col0), Some(_col1), Some(col2), Some(dso), Some(col4), Some(srcline)) = (
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+        ) else {
+            continue;
+        };
+        if !col0.ends_with('%') {
             continue;
         }
-        let Ok(period) = cols[2].parse::<u64>() else {
+        let Ok(period) = col2.parse::<u64>() else {
             continue;
         };
         if period == 0 {
             continue;
         }
-        let dso = cols[3];
         if dso.starts_with("ld-linux") || dso.starts_with("ld-musl") {
             continue;
         }
-        let sym = strip_perf_sym_prefix(cols[4]);
-        let srcline = cols[5];
+        let sym = strip_perf_sym_prefix(col4);
         let (file, line_no, in_project) =
-            parse_perf_srcline(srcline, cwd, &canon_cwd).unwrap_or((dso.to_string(), 0, false));
+            parse_perf_srcline(srcline, cwd, &canon_cwd, &mut file_cache)
+                .unwrap_or_else(|| (dso.to_string(), 0, false));
         let kb = (period as f64) * 4.0;
         total_kb += kb;
         let entry = agg
@@ -834,7 +854,7 @@ pub fn parse_perf_page_faults(
         .map(|((file, line, sym, in_proj), (count, kb))| (file, line, sym, in_proj, count, kb))
         .collect();
     // Prefer in-project sites first when sizes are comparable, otherwise largest byte impact.
-    rows.sort_by(|a, b| {
+    rows.sort_unstable_by(|a, b| {
         b.5.total_cmp(&a.5)
             .then_with(|| b.3.cmp(&a.3))
             .then_with(|| b.4.cmp(&a.4))
@@ -1455,20 +1475,20 @@ pub fn parse_v8_cpuprofile(
     let parsed: V8CpuProfile = serde_json::from_str(raw_json)
         .map_err(|e| format!("failed to parse V8 cpuprofile JSON: {e}"))?;
 
-    let mut self_us_by_id: BTreeMap<u64, f64> = BTreeMap::new();
+    let mut self_us_by_id: HashMap<u64, f64> = HashMap::with_capacity(parsed.nodes.len());
     for (idx, &sample_id) in parsed.samples.iter().enumerate() {
         let dt = parsed.time_deltas.get(idx).copied().unwrap_or(0).max(0) as f64;
         *self_us_by_id.entry(sample_id).or_insert(0.0) += dt;
     }
 
-    let mut parent_of: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut parent_of: HashMap<u64, u64> = HashMap::with_capacity(parsed.nodes.len());
     for n in &parsed.nodes {
         for &child in &n.children {
             parent_of.insert(child, n.id);
         }
     }
 
-    let mut cum_us_by_id: BTreeMap<u64, f64> = BTreeMap::new();
+    let mut cum_us_by_id: HashMap<u64, f64> = HashMap::with_capacity(parsed.nodes.len());
     for (&nid, &self_us) in &self_us_by_id {
         let mut cur = Some(nid);
         let mut depth = 0usize;
@@ -1484,15 +1504,16 @@ pub fn parse_v8_cpuprofile(
 
     let total_us: f64 = self_us_by_id.values().sum::<f64>().max(1.0);
     let canon_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let mut url_cache: HashMap<&str, (String, bool)> = HashMap::new();
 
     let mut agg: BTreeMap<(String, String, usize, bool), (f64, f64)> = BTreeMap::new();
     for n in &parsed.nodes {
-        let func = if n.call_frame.function_name.is_empty() {
-            "(anonymous)".to_string()
+        let func_str = if n.call_frame.function_name.is_empty() {
+            "(anonymous)"
         } else {
-            n.call_frame.function_name.clone()
+            n.call_frame.function_name.as_str()
         };
-        if matches!(func.as_str(), "(root)" | "(idle)" | "(program)") {
+        if matches!(func_str, "(root)" | "(idle)" | "(program)") {
             continue;
         }
         let self_us = self_us_by_id.get(&n.id).copied().unwrap_or(0.0);
@@ -1508,13 +1529,16 @@ pub fn parse_v8_cpuprofile(
             .unwrap_or(&n.call_frame.url);
         let (display_file, in_project) = if !clean_url.is_empty() && !clean_url.starts_with("node:")
         {
-            let p = Path::new(clean_url);
-            let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-            if let Ok(rel) = canon.strip_prefix(&canon_cwd) {
-                (rel.to_string_lossy().to_string(), true)
-            } else {
-                (clean_url.to_string(), false)
-            }
+            let cached = url_cache.entry(clean_url).or_insert_with(|| {
+                let p = Path::new(clean_url);
+                let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                if let Ok(rel) = canon.strip_prefix(&canon_cwd) {
+                    (rel.to_string_lossy().to_string(), true)
+                } else {
+                    (clean_url.to_string(), false)
+                }
+            });
+            (cached.0.clone(), cached.1)
         } else {
             (clean_url.to_string(), false)
         };
@@ -1525,7 +1549,7 @@ pub fn parse_v8_cpuprofile(
         };
 
         let entry = agg
-            .entry((func, display_file, line, in_project))
+            .entry((func_str.to_string(), display_file, line, in_project))
             .or_insert((0.0, 0.0));
         entry.0 += self_us;
         entry.1 = entry.1.max(cum_us);
@@ -1535,7 +1559,7 @@ pub fn parse_v8_cpuprofile(
         .into_iter()
         .map(|((f, file, line, in_proj), (s, c))| (f, file, line, in_proj, s, c))
         .collect();
-    rows.sort_by(|a, b| b.4.total_cmp(&a.4).then_with(|| b.5.total_cmp(&a.5)));
+    rows.sort_unstable_by(|a, b| b.4.total_cmp(&a.4).then_with(|| b.5.total_cmp(&a.5)));
 
     let mut hotspots = Vec::new();
     for (func, file, line, in_project, self_us, cum_us) in rows.into_iter().take(top_k) {
@@ -3186,5 +3210,80 @@ Binary Images:
             rep.diagnosis
         );
         assert!(rep.notes.iter().any(|n| n.contains("--heap-track")));
+    }
+
+    #[test]
+    fn cached_perf_and_v8_parsers_aggregate_repeated_files_accurately() {
+        let dir = std::env::temp_dir().join(format!(
+            "oa-prof-cache-test-{}-{}",
+            std::process::id(),
+            PROF_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let src_dir = dir.join("src");
+        fs::create_dir_all(&src_dir).expect("create temp src dir");
+        let app_rs = src_dir.join("app.rs");
+        fs::write(&app_rs, "fn a() {}\nfn b() {}\nfn c() {}\n").expect("write app.rs");
+        let app_js = src_dir.join("app.js");
+        fs::write(&app_js, "function hot() {}\nfunction caller() { hot(); }\n")
+            .expect("write app.js");
+
+        // 1. parse_perf_report_srcline with repeated absolute and relative paths + discriminator
+        let app_rs_str = app_rs.to_string_lossy();
+        let perf_raw = format!(
+            "# header\n\
+             45.00%\tapp\t[.] hot_a\t{app_rs_str}:1 (discriminator 2)\n\
+             30.00%\tapp\t[.] hot_b\t{app_rs_str}:2\n\
+             15.00%\tlibc.so.6\t[.] memcpy\t/nonexistent/memcpy.c:99\n"
+        );
+        let hotspots = parse_perf_report_srcline(&perf_raw, 100.0, &dir, 10);
+        assert_eq!(hotspots.len(), 3);
+        assert_eq!(hotspots[0].function, "hot_a");
+        assert!(hotspots[0].in_project);
+        assert_eq!(hotspots[0].line, 1);
+        assert_eq!(hotspots[1].function, "hot_b");
+        assert!(hotspots[1].in_project);
+        assert_eq!(hotspots[1].line, 2);
+        assert!(!hotspots[2].in_project);
+        assert_eq!(hotspots[2].line, 99);
+
+        // 2. parse_perf_page_faults aggregates duplicate (file, line, sym) rows & skips ld-linux
+        let faults_raw = format!(
+            "# Overhead\tSamples\tPeriod\tDSO\tSymbol\tSource\n\
+             50.00%\t10\t100\tapp\t[.] alloc_buf\t{app_rs_str}:1\n\
+             25.00%\t5\t50\tapp\t[.] alloc_buf\t{app_rs_str}:1\n\
+             10.00%\t2\t20\tld-linux-x86-64.so.2\t[.] _dl_start\t-\n"
+        );
+        let (tot_kb, sites) = parse_perf_page_faults(&faults_raw, &dir, 5);
+        assert_eq!(tot_kb, Some(600.0));
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].count, 150);
+        assert_eq!(sites[0].size_kb, 600.0);
+        assert_eq!(sites[0].function.as_deref(), Some("alloc_buf"));
+
+        // 3. parse_v8_cpuprofile caches repeated file:// URLs and computes self/cum times
+        let app_js_url = format!("file://{}", app_js.to_string_lossy().replace('\\', "/"));
+        let v8_json = serde_json::json!({
+            "nodes": [
+                { "id": 1, "callFrame": { "functionName": "(root)", "url": "", "lineNumber": -1 }, "children": [2, 4] },
+                { "id": 2, "callFrame": { "functionName": "caller", "url": app_js_url, "lineNumber": 1 }, "children": [3] },
+                { "id": 3, "callFrame": { "functionName": "hot", "url": app_js_url, "lineNumber": 0 }, "children": [] },
+                { "id": 4, "callFrame": { "functionName": "(idle)", "url": "", "lineNumber": -1 }, "children": [] }
+            ],
+            "samples": [3, 3, 2, 4],
+            "timeDeltas": [4000, 3000, 2000, 1000]
+        })
+        .to_string();
+        let rep = parse_v8_cpuprofile(&v8_json, 10.0, &dir, 5).expect("parse v8");
+        assert_eq!(rep.hotspots.len(), 2);
+        assert_eq!(rep.hotspots[0].function, "hot");
+        assert_eq!(rep.hotspots[0].self_ms, 7.0);
+        assert_eq!(rep.hotspots[0].cum_ms, 7.0);
+        assert_eq!(rep.hotspots[0].line, 1);
+        assert_eq!(rep.hotspots[1].function, "caller");
+        assert_eq!(rep.hotspots[1].self_ms, 2.0);
+        assert_eq!(rep.hotspots[1].cum_ms, 9.0);
+        assert_eq!(rep.hotspots[1].line, 2);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

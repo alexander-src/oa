@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 use std::env;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 
 use oa::autorun::{run_autonomous_loop, AutoRunParams};
@@ -812,28 +813,32 @@ fn run_cli() -> Result<ExitCode, String> {
                 i += 1;
             }
             let res = get_ledger(path.as_deref())?;
+            let stdout = io::stdout();
+            let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
             if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
-                );
+                serde_json::to_writer_pretty(&mut out, &res).map_err(|e| e.to_string())?;
+                out.write_all(b"\n").map_err(|e| e.to_string())?;
             } else {
-                println!(
+                writeln!(
+                    out,
                     "oa ledger: {:.2} ms -> {:.2} ms ({:.2}x cumulative, {} kept / {} reverted)",
                     res.baseline_median_ms,
                     res.best_median_ms,
                     res.cumulative_speedup,
                     res.kept_count,
                     res.reverted_count
-                );
+                )
+                .map_err(|e| e.to_string())?;
                 for e in &res.entries {
-                    let sp = e
-                        .speedup_vs_prev
-                        .map(|v| format!("{v:.2}x"))
-                        .unwrap_or_else(|| "-".to_string());
-                    println!("  #{:<2} {:<8} {:>6}  {}", e.id, e.action, sp, e.hypothesis);
+                    write!(out, "  #{:<2} {:<8} ", e.id, e.action).map_err(|e| e.to_string())?;
+                    match e.speedup_vs_prev {
+                        Some(v) => write!(out, "{:>5.2}x", v).map_err(|e| e.to_string())?,
+                        None => out.write_all(b"     -").map_err(|e| e.to_string())?,
+                    }
+                    writeln!(out, "  {}", e.hypothesis).map_err(|e| e.to_string())?;
                 }
             }
+            out.flush().map_err(|e| e.to_string())?;
             Ok(ExitCode::SUCCESS)
         }
         "report" => {
@@ -878,11 +883,27 @@ fn run_cli() -> Result<ExitCode, String> {
                 i += 1;
             }
 
-            let content = match format.to_ascii_lowercase().as_str() {
-                "json" => {
-                    let res = get_ledger(path.as_deref())?;
-                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+            if format.eq_ignore_ascii_case("json") {
+                let res = get_ledger(path.as_deref())?;
+                if let Some(file) = out_path {
+                    let f = File::create(&file)
+                        .map_err(|e| format!("failed to write report to '{file}': {e}"))?;
+                    let mut w = BufWriter::with_capacity(64 * 1024, f);
+                    serde_json::to_writer_pretty(&mut w, &res)
+                        .map_err(|e| format!("failed to write report to '{file}': {e}"))?;
+                    w.flush()
+                        .map_err(|e| format!("failed to write report to '{file}': {e}"))?;
+                    println!("Wrote report to {file}");
+                } else {
+                    let stdout = io::stdout();
+                    let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
+                    serde_json::to_writer_pretty(&mut out, &res).map_err(|e| e.to_string())?;
+                    out.flush().map_err(|e| e.to_string())?;
                 }
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            let content = match format.to_ascii_lowercase().as_str() {
                 "svg" => render_svg_report(path.as_deref(), theme)?,
                 "html" => render_html_report(path.as_deref(), theme)?,
                 "csv" => render_csv_report(path.as_deref())?,
