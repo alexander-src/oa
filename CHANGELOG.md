@@ -2,6 +2,20 @@
 
 All notable changes to `oa` are documented in this file.
 
+## [0.13.0] - 2026-11-30
+
+### Portable benchmark snapshots and longitudinal `oa trend`
+- Added versioned portable JSON benchmark snapshots (`schema_version = 1`, UTC ISO-8601 `created_at`, label, command, `git_sha`, host metadata, raw `wall_ms` and `peak_rss_kib` samples, summary stats, and `stdout_sha256`) via `oa compare --save-snapshot <FILE>`, `oa compare --baseline-snapshot <FILE>`, and `--label <TEXT>`, supporting single-command capture (`oa compare --save-snapshot main.json -- <CMD>`), baseline export during 2-way or `--git` comparisons, and candidate gating against a stored snapshot with `--check-output` SHA-256 verification and `--fail-on-regression` (#31).
+- Added `oa trend <SNAPSHOT_OR_DIR> ...` (`--sort time|name|none`, `--metric wall|rss|pareto`, `--threshold`, `--alpha`, `--fail-on-regression`, `--format text|json|md|csv|html`, `--theme dark|light`, `-o|--out`) computing baseline-relative and step-to-step wall/RSS deltas with Mann-Whitney U p-values, 95% bootstrap CIs, regression exit code 2, and offline dark/light HTML reports with embedded inline SVG sparklines, plus Bash/Zsh/Fish completions, `oa man` updates, and a 1,500-case malformed snapshot and trend fuzz test (#31).
+
+### 17-tool MCP server and upgraded GitHub Action
+- Expanded `oa mcp` from 14 to 17 stdio JSON-RPC 2.0 tools by adding `oa_compare_matrix` (multi-candidate `candidates` or `git_refs` + `bench` cyclic round-robin matrix), `oa_bisect` (`O(log N)` statistical `good..bad` git regression bisection), and `oa_trend` (longitudinal snapshot trend analysis), and additively extending `oa_compare` with `baseline_snapshot`, `save_snapshot`, and `label` (#32).
+- Upgraded `action.yml` with optional `sarif-path`, `html-path`, `baseline-snapshot`, `save-snapshot`, and `label` inputs and `sarif-path`, `html-path`, and `snapshot-path` outputs wired via `env:` without shell interpolation, supporting SARIF 2.1.0 and offline HTML export in `verify`, `compare`, and `git-compare` modes as well as single-command snapshot capture and snapshot-baseline gating (#32).
+
+### Self-dogfooded performance and memory optimizations
+- Replaced the `O(K^2)` Pareto frontier scan in `src/session.rs` with an `O(K log K)` 2D skyline sweep and `HashSet<u32>` membership lookups, streamed `ledger.jsonl` via `BufReader`, streamed `ledger` and JSON/Markdown/CSV/HTML report output via `BufWriter` and single-pass `std::fmt::Write`, replaced allocating `sort_by` calls in `src/stats.rs` bootstrap resampling with in-place `select_nth_unstable_by` and `sort_unstable_by` (bit-for-bit IEEE-754 parity), and cached canonicalized file paths in Linux `perf` and V8 `.cpuprofile` parsers (#30).
+- Verified on `oa` itself with `oa compare --metric pareto --check-output --pairs 15` (100% byte-for-byte SHA-256 identical across every workload): Pareto-dense 10k ledger `oa report --format html` improved from `59.51 ms` to `27.69 ms` (`2.12x` paired, 95% CI `[2.04x, 2.16x]`, `p = 0.0000`, Peak RSS `34296 KiB` -> `27160 KiB` / `-20.8%`, traced heap allocations `273,019` -> `85,142` / `-68.8%`); 25k-entry ledger `oa ledger` improved from `81.21 ms` to `38.60 ms` (`2.10x`, `p = 0.0000`, `-12.9%` RSS); `oa report --format md` improved from `93.84 ms` to `45.98 ms` (`2.05x`, `p = 0.0000`); `oa report --format html` improved from `93.32 ms` to `47.62 ms` (`1.96x`, `p = 0.0000`, `-23.6%` RSS); and `oa ledger --json` improved from `101.46 ms` to `53.95 ms` (`1.80x`, `p = 0.0000`, Peak RSS `62008 KiB` -> `31480 KiB` / `-49.2%`) (#30).
+
 ## [0.12.0] - 2026-11-30
 
 ### Multi-candidate matrix comparison and statistical git bisection
