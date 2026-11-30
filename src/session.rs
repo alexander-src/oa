@@ -369,6 +369,34 @@ fn cumulative_gain(config: &SessionConfig, baseline: &BaselineRecord) -> f64 {
     }
 }
 
+fn validate_min_speedup(v: f64) -> Result<f64, String> {
+    if !v.is_finite() || v <= 0.0 {
+        return Err(format!(
+            "invalid min_speedup '{v}': must be a finite number > 0"
+        ));
+    }
+    Ok(v.max(1.001))
+}
+
+fn validate_alpha(v: f64) -> Result<f64, String> {
+    if !v.is_finite() || v <= 0.0 || v >= 1.0 {
+        return Err(format!(
+            "invalid alpha '{v}': must be a finite number in (0, 1)"
+        ));
+    }
+    Ok(v.clamp(0.0001, 0.2))
+}
+
+fn validate_regression_guardrail(name: &str, v: Option<f64>) -> Result<Option<f64>, String> {
+    match v {
+        None => Ok(None),
+        Some(x) if !x.is_finite() || x <= 0.0 => {
+            Err(format!("invalid {name} '{x}': must be a finite ratio > 0"))
+        }
+        Some(x) => Ok(Some(x)),
+    }
+}
+
 /// Evaluates primary and paired secondary (wall + RSS) stats and applies regression guardrails.
 fn evaluate_joint_verdict(
     metric: MetricTarget,
@@ -385,6 +413,10 @@ fn evaluate_joint_verdict(
     ),
     String,
 > {
+    let max_rss_regression =
+        validate_regression_guardrail("max_rss_regression", max_rss_regression)?;
+    let max_wall_regression =
+        validate_regression_guardrail("max_wall_regression", max_wall_regression)?;
     let wall_slowdown = if wall_cmp.baseline.median_ms > 1e-9 {
         wall_cmp.candidate.median_ms / wall_cmp.baseline.median_ms
     } else {
@@ -562,6 +594,12 @@ pub fn init_session(params: InitParams) -> Result<InitReport, String> {
     if params.bench_cmd.trim().is_empty() {
         return Err("bench_cmd must not be empty".to_string());
     }
+    let min_speedup = validate_min_speedup(params.min_speedup)?;
+    let alpha = validate_alpha(params.alpha)?;
+    let max_rss_regression =
+        validate_regression_guardrail("max_rss_regression", params.max_rss_regression)?;
+    let max_wall_regression =
+        validate_regression_guardrail("max_wall_regression", params.max_wall_regression)?;
     let root = resolve_root(params.path.as_deref())?;
     let initial_head = git::head_sha(&root)?;
     let dirty = git::has_uncommitted_tracked_changes(&root)?;
@@ -640,8 +678,16 @@ pub fn init_session(params: InitParams) -> Result<InitReport, String> {
         .collect();
 
     // Warmups + baseline output snapshot + baseline timing distribution.
-    for _ in 0..params.warmup {
-        let _ = runner::run_command(&params.bench_cmd, &root, params.pin_core, false)?;
+    for i in 0..params.warmup {
+        let out = runner::run_command(&params.bench_cmd, &root, params.pin_core, false)?;
+        if out.exit_code != 0 {
+            return Err(format!(
+                "baseline bench_cmd failed during warmup {} (exit {}): {}",
+                i + 1,
+                out.exit_code,
+                snippet_output(&out.stderr, 300)
+            ));
+        }
     }
 
     guard::clear_output_files(&root, &output_files)?;
@@ -669,8 +715,16 @@ pub fn init_session(params: InitParams) -> Result<InitReport, String> {
 
     let sample_count = params.pairs.clamp(3, 10);
     let mut times = Vec::with_capacity(sample_count);
-    for _ in 0..sample_count {
+    for i in 0..sample_count {
         let out = runner::run_command(&params.bench_cmd, &root, params.pin_core, false)?;
+        if out.exit_code != 0 {
+            return Err(format!(
+                "baseline bench_cmd failed during timing sample {} (exit {}): {}",
+                i + 1,
+                out.exit_code,
+                snippet_output(&out.stderr, 300)
+            ));
+        }
         times.push(out.wall_ms);
     }
     let timing = stats::summarize(&times);
@@ -704,12 +758,12 @@ pub fn init_session(params: InitParams) -> Result<InitReport, String> {
         build_cmd: params.build_cmd,
         profile_cmd,
         metric: params.metric,
-        max_rss_regression: params.max_rss_regression,
-        max_wall_regression: params.max_wall_regression,
+        max_rss_regression,
+        max_wall_regression,
         output_files,
         equivalence: params.equivalence,
-        min_speedup: params.min_speedup.max(1.001),
-        alpha: params.alpha.clamp(0.0001, 0.2),
+        min_speedup,
+        alpha,
         warmup: params.warmup,
         pairs: params.pairs.max(3),
         pin_core: params.pin_core,
@@ -819,6 +873,16 @@ pub fn profile_session(params: ProfileParams) -> Result<ProfileResponse, String>
 pub fn evaluate_session(params: EvaluateParams) -> Result<EvalRecord, String> {
     let root = resolve_root(params.path.as_deref())?;
     let config: SessionConfig = read_json(&oa_path(&root, "config.json"))?;
+    let max_rss_regression = validate_regression_guardrail(
+        "max_rss_regression",
+        params.max_rss_regression.or(config.max_rss_regression),
+    )?;
+    let max_wall_regression = validate_regression_guardrail(
+        "max_wall_regression",
+        params.max_wall_regression.or(config.max_wall_regression),
+    )?;
+    let min_speedup = validate_min_speedup(params.min_speedup.unwrap_or(config.min_speedup))?;
+    let alpha = validate_alpha(params.alpha.unwrap_or(config.alpha))?;
     let locks: FileLocks = read_json(&oa_path(&root, "locks.json"))?;
     let baseline: BaselineRecord = read_json(&oa_path(&root, "baseline.json"))?;
 
@@ -990,10 +1054,15 @@ pub fn evaluate_session(params: EvaluateParams) -> Result<EvalRecord, String> {
 
     // 5. Reference rusage capture + balanced interleaved warmups & measured A/B pairs.
     let ref_check = runner::run_command(&config.bench_cmd, &ref_wt, config.pin_core, true)?;
+    if ref_check.exit_code != 0 {
+        return Err(format!(
+            "reference bench_cmd failed during rusage capture (exit {}): {}",
+            ref_check.exit_code,
+            snippet_output(&ref_check.stderr, 300)
+        ));
+    }
     let mut reference_peak_rss_kb = ref_check.peak_rss_kb;
 
-    let max_rss_regression = params.max_rss_regression.or(config.max_rss_regression);
-    let max_wall_regression = params.max_wall_regression.or(config.max_wall_regression);
     let require_rss = metric == MetricTarget::Rss
         || metric == MetricTarget::Pareto
         || max_rss_regression.is_some();
@@ -1004,21 +1073,37 @@ pub fn evaluate_session(params: EvaluateParams) -> Result<EvalRecord, String> {
         );
     }
     let measure_pair_rss = require_rss
-        || (cfg!(any(target_os = "linux", target_os = "macos"))
-            && Path::new("/usr/bin/time").is_file());
+        || (cfg!(target_os = "linux") && runner::has_gnu_time())
+        || (cfg!(target_os = "macos") && Path::new("/usr/bin/time").is_file());
 
     let warmup = params.warmup.unwrap_or(config.warmup);
     let pairs = params.pairs.unwrap_or(config.pairs).max(3);
-    let min_speedup = params.min_speedup.unwrap_or(config.min_speedup).max(1.001);
-    let alpha = params.alpha.unwrap_or(config.alpha).clamp(0.0001, 0.2);
 
     for i in 0..warmup {
-        if i % 2 == 0 {
-            let _ = runner::run_command(&config.bench_cmd, &ref_wt, config.pin_core, false)?;
-            let _ = runner::run_command(&config.bench_cmd, &root, config.pin_core, false)?;
+        let (r, c) = if i % 2 == 0 {
+            let r = runner::run_command(&config.bench_cmd, &ref_wt, config.pin_core, false)?;
+            let c = runner::run_command(&config.bench_cmd, &root, config.pin_core, false)?;
+            (r, c)
         } else {
-            let _ = runner::run_command(&config.bench_cmd, &root, config.pin_core, false)?;
-            let _ = runner::run_command(&config.bench_cmd, &ref_wt, config.pin_core, false)?;
+            let c = runner::run_command(&config.bench_cmd, &root, config.pin_core, false)?;
+            let r = runner::run_command(&config.bench_cmd, &ref_wt, config.pin_core, false)?;
+            (r, c)
+        };
+        if r.exit_code != 0 {
+            return Err(format!(
+                "reference bench_cmd failed during warmup {} (exit {}): {}",
+                i + 1,
+                r.exit_code,
+                snippet_output(&r.stderr, 300)
+            ));
+        }
+        if c.exit_code != 0 {
+            return Err(format!(
+                "candidate bench_cmd failed during warmup {} (exit {}): {}",
+                i + 1,
+                c.exit_code,
+                snippet_output(&c.stderr, 300)
+            ));
         }
     }
 
@@ -1049,6 +1134,22 @@ pub fn evaluate_session(params: EvaluateParams) -> Result<EvalRecord, String> {
             )?;
             (r, c)
         };
+        if r.exit_code != 0 {
+            return Err(format!(
+                "reference bench_cmd failed on pair {} (exit {}): {}",
+                i + 1,
+                r.exit_code,
+                snippet_output(&r.stderr, 300)
+            ));
+        }
+        if c.exit_code != 0 {
+            return Err(format!(
+                "candidate bench_cmd failed on pair {} (exit {}): {}",
+                i + 1,
+                c.exit_code,
+                snippet_output(&c.stderr, 300)
+            ));
+        }
         ref_wall_samples.push(r.wall_ms);
         cand_wall_samples.push(c.wall_ms);
         if measure_pair_rss {
@@ -2053,13 +2154,19 @@ fn run_interleaved_compare(
     check_output: bool,
     heap_track: bool,
 ) -> Result<CompareResult, String> {
+    let min_speedup = validate_min_speedup(min_speedup)?;
+    let alpha = validate_alpha(alpha)?;
+    let max_rss_regression =
+        validate_regression_guardrail("max_rss_regression", max_rss_regression)?;
+    let max_wall_regression =
+        validate_regression_guardrail("max_wall_regression", max_wall_regression)?;
     let pairs = pairs.max(3);
     let require_rss = metric == MetricTarget::Rss
         || metric == MetricTarget::Pareto
         || max_rss_regression.is_some();
     let measure_pair_rss = require_rss
-        || (cfg!(any(target_os = "linux", target_os = "macos"))
-            && Path::new("/usr/bin/time").is_file());
+        || (cfg!(target_os = "linux") && runner::has_gnu_time())
+        || (cfg!(target_os = "macos") && Path::new("/usr/bin/time").is_file());
 
     // Initial check + SHA-256 + Peak RSS measurement for both commands.
     let probe_a = runner::run_command_with_env(exec_a, dir_a, pin_core, true, env_vars)?;
@@ -2097,12 +2204,28 @@ fn run_interleaved_compare(
     }
 
     for i in 0..warmup {
-        if i % 2 == 0 {
-            let _ = runner::run_command_with_env(exec_a, dir_a, pin_core, false, env_vars)?;
-            let _ = runner::run_command_with_env(exec_b, dir_b, pin_core, false, env_vars)?;
+        let (out_a, out_b) = if i % 2 == 0 {
+            let a = runner::run_command_with_env(exec_a, dir_a, pin_core, false, env_vars)?;
+            let b = runner::run_command_with_env(exec_b, dir_b, pin_core, false, env_vars)?;
+            (a, b)
         } else {
-            let _ = runner::run_command_with_env(exec_b, dir_b, pin_core, false, env_vars)?;
-            let _ = runner::run_command_with_env(exec_a, dir_a, pin_core, false, env_vars)?;
+            let b = runner::run_command_with_env(exec_b, dir_b, pin_core, false, env_vars)?;
+            let a = runner::run_command_with_env(exec_a, dir_a, pin_core, false, env_vars)?;
+            (a, b)
+        };
+        if out_a.exit_code != 0 {
+            return Err(format!(
+                "command A ({label_a}) failed during warmup {} (exit {})",
+                i + 1,
+                out_a.exit_code
+            ));
+        }
+        if out_b.exit_code != 0 {
+            return Err(format!(
+                "command B ({label_b}) failed during warmup {} (exit {})",
+                i + 1,
+                out_b.exit_code
+            ));
         }
     }
 
@@ -2273,6 +2396,10 @@ pub fn compare_commands(params: CompareParams) -> Result<CompareResult, String> 
 
 /// Zero-setup interleaved A/B comparison between two git revisions (or a git revision vs working tree).
 pub fn compare_git_revs(params: CompareGitParams) -> Result<CompareResult, String> {
+    let _ = validate_min_speedup(params.min_speedup)?;
+    let _ = validate_alpha(params.alpha)?;
+    let _ = validate_regression_guardrail("max_rss_regression", params.max_rss_regression)?;
+    let _ = validate_regression_guardrail("max_wall_regression", params.max_wall_regression)?;
     let root = resolve_root(params.path.as_deref())?;
     let sha_a = git::resolve_rev(&root, &params.git_a)?;
     let seq = COMPARE_WT_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2748,5 +2875,189 @@ mod tests {
         assert!(report.contains("- tried \\`pool\\` \\| broke ## Injected\n"));
         assert!(!report.contains("\n# Injected Heading"));
         assert!(!report.contains("\n## Injected"));
+    }
+
+    #[test]
+    fn validates_thresholds_and_guardrails_against_nan_inf_and_non_positive() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+            assert!(validate_min_speedup(bad).is_err(), "min_speedup {bad}");
+            assert!(validate_alpha(bad).is_err(), "alpha {bad}");
+            assert!(
+                validate_regression_guardrail("max_rss_regression", Some(bad)).is_err(),
+                "guardrail {bad}"
+            );
+        }
+        assert!(validate_alpha(1.0).is_err());
+        assert!(validate_alpha(1.5).is_err());
+
+        assert!((validate_min_speedup(0.5).unwrap() - 1.001).abs() < 1e-9);
+        assert!((validate_min_speedup(1.10).unwrap() - 1.10).abs() < 1e-9);
+        assert!((validate_alpha(0.00001).unwrap() - 0.0001).abs() < 1e-9);
+        assert!((validate_alpha(0.5).unwrap() - 0.2).abs() < 1e-9);
+        assert!((validate_alpha(0.05).unwrap() - 0.05).abs() < 1e-9);
+        assert_eq!(
+            validate_regression_guardrail("max_wall_regression", None).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_regression_guardrail("max_wall_regression", Some(1.05)).unwrap(),
+            Some(1.05)
+        );
+    }
+
+    #[test]
+    fn timed_loops_reject_intermittent_crash_in_init_and_evaluate() {
+        let base = std::env::temp_dir().join(format!(
+            "oa_session_crash_{}_{}",
+            std::process::id(),
+            COMPARE_WT_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("create temp repo");
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&base)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.name", "OA Test"]);
+        run_git(&["config", "user.email", "oa-test@example.com"]);
+
+        let py = if cfg!(windows) { "python" } else { "python3" };
+        // Counter file outside git repo so working tree stays clean.
+        let counter_path = std::env::temp_dir().join(format!(
+            "oa_flaky_cnt_{}_{}.txt",
+            std::process::id(),
+            COMPARE_WT_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_file(&counter_path);
+
+        let bench_script = format!(
+            concat!(
+                "import pathlib, sys\n",
+                "p = pathlib.Path(r'{}')\n",
+                "n = int(p.read_text()) if p.exists() else 0\n",
+                "n += 1\n",
+                "p.write_text(str(n))\n",
+                "if n == 2:\n",
+                "    sys.stderr.write('intermittent crash\\n')\n",
+                "    sys.exit(7)\n",
+                "print('ok')\n",
+            ),
+            counter_path.display()
+        );
+        fs::write(base.join("bench.py"), &bench_script).expect("write bench.py");
+        run_git(&["add", "bench.py"]);
+        run_git(&["commit", "-m", "init"]);
+
+        // Invalid NaN min_speedup fails immediately before running anything.
+        let nan_err = init_session(InitParams {
+            path: Some(base.to_string_lossy().to_string()),
+            bench_cmd: format!("{py} bench.py"),
+            test_cmd: None,
+            build_cmd: None,
+            profile_cmd: None,
+            metric: MetricTarget::Wall,
+            max_rss_regression: None,
+            max_wall_regression: None,
+            output_files: Vec::new(),
+            lock_files: Vec::new(),
+            auto_lock_tests: false,
+            equivalence: EquivalencePolicy::Exact,
+            min_speedup: f64::NAN,
+            alpha: 0.05,
+            warmup: 0,
+            pairs: 3,
+            pin_core: None,
+            allow_dirty: false,
+        })
+        .expect_err("NaN min_speedup must be rejected");
+        assert!(nan_err.contains("invalid min_speedup"));
+
+        // Run #1 (snapshot) succeeds, Run #2 (first timed sample) crashes with exit 7 -> init_session must fail!
+        let crash_err = init_session(InitParams {
+            path: Some(base.to_string_lossy().to_string()),
+            bench_cmd: format!("{py} bench.py"),
+            test_cmd: None,
+            build_cmd: None,
+            profile_cmd: None,
+            metric: MetricTarget::Wall,
+            max_rss_regression: None,
+            max_wall_regression: None,
+            output_files: Vec::new(),
+            lock_files: Vec::new(),
+            auto_lock_tests: false,
+            equivalence: EquivalencePolicy::Exact,
+            min_speedup: 1.03,
+            alpha: 0.05,
+            warmup: 0,
+            pairs: 3,
+            pin_core: None,
+            allow_dirty: false,
+        })
+        .expect_err("intermittent crash during init timing samples must fail");
+        assert!(
+            crash_err.contains("timing sample") && crash_err.contains("exit 7"),
+            "unexpected error: {crash_err}"
+        );
+
+        // Now switch bench.py to always succeed for init, then crash during evaluate_session timed pair.
+        let _ = fs::remove_file(&counter_path);
+        fs::write(base.join("bench.py"), "print('ok')\n").expect("write stable bench");
+        run_git(&["add", "bench.py"]);
+        run_git(&["commit", "-m", "stable bench"]);
+
+        init_session(InitParams {
+            path: Some(base.to_string_lossy().to_string()),
+            bench_cmd: format!("{py} bench.py"),
+            test_cmd: None,
+            build_cmd: None,
+            profile_cmd: None,
+            metric: MetricTarget::Wall,
+            max_rss_regression: None,
+            max_wall_regression: None,
+            output_files: Vec::new(),
+            lock_files: Vec::new(),
+            auto_lock_tests: false,
+            equivalence: EquivalencePolicy::Exact,
+            min_speedup: 1.03,
+            alpha: 0.05,
+            warmup: 0,
+            pairs: 3,
+            pin_core: None,
+            allow_dirty: false,
+        })
+        .expect("clean init_session");
+
+        // Candidate succeeds on equivalence check (#1), then crashes on pair #1 (#2).
+        fs::write(base.join("bench.py"), &bench_script).expect("write flaky candidate");
+        let eval_err = evaluate_session(EvaluateParams {
+            path: Some(base.to_string_lossy().to_string()),
+            compare_against: Some("best".to_string()),
+            metric: None,
+            max_rss_regression: None,
+            max_wall_regression: None,
+            pairs: Some(3),
+            warmup: Some(0),
+            min_speedup: None,
+            alpha: None,
+        })
+        .expect_err("intermittent crash during evaluate timed pair must fail");
+        assert!(
+            eval_err.contains("candidate bench_cmd failed on pair") && eval_err.contains("exit 7"),
+            "unexpected evaluate error: {eval_err}"
+        );
+
+        let _ = fs::remove_file(&counter_path);
+        let _ = fs::remove_dir_all(&base);
     }
 }

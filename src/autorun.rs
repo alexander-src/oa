@@ -72,25 +72,53 @@ pub struct AutoRunReport {
     pub artifacts_dir: Option<String>,
 }
 
-fn build_agent_command(
+fn shell_single_quote_unix(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn powershell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn build_agent_command_for_os(
     agent: &str,
     custom_cmd: Option<&str>,
     prompt_file: &Path,
+    is_windows: bool,
 ) -> Result<String, String> {
     if let Some(cmd) = custom_cmd {
         return Ok(cmd.to_string());
     }
     let p = prompt_file.to_string_lossy();
-    match agent.to_ascii_lowercase().as_str() {
-        "claude" => Ok(format!("claude -p \"$(cat '{p}')\"")),
-        "codex" => Ok(format!("codex exec \"$(cat '{p}')\"")),
-        "gemini" => Ok(format!("gemini -p \"$(cat '{p}')\"")),
-        "opencode" => Ok(format!("opencode run \"$(cat '{p}')\"")),
-        "cmd" => Err("agent 'cmd' requires --agent-cmd <COMMAND>".to_string()),
-        other => Err(format!(
-            "unknown --agent '{other}': expected claude, codex, gemini, opencode, or cmd (with --agent-cmd)"
-        )),
+    let (bin, sub_args) = match agent.to_ascii_lowercase().as_str() {
+        "claude" => ("claude", "-p"),
+        "codex" => ("codex", "exec"),
+        "gemini" => ("gemini", "-p"),
+        "opencode" => ("opencode", "run"),
+        "cmd" => return Err("agent 'cmd' requires --agent-cmd <COMMAND>".to_string()),
+        other => {
+            return Err(format!(
+                "unknown --agent '{other}': expected claude, codex, gemini, opencode, or cmd (with --agent-cmd)"
+            ))
+        }
+    };
+    if is_windows {
+        let ps_path = powershell_single_quote(&p);
+        Ok(format!(
+            "powershell -NoProfile -Command \"& {bin} {sub_args} (Get-Content -Raw -LiteralPath {ps_path})\""
+        ))
+    } else {
+        let sh_path = shell_single_quote_unix(&p);
+        Ok(format!("{bin} {sub_args} \"$(cat {sh_path})\""))
     }
+}
+
+fn build_agent_command(
+    agent: &str,
+    custom_cmd: Option<&str>,
+    prompt_file: &Path,
+) -> Result<String, String> {
+    build_agent_command_for_os(agent, custom_cmd, prompt_file, cfg!(windows))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -369,6 +397,7 @@ pub fn run_autonomous_loop(params: AutoRunParams) -> Result<AutoRunReport, Strin
             break;
         }
 
+        let pre_agent_fp = git::working_tree_fingerprint(&root)?;
         let env_vars = vec![
             (
                 "OA_PROMPT_FILE".to_string(),
@@ -379,6 +408,45 @@ pub fn run_autonomous_loop(params: AutoRunParams) -> Result<AutoRunReport, Strin
         ];
         let agent_out = runner::run_command_with_env(&agent_shell, &root, None, false, &env_vars)?;
         let hypothesis = extract_hypothesis(&agent_out.stdout, iter);
+        let post_agent_fp = git::working_tree_fingerprint(&root)?;
+
+        if agent_out.exit_code != 0 && post_agent_fp == pre_agent_fp {
+            let err_snip: String = String::from_utf8_lossy(&agent_out.stderr)
+                .trim()
+                .chars()
+                .take(240)
+                .collect();
+            let reason = if err_snip.is_empty() {
+                format!(
+                    "agent command exited {} without modifying the working tree",
+                    agent_out.exit_code
+                )
+            } else {
+                format!(
+                    "agent command exited {} without modifying the working tree: {err_snip}",
+                    agent_out.exit_code
+                )
+            };
+            stale_count += 1;
+            iterations.push(AutoRunIteration {
+                iteration: iter,
+                prompt_file: prompt_file.to_string_lossy().to_string(),
+                hypothesis,
+                agent_exit_code: Some(agent_out.exit_code),
+                verdict: "AGENT_FAILED".to_string(),
+                action: "SKIPPED".to_string(),
+                reason,
+                speedup_vs_prev: None,
+                speedup_vs_baseline: None,
+                candidate_peak_rss_kb: prof.report.peak_rss_kb,
+            });
+            if stale_count >= max_stale {
+                stopped_reason =
+                    format!("plateau reached ({stale_count} consecutive non-kept iterations)");
+                break;
+            }
+            continue;
+        }
 
         let eval = evaluate_session(EvaluateParams {
             path: Some(root_str.clone()),
@@ -468,4 +536,142 @@ pub fn run_autonomous_loop(params: AutoRunParams) -> Result<AutoRunReport, Strin
         cumulative_gain: final_ledger.cumulative_speedup,
         artifacts_dir,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_agent_command_escapes_single_quotes_on_unix_and_windows() {
+        let unix_path = Path::new("/home/o'reilly/my repo/$tmp/.oa/iter_1_prompt.md");
+        let cmd =
+            build_agent_command_for_os("claude", None, unix_path, false).expect("unix claude cmd");
+        assert_eq!(
+            cmd,
+            "claude -p \"$(cat '/home/o'\\''reilly/my repo/$tmp/.oa/iter_1_prompt.md')\""
+        );
+
+        let codex =
+            build_agent_command_for_os("codex", None, unix_path, false).expect("unix codex cmd");
+        assert!(codex.starts_with("codex exec \"$(cat '"));
+        assert!(codex.contains("o'\\''reilly"));
+
+        let win_path = Path::new(r"C:\Users\O'Reilly\repo\.oa\iter_1_prompt.md");
+        let win_cmd =
+            build_agent_command_for_os("gemini", None, win_path, true).expect("windows gemini cmd");
+        assert_eq!(
+            win_cmd,
+            "powershell -NoProfile -Command \"& gemini -p (Get-Content -Raw -LiteralPath 'C:\\Users\\O''Reilly\\repo\\.oa\\iter_1_prompt.md')\""
+        );
+
+        let custom = build_agent_command_for_os("cmd", Some("./my_agent.sh"), unix_path, false)
+            .expect("custom cmd");
+        assert_eq!(custom, "./my_agent.sh");
+
+        assert!(build_agent_command_for_os("cmd", None, unix_path, false).is_err());
+        assert!(build_agent_command_for_os("unknown-agent", None, unix_path, false).is_err());
+    }
+
+    #[test]
+    fn extract_hypothesis_reads_last_valid_marker_and_truncates_utf8_safely() {
+        let out =
+            b"logs...\nHYPOTHESIS: first idea\nmore logs\nhypothesis:   hoist regex compile  \n";
+        assert_eq!(extract_hypothesis(out, 2), "hoist regex compile");
+
+        let empty_marker = b"HYPOTHESIS:   \n";
+        assert_eq!(
+            extract_hypothesis(empty_marker, 3),
+            "autonomous optimization iteration #3"
+        );
+
+        let long_utf8 = format!("HYPOTHESIS: {}\n", "λ".repeat(200));
+        let extracted = extract_hypothesis(long_utf8.as_bytes(), 1);
+        assert_eq!(extracted.chars().count(), 140);
+    }
+
+    #[test]
+    fn autorun_records_agent_failed_without_benchmarking_when_tree_unchanged() {
+        let seq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "oa_autorun_agent_fail_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create temp repo");
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.name", "OA Test"]);
+        run_git(&["config", "user.email", "oa-test@example.com"]);
+
+        let py = if cfg!(windows) { "python" } else { "python3" };
+        fs::write(root.join("bench.py"), "print(sum(range(1000)))\n").expect("write bench.py");
+        run_git(&["add", "bench.py"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let agent_script = std::env::temp_dir().join(format!(
+            "oa_autorun_fail_agent_{}_{}.py",
+            std::process::id(),
+            seq
+        ));
+        fs::write(
+            &agent_script,
+            "import sys\nsys.stderr.write('auth token expired\\n')\nsys.exit(42)\n",
+        )
+        .expect("write failing agent script");
+
+        let report = run_autonomous_loop(AutoRunParams {
+            path: Some(root.to_string_lossy().to_string()),
+            agent: "cmd".to_string(),
+            agent_cmd: Some(format!("{py} \"{}\"", agent_script.display())),
+            bench_cmd: Some(format!("{py} bench.py")),
+            test_cmd: None,
+            build_cmd: None,
+            profile_cmd: None,
+            metric: MetricTarget::Wall,
+            max_rss_regression: None,
+            max_wall_regression: None,
+            max_iters: 2,
+            max_stale: 1,
+            pairs: 3,
+            warmup: 0,
+            min_speedup: 1.03,
+            alpha: 0.05,
+            pin_core: None,
+            allow_dirty: false,
+            dry_run: false,
+            heap_track: false,
+        })
+        .expect("autorun completes cleanly on agent failure");
+
+        let _ = fs::remove_file(&agent_script);
+
+        assert_eq!(report.iterations.len(), 1);
+        assert_eq!(report.iterations[0].verdict, "AGENT_FAILED");
+        assert_eq!(report.iterations[0].action, "SKIPPED");
+        assert_eq!(report.iterations[0].agent_exit_code, Some(42));
+        assert!(report.iterations[0].reason.contains("auth token expired"));
+        assert_eq!(report.kept_count, 0);
+        assert_eq!(report.reverted_count, 0);
+        assert!(report.stopped_reason.contains("plateau reached"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

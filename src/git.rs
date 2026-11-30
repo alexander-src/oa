@@ -9,6 +9,7 @@ static INDEX_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn git_cmd(root: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
+        .args(["-c", "core.quotepath=false"])
         .args(args)
         .current_dir(root)
         .output()
@@ -166,7 +167,7 @@ pub fn snapshot_working_tree(
         .output();
 
     if let Ok(staged) = Command::new("git")
-        .args(["ls-files"])
+        .args(["-c", "core.quotepath=false", "ls-files"])
         .current_dir(root)
         .env("GIT_INDEX_FILE", &tmp_index)
         .output()
@@ -276,19 +277,92 @@ pub fn ensure_shadow_worktree(
     Ok(())
 }
 
+fn is_oa_path(rel: &str) -> bool {
+    rel == ".oa" || rel.starts_with(".oa/") || rel.starts_with(".oa\\")
+}
+
+fn join_git_rel(root: &Path, rel: &str) -> PathBuf {
+    rel.split('/')
+        .filter(|seg| !seg.is_empty())
+        .fold(root.to_path_buf(), |p, seg| p.join(seg))
+}
+
+fn prune_empty_parents(root: &Path, removed_file: &Path) {
+    let mut cur = removed_file.parent();
+    while let Some(dir) = cur {
+        if dir == root {
+            break;
+        }
+        if let Ok(rel) = dir.strip_prefix(root) {
+            if let Some(first) = rel.components().next() {
+                let name = first.as_os_str();
+                if name == ".oa" || name == ".git" {
+                    break;
+                }
+            }
+        } else {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
 /// Restores the main working tree (excluding `.oa/`) to match `target_ref`.
 pub fn restore_working_tree_to_ref(root: &Path, target_ref: &str) -> Result<(), String> {
     let sha = git_cmd(root, &["rev-parse", target_ref])?;
-    git_cmd(root, &["checkout", &sha, "--", "."])?;
 
     let target_files: std::collections::BTreeSet<String> =
         git_cmd(root, &["ls-tree", "-r", "--name-only", &sha])?
             .lines()
-            .map(str::trim)
+            .map(|l| l.trim_end_matches('\r'))
             .filter(|l| !l.is_empty())
             .map(str::to_string)
             .collect();
 
+    // Unstage and remove tracked/staged files absent from `target_ref` (for example,
+    // files deleted in `refs/oa/best` and recreated in a rejected experiment, or files
+    // newly staged via `git add`).
+    let indexed = git_cmd(root, &["ls-files"])?;
+    let extra_indexed: Vec<String> = indexed
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.is_empty() && !is_oa_path(l) && !target_files.contains(*l))
+        .map(str::to_string)
+        .collect();
+    for chunk in extra_indexed.chunks(200) {
+        let mut rm_cmd = Command::new("git");
+        rm_cmd
+            .args([
+                "-c",
+                "core.quotepath=false",
+                "rm",
+                "-f",
+                "--cached",
+                "--ignore-unmatch",
+                "--",
+            ])
+            .args(chunk)
+            .current_dir(root);
+        let out = rm_cmd
+            .output()
+            .map_err(|e| format!("failed to run git rm --cached during restore: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git rm --cached failed during restore: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        for rel in chunk {
+            let abs = join_git_rel(root, rel);
+            let _ = fs::remove_file(&abs);
+            prune_empty_parents(root, &abs);
+        }
+    }
+
+    // Remove untracked non-ignored files absent from `target_ref` and prune newly emptied dirs.
     let untracked = git_cmd(
         root,
         &[
@@ -300,10 +374,20 @@ pub fn restore_working_tree_to_ref(root: &Path, target_ref: &str) -> Result<(), 
             ":!.oa",
         ],
     )?;
-    for rel in untracked.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if !target_files.contains(rel) {
-            let _ = fs::remove_file(root.join(rel));
+    for rel in untracked
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.is_empty())
+    {
+        if !is_oa_path(rel) && !target_files.contains(rel) {
+            let abs = join_git_rel(root, rel);
+            let _ = fs::remove_file(&abs);
+            prune_empty_parents(root, &abs);
         }
+    }
+
+    if !target_files.is_empty() {
+        git_cmd(root, &["checkout", &sha, "--", "."])?;
     }
     Ok(())
 }
@@ -329,7 +413,7 @@ pub fn diff_stat_refs(root: &Path, from_ref: &str, to_ref: &str) -> String {
 
 pub fn diff_refs(root: &Path, from_ref: &str, to_ref: &str) -> Result<String, String> {
     let output = Command::new("git")
-        .args(["diff", from_ref, to_ref])
+        .args(["-c", "core.quotepath=false", "diff", from_ref, to_ref])
         .current_dir(root)
         .output()
         .map_err(|e| format!("failed to run git diff {from_ref} {to_ref}: {e}"))?;
@@ -406,4 +490,147 @@ pub fn ensure_oa_git_excluded(root: &Path) -> Result<(), String> {
     fs::write(&exclude_path, updated)
         .map_err(|e| format!("failed to update {}: {e}", exclude_path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempGitRepo {
+        path: PathBuf,
+    }
+
+    impl TempGitRepo {
+        fn new(label: &str) -> Self {
+            let seq = INDEX_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "oa_git_test_{label}_{}_{}",
+                std::process::id(),
+                seq
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp git repo");
+            let repo = Self { path };
+            repo.git(&["init"]);
+            repo.git(&["config", "user.name", "OA Test"]);
+            repo.git(&["config", "user.email", "oa-test@example.com"]);
+            repo.git(&["config", "core.autocrlf", "false"]);
+            repo
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            git_cmd(&self.path, args).expect("git command should succeed")
+        }
+
+        fn write(&self, rel: &str, content: &str) {
+            let p = join_git_rel(&self.path, rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).expect("create parent dirs");
+            }
+            fs::write(&p, content).expect("write file");
+        }
+    }
+
+    impl Drop for TempGitRepo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn restore_working_tree_handles_deleted_in_best_staged_nested_dirs_unicode_and_oa() {
+        let repo = TempGitRepo::new("restore_hardened");
+        repo.write("keep.txt", "v1\n");
+        repo.write("obsolete.txt", "remove me in best\n");
+        repo.write("данные/файл.txt", "unicode v1\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "initial"]);
+
+        ensure_oa_git_excluded(&repo.path).expect("exclude .oa");
+        repo.write(".oa/config.json", "{\"ok\":true}\n");
+        repo.write(".oa/sub/ledger.jsonl", "{\"id\":1}\n");
+
+        // Verify core.quotepath=false returns unescaped UTF-8 paths.
+        let tracked = list_tracked_files(&repo.path).expect("list tracked");
+        assert!(
+            tracked.iter().any(|f| f == "данные/файл.txt"),
+            "expected unescaped Unicode filename in {tracked:?}"
+        );
+
+        // Simulate a kept iteration that updates keep.txt + Unicode file and deletes obsolete.txt.
+        repo.write("keep.txt", "v2-best\n");
+        repo.write("данные/файл.txt", "unicode v2-best\n");
+        fs::remove_file(repo.path.join("obsolete.txt")).expect("delete obsolete.txt");
+        let best_sha = snapshot_working_tree(&repo.path, "HEAD", "refs/oa/best", "best snapshot")
+            .expect("snapshot best");
+        assert!(!best_sha.is_empty());
+
+        // Simulate a rejected experiment that:
+        // 1. Modifies keep.txt and Unicode file
+        // 2. Recreates obsolete.txt (deleted in refs/oa/best, still present in HEAD)
+        // 3. Creates and stages a brand-new file inside a nested directory
+        // 4. Creates nested untracked files (including a Unicode filename)
+        repo.write("keep.txt", "v3-broken\n");
+        repo.write("данные/файл.txt", "unicode v3-broken\n");
+        repo.write("obsolete.txt", "recreated by rejected experiment\n");
+        repo.write("staged_dir/sub/added.txt", "staged content\n");
+        repo.git(&["add", "staged_dir/sub/added.txt"]);
+        repo.write("scratch/deep/nested/temp.txt", "untracked content\n");
+        repo.write("данные/черновик/tmp.txt", "untracked unicode\n");
+
+        let changed_before = changed_files_vs_ref(&repo.path, "refs/oa/best").expect("changed");
+        assert!(changed_before
+            .iter()
+            .any(|f| f == "данные/черновик/tmp.txt"));
+        assert!(changed_before
+            .iter()
+            .any(|f| f == "staged_dir/sub/added.txt"));
+
+        // Roll back to refs/oa/best.
+        restore_working_tree_to_ref(&repo.path, "refs/oa/best").expect("restore to best");
+
+        // Kept contents are restored accurately (including Unicode file).
+        assert_eq!(
+            fs::read_to_string(repo.path.join("keep.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "v2-best\n"
+        );
+        assert_eq!(
+            fs::read_to_string(join_git_rel(&repo.path, "данные/файл.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "unicode v2-best\n"
+        );
+
+        // Deleted-in-best file is removed from both disk and index.
+        assert!(!repo.path.join("obsolete.txt").exists());
+
+        // Newly staged file is unstaged and deleted, and its empty parent dirs are pruned.
+        assert!(!join_git_rel(&repo.path, "staged_dir/sub/added.txt").exists());
+        assert!(!repo.path.join("staged_dir").exists());
+
+        // Nested untracked dirs are completely pruned.
+        assert!(!repo.path.join("scratch").exists());
+        assert!(!join_git_rel(&repo.path, "данные/черновик").exists());
+        // Sibling tracked Unicode file keeps its parent directory intact.
+        assert!(join_git_rel(&repo.path, "данные/файл.txt").is_file());
+
+        // No residual diff vs refs/oa/best.
+        let changed_after = changed_files_vs_ref(&repo.path, "refs/oa/best").expect("changed");
+        assert!(
+            changed_after.is_empty(),
+            "expected zero diff vs refs/oa/best, got {changed_after:?}"
+        );
+
+        // .oa/ state must remain completely untouched.
+        assert_eq!(
+            fs::read_to_string(repo.path.join(".oa").join("config.json")).unwrap(),
+            "{\"ok\":true}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.path.join(".oa").join("sub").join("ledger.jsonl")).unwrap(),
+            "{\"id\":1}\n"
+        );
+    }
 }
