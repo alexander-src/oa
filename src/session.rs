@@ -3313,11 +3313,15 @@ pub fn render_compare_csv(res: &CompareResult) -> String {
     let mut out = String::with_capacity(64 + res.pair_samples.len() * 48);
     let _ = writeln!(out, "pair,order,a_{unit},b_{unit},ratio");
     for s in &res.pair_samples {
-        let _ = writeln!(
-            out,
-            "{},{},{:.4},{:.4},{:.6}",
-            s.pair, s.order, s.value_a, s.value_b, s.ratio
-        );
+        let _ = write!(out, "{},", s.pair);
+        write_csv_field(&mut out, &s.order);
+        out.push(',');
+        write_csv_opt_f64(&mut out, Some(s.value_a), 4);
+        out.push(',');
+        write_csv_opt_f64(&mut out, Some(s.value_b), 4);
+        out.push(',');
+        write_csv_opt_f64(&mut out, Some(s.ratio), 6);
+        out.push('\n');
     }
     out
 }
@@ -4013,10 +4017,69 @@ pub fn render_matrix_csv(res: &CompareMatrixResult) -> String {
             }
             let _ = write!(out, "{ord}");
         }
-        for v in &s.values {
-            let _ = write!(out, ",{v:.4}");
+        for &v in &s.values {
+            out.push(',');
+            write_csv_opt_f64(&mut out, Some(v), 4);
         }
         out.push('\n');
+    }
+    out
+}
+
+/// Formats ranked per-candidate matrix statistics as strict RFC 4180 CSV (`oa compare --matrix --format csv`).
+pub fn render_matrix_summary_csv(res: &CompareMatrixResult) -> String {
+    let mut ordered: Vec<&MatrixCandidateResult> = res.candidates.iter().collect();
+    ordered.sort_by_key(|c| (c.rank, c.index));
+
+    let mut out = String::with_capacity(256 + ordered.len() * 180);
+    out.push_str(
+        "rank,label,command,median_ms,p95_ms,iqr_ms,cv_pct,peak_rss_kib,speedup_vs_baseline,ci95_low,ci95_high,mann_whitney_p,verdict,rss_delta_pct,outputs_identical\n",
+    );
+    for c in ordered {
+        let cmd = res.bench_cmd.as_deref().unwrap_or(&c.label);
+        let median_ms = if res.metric == MetricTarget::Rss {
+            c.median_wall_ms
+        } else {
+            c.summary.median_ms
+        };
+        let verdict = if c.is_baseline {
+            "BASELINE"
+        } else {
+            match c.verdict {
+                stats::BenchVerdict::Faster => "FASTER",
+                stats::BenchVerdict::Slower => "SLOWER",
+                stats::BenchVerdict::Noise => "NOISE",
+            }
+        };
+        let _ = write!(out, "{},", c.rank);
+        write_csv_field(&mut out, &c.label);
+        out.push(',');
+        write_csv_field(&mut out, cmd);
+        out.push(',');
+        write_csv_opt_f64(&mut out, Some(median_ms), 4);
+        out.push(',');
+        write_csv_opt_f64(&mut out, Some(c.summary.p95_ms), 4);
+        out.push(',');
+        write_csv_opt_f64(&mut out, Some(c.summary.iqr_ms), 4);
+        out.push(',');
+        write_csv_opt_f64(&mut out, Some(c.summary.cv_pct), 2);
+        out.push(',');
+        if let Some(kb) = c.peak_rss_kb {
+            let _ = write!(out, "{kb}");
+        }
+        out.push(',');
+        write_csv_opt_f64(&mut out, Some(c.speedup_vs_baseline), 4);
+        out.push(',');
+        write_csv_opt_f64(&mut out, Some(c.ci95_low), 4);
+        out.push(',');
+        write_csv_opt_f64(&mut out, Some(c.ci95_high), 4);
+        out.push(',');
+        write_csv_opt_f64(&mut out, Some(c.mann_whitney_p), 6);
+        out.push(',');
+        write_csv_field(&mut out, verdict);
+        out.push(',');
+        write_csv_opt_f64(&mut out, c.rss_delta_pct, 2);
+        let _ = writeln!(out, ",{}", c.matches_baseline_output);
     }
     out
 }
@@ -4981,6 +5044,15 @@ mod tests {
         assert!(lines[1].starts_with("1,0-1-2,"));
         assert!(lines[2].starts_with("2,1-2-0,"));
         assert!(lines[3].starts_with("3,2-0-1,"));
+
+        let summary_csv = render_matrix_summary_csv(&res);
+        assert!(summary_csv.starts_with(
+            "rank,label,command,median_ms,p95_ms,iqr_ms,cv_pct,peak_rss_kib,speedup_vs_baseline,ci95_low,ci95_high,mann_whitney_p,verdict,rss_delta_pct,outputs_identical\n"
+        ));
+        assert!(summary_csv.contains("FASTER"));
+        assert!(summary_csv.contains("BASELINE"));
+        assert!(summary_csv.contains("SLOWER"));
+        assert!(!summary_csv.contains(",NaN,") && !summary_csv.contains(",inf,"));
     }
 
     #[test]

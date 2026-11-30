@@ -908,6 +908,40 @@ fn mcp_matrix_bisect_trend_and_snapshots() {
     assert_eq!(matrix_json["rounds"], 3);
     assert_eq!(matrix_json["candidates"].as_array().unwrap().len(), 3);
 
+    // 1b. Live oa_compare_matrix returning ranked RFC 4180 CSV
+    let matrix_csv_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_compare_matrix",
+                "arguments": {
+                    "candidates": [
+                        format!("{py} -c \"print(42)\""),
+                        format!("{py} -c \"print(40 + 2)\"")
+                    ],
+                    "pairs": 3,
+                    "warmup": 0,
+                    "check_output": true,
+                    "format": "csv"
+                }
+            }
+        }),
+    );
+    assert_eq!(matrix_csv_resp["result"]["isError"], false);
+    let matrix_csv_txt = matrix_csv_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        matrix_csv_txt.starts_with(
+            "rank,label,command,median_ms,p95_ms,iqr_ms,cv_pct,peak_rss_kib,speedup_vs_baseline,ci95_low,ci95_high,mann_whitney_p,verdict,rss_delta_pct,outputs_identical\n"
+        ) && matrix_csv_txt.contains("BASELINE"),
+        "unexpected oa_compare_matrix csv: {matrix_csv_txt}"
+    );
+
     // 2. Live oa_compare single-command save_snapshot x2 + baseline_snapshot comparison
     let snap1 = dir.join("snap1.json");
     let snap2 = dir.join("snap2.json");
@@ -1245,6 +1279,30 @@ fn mcp_matrix_bisect_trend_and_snapshots() {
         "unexpected oa_suite csv output: {suite_csv_txt}"
     );
 
+    let suite_sum = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 780,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_suite",
+                "arguments": {
+                    "config": suite_cfg.to_string_lossy(),
+                    "dry_run": true,
+                    "summary": true
+                }
+            }
+        }),
+    );
+    assert_eq!(suite_sum["result"]["isError"], false);
+    let suite_sum_json: Value =
+        serde_json::from_str(suite_sum["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(suite_sum_json["passed"], true);
+    assert_eq!(suite_sum_json["skipped_count"], 1);
+    assert_eq!(suite_sum_json["failed_total"], 0);
+
     // 4d. Live oa_snapshot_diff via MCP (JSON + JUnit + SARIF + CSV)
     let diff_base = dir.join("diff_base.json");
     let diff_cand = dir.join("diff_cand.json");
@@ -1343,6 +1401,12 @@ fn mcp_matrix_bisect_trend_and_snapshots() {
             "oa_compare_matrix",
             json!({ "candidates": ["echo only_one"] }),
             "at least 2",
+        ),
+        (
+            801,
+            "oa_compare_matrix",
+            json!({ "candidates": ["echo a", "echo b"], "format": "xml" }),
+            "invalid format",
         ),
         (
             9,
