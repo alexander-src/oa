@@ -41,16 +41,17 @@ use oa::session::{
 use oa::setup;
 use oa::stats::BenchVerdict;
 use oa::suite::{
-    init_suite_config, render_suite_markdown, render_suite_sarif, render_suite_text, run_suite,
-    SuiteFormat, SuiteRunParams,
+    init_suite_config, render_suite_csv, render_suite_markdown, render_suite_sarif,
+    render_suite_text, run_suite, SuiteFormat, SuiteRunParams,
 };
 use oa::svg::{
     render_compare_svg, render_heap_diff_svg, render_matrix_svg, render_profile_diff_svg, SvgTheme,
 };
 use oa::trend::{
-    capture_snapshot, compare_against_snapshot, render_trend_csv, render_trend_markdown,
-    render_trend_sarif, render_trend_text, run_trend, save_snapshot, CaptureSnapshotParams,
-    CompareSnapshotParams, TrendFormat, TrendParams, TrendSort,
+    capture_snapshot, compare_against_snapshot, diff_snapshots, render_snapshot_diff_text,
+    render_trend_csv, render_trend_markdown, render_trend_sarif, render_trend_text, run_trend,
+    save_snapshot, CaptureSnapshotParams, CompareSnapshotParams, SnapshotDiffFormat,
+    SnapshotDiffParams, TrendFormat, TrendParams, TrendSort,
 };
 
 const HELP: &str = "\
@@ -74,9 +75,10 @@ COMMANDS:
   report      Generate a PR-ready Markdown, JSON, HTML, CSV, SARIF 2.1.0, JUnit XML, or SVG report
   diff        Export the clean unified patch between refs/oa/baseline and refs/oa/best
   clean       Remove .oa/ shadow worktrees and session state (preserves working tree edits)
-  compare     Standalone interleaved A/B, snapshot, or multi-candidate matrix comparison
-  suite       Run a declarative multi-benchmark suite and budgets from oa.toml
-  trend       Analyze longitudinal performance and RSS trends across saved benchmark snapshots
+  compare       Standalone interleaved A/B, snapshot, or multi-candidate matrix comparison
+  snapshot-diff Offline statistical diff of two saved benchmark JSON snapshots (no command execution)
+  suite         Run a declarative multi-benchmark suite and budgets from oa.toml
+  trend         Analyze longitudinal performance and RSS trends across saved benchmark snapshots
   bisect      Statistically bisect a git commit range to pinpoint the first regressing commit
   demo        Run a 4-second self-contained live demo (Cheat Guard, Equivalence Gate, verified speedup)
   doctor      Inspect local profilers (Python, Node, Go, perf, sample), RSS, and agent configs
@@ -135,8 +137,11 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
         "compare" => println!(
             "USAGE:\n  oa compare <CMD_A> <CMD_B> [CMD_C ...] [OPTIONS]\n  oa compare --matrix <CMD_1> <CMD_2> [CMD_3 ...] [OPTIONS]\n  oa compare --git <REV_A>[..<REV_B>] --bench <CMD> [OPTIONS]\n  oa compare --git-refs <R1,R2,R3,...> --bench <CMD> [OPTIONS]\n  oa compare --save-snapshot <FILE> [OPTIONS] -- <CMD>\n  oa compare --baseline-snapshot <FILE> [OPTIONS] -- <CMD>\n\nOPTIONS:\n  --matrix                     Force balanced multi-candidate round-robin matrix mode (auto-enabled for 3+ commands or --git-refs)\n  --git <REV[..REV2]>          Compare git revision vs working tree (or REV1..REV2 in detached worktrees)\n  --git-refs <R1,R2,...>       Compare 2+ comma-separated git revisions in a balanced round-robin matrix\n  --save-snapshot <FILE>       Save baseline (or single-command) benchmark distribution as portable JSON\n  --baseline-snapshot <FILE>   Compare candidate command against a saved baseline JSON snapshot\n  --label <TEXT>               Label recorded in saved snapshot or candidate output\n  --bench <CMD>                Benchmark command to run in each revision or snapshot mode\n  --build <CMD>                Optional build command run once per worktree before timing\n  --copy <PATH>                Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>              Set environment variable for build and benchmark runs (repeatable)\n  --metric <wall|rss|pareto>   Metric to compare: wall (ms, default), rss (peak KiB), or pareto\n  --max-rss-regression <R>     Reject if peak RSS exceeds R x reference\n  --max-wall-regression <R>    Reject if wall time exceeds R x reference\n  --pairs <N>                  Interleaved A/B pairs, snapshot runs, or matrix rounds (default 10)\n  --warmup <N>                 Warmup runs/pairs/rounds (default 2)\n  --min-speedup <RATIO>        Minimum 95% CI lower bound (default 1.03)\n  --alpha <P>                  Mann-Whitney U alpha (default 0.01)\n  --pin-core <ID>              Pin runs to Linux CPU core via taskset\n  --check-output               Fail if stdout SHA-256 differs from baseline or stored snapshot hash\n  --heap-track                 Linux: capture native peak-live heap diff across A and B\n  --fail-on-regression         Exit non-zero (code 2) if verdict is Slower\n  --format <FMT>               Primary output format: text (default), json, md, sarif, or junit\n  -o, --out <FILE>             Write primary formatted output to FILE instead of stdout\n  --markdown                   Emit a paste-ready GitHub Markdown comparison table\n  --no-footer                  Omit the one-line attribution footer from --markdown output\n  --svg <FILE>                 Write a dark/light SVG comparison chart to FILE\n  --diff-svg <FILE>            Write a diverging peak-live heap diff SVG to FILE (requires --heap-track)\n  --html <FILE>                Write a self-contained dark/light HTML report to FILE\n  --theme <dark|light>         Color theme for --svg / --diff-svg / --html (default dark)\n  --csv <FILE>                 Write raw samples as CSV to FILE\n  --sarif <FILE>               Write SARIF 2.1.0 regression/equivalence report to FILE\n  --junit <FILE>               Write JUnit XML regression/equivalence report to FILE\n  --path <DIR>                 Working directory or git repository path\n  --json                       Emit raw JSON output"
         ),
+        "snapshot-diff" => println!(
+            "USAGE:\n  oa snapshot-diff <BASE_SNAPSHOT> <CAND_SNAPSHOT> [OPTIONS]\n  oa snapshot-diff --baseline <BASE.json> --candidate <CAND.json> [OPTIONS]\n\nStatistically compares two saved oa benchmark JSON snapshots offline without executing commands.\nExits 0 by default, or 2 when --fail-on-regression is set and the candidate regresses.\n\nOPTIONS:\n  --baseline <FILE>                                     Baseline snapshot JSON path (alternative to 1st positional arg)\n  --candidate <FILE>                                    Candidate snapshot JSON path (alternative to 2nd positional arg)\n  --metric <wall|rss|pareto>                            Metric to compare: wall (ms, default), rss (peak KiB), or pareto\n  --min-speedup <RATIO>                                 Minimum 95% CI lower-bound ratio (default 1.03)\n  --min-effect-pct <PCT>                                Minimum effect size in percent (converts to min-speedup 1 + PCT/100)\n  --max-regression-pct <PCT>                            Fail wall guardrail if candidate median regresses more than PCT percent\n  --max-wall-regression <RATIO>                         Fail wall guardrail if candidate wall exceeds RATIO x baseline (e.g. 1.05)\n  --max-rss-pct <PCT>                                   Fail RSS guardrail if peak RSS regresses more than PCT percent\n  --max-rss-regression <RATIO>                          Fail RSS guardrail if peak RSS exceeds RATIO x baseline (e.g. 1.05)\n  --alpha <P>                                           Mann-Whitney U two-sided alpha threshold (default 0.01)\n  --check-output                                        Fail if baseline and candidate stdout SHA-256 hashes differ\n  --fail-on-regression                                  Exit non-zero (code 2) if verdict is Slower\n  --format <text|json|md|html|junit|sarif|csv|svg>      Primary output format (default text; md/markdown accepted)\n  --html <FILE>                                         Also write a self-contained dark/light HTML report to FILE\n  --junit <FILE>                                        Also write a JUnit XML report to FILE\n  --sarif <FILE>                                        Also write a SARIF 2.1.0 report to FILE\n  --csv <FILE>                                          Also write raw snapshot samples as CSV to FILE\n  --svg <FILE>                                          Also write a dark/light SVG comparison chart to FILE\n  --theme <auto|dark|light>                             Color theme for HTML/SVG output (default dark; auto -> dark)\n  --no-footer                                           Omit the one-line attribution footer from Markdown output\n  -o, --out <FILE>                                      Write primary formatted output to FILE instead of stdout\n  --json                                                Shorthand for --format json"
+        ),
         "suite" => println!(
-            "USAGE:\n  oa suite [CONFIG] [OPTIONS]\n  oa suite --init [PATH] [--force]\n\nRuns a declarative multi-benchmark suite defined in CONFIG (defaults to oa.toml).\nExits 0 when all gates pass or 2 when any benchmark fails regression, budget, or output-equivalence checks.\n\nOPTIONS:\n  --init                                    Write a documented starter oa.toml (refuses to overwrite without --force)\n  --force                                   Overwrite an existing config file when used with --init\n  --config <FILE>                           Path to oa.toml suite config (alternative to positional CONFIG)\n  --filter <NAME_OR_GLOB>                   Run only benchmarks matching name or glob (repeatable)\n  --tag <TAG>                               Run only benchmarks with TAG (repeatable)\n  --dry-run                                 Validate oa.toml and print execution plan without running commands\n  --fail-fast                               Stop after the first failing benchmark\n  --save-snapshots <DIR>                    Save each candidate snapshot to <DIR>/<name>.json for oa trend\n  --format <text|json|md|html|sarif|junit>  Output format (default text; md/markdown accepted)\n  --html <FILE>                             Also write a self-contained dark/light HTML dashboard to FILE\n  --sarif <FILE>                            Also write a SARIF 2.1.0 report to FILE\n  --junit <FILE>                            Also write a JUnit XML report to FILE\n  --theme <dark|light>                      Color theme for HTML output (default dark)\n  -o, --out <FILE>                          Write suite report to FILE instead of stdout\n  --json                                    Shorthand for --format json"
+            "USAGE:\n  oa suite [CONFIG] [OPTIONS]\n  oa suite --init [PATH] [--force]\n\nRuns a declarative multi-benchmark suite defined in CONFIG (defaults to oa.toml).\nExits 0 when all gates pass or 2 when any benchmark fails regression, budget, or output-equivalence checks.\n\nOPTIONS:\n  --init                                        Write a documented starter oa.toml (refuses to overwrite without --force)\n  --force                                       Overwrite an existing config file when used with --init\n  --config <FILE>                               Path to oa.toml suite config (alternative to positional CONFIG)\n  --filter <NAME_OR_GLOB>                       Run only benchmarks matching name or glob (repeatable)\n  --tag <TAG>                                   Run only benchmarks with TAG (repeatable)\n  --dry-run                                     Validate oa.toml and print execution plan without running commands\n  --fail-fast                                   Stop after the first failing benchmark\n  --save-snapshots <DIR>                        Save each candidate snapshot to <DIR>/<name>.json for oa trend\n  --format <text|json|md|csv|html|sarif|junit>  Output format (default text; md/markdown accepted)\n  --csv <FILE>                                  Also write RFC 4180 CSV report to FILE\n  --html <FILE>                                 Also write a self-contained dark/light HTML dashboard to FILE\n  --sarif <FILE>                                Also write a SARIF 2.1.0 report to FILE\n  --junit <FILE>                                Also write a JUnit XML report to FILE\n  --theme <auto|dark|light>                     Color theme for HTML output (default dark)\n  -o, --out <FILE>                              Write suite report to FILE instead of stdout\n  --json                                        Shorthand for --format json"
         ),
         "trend" => println!(
             "USAGE:\n  oa trend <SNAPSHOT_OR_DIR...> [OPTIONS]\n\nOPTIONS:\n  --sort <time|name|none>                       Snapshot ordering: time (default), name, or none (CLI order)\n  --metric <wall|rss|pareto>                    Metric tracked for regressions: wall (default), rss, or pareto\n  --threshold <PCT>                             Regression threshold in percent (default 5.0)\n  --alpha <P>                                   Mann-Whitney U two-sided alpha threshold (default 0.05)\n  --fail-on-regression                          Exit non-zero (code 2) if any snapshot regresses past threshold\n  --format <text|json|md|csv|html|sarif|junit>  Output format (default text; md/markdown accepted)\n  --csv <FILE>                                  Also write RFC 4180 CSV report to FILE\n  --html <FILE>                                 Also write a self-contained dark/light HTML report to FILE\n  --sarif <FILE>                                Also write a SARIF 2.1.0 report to FILE\n  --junit <FILE>                                Also write a JUnit XML report to FILE\n  --theme <dark|light>                          Color theme for HTML output (default dark)\n  -o, --out <FILE>                              Write trend report to FILE instead of stdout\n  --json                                        Shorthand for --format json"
@@ -160,7 +165,7 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
             "USAGE:\n  oa man [-o|--out <FILE>]\n\nGenerates a groff-clean Unix man(1) roff manual page for oa and writes it to stdout or FILE."
         ),
         "mcp" => println!(
-            "USAGE:\n  oa mcp\n\nRuns the stdio JSON-RPC 2.0 MCP server (exposes 19 tools: oa_init, oa_profile, oa_evaluate, oa_checkpoint, oa_ledger, oa_report, oa_status, oa_compare, oa_compare_matrix, oa_bisect, oa_trend, oa_profile_diff, oa_suite, oa_verify, oa_diff, oa_discover, oa_benchgen, oa_doctor, oa_clean)."
+            "USAGE:\n  oa mcp\n\nRuns the stdio JSON-RPC 2.0 MCP server (exposes 20 tools: oa_init, oa_profile, oa_evaluate, oa_checkpoint, oa_ledger, oa_report, oa_status, oa_compare, oa_compare_matrix, oa_bisect, oa_trend, oa_snapshot_diff, oa_profile_diff, oa_suite, oa_verify, oa_diff, oa_discover, oa_benchgen, oa_doctor, oa_clean)."
         ),
         _ => return false,
     }
@@ -244,6 +249,18 @@ fn write_output_file(file: &str, body: &str, label: &str) -> Result<(), String> 
         }
     }
     fs::write(file, body).map_err(|e| format!("failed to write {label} to '{file}': {e}"))
+}
+
+fn parse_non_negative_pct(flag: &str, raw: &str) -> Result<f64, String> {
+    let v: f64 = raw
+        .parse()
+        .map_err(|_| format!("invalid {flag} value '{raw}'"))?;
+    if !v.is_finite() || v < 0.0 {
+        return Err(format!(
+            "invalid {flag} value '{raw}': must be a finite number >= 0"
+        ));
+    }
+    Ok(v)
 }
 
 fn shell_join_tokens(tokens: &[String]) -> String {
@@ -2379,6 +2396,289 @@ fn run_cli() -> Result<ExitCode, String> {
                 Ok(ExitCode::SUCCESS)
             }
         }
+        "snapshot-diff" => {
+            let mut baseline_flag: Option<String> = None;
+            let mut candidate_flag: Option<String> = None;
+            let mut positional: Vec<String> = Vec::new();
+            let mut metric = MetricTarget::Wall;
+            let mut min_speedup_flag: Option<f64> = None;
+            let mut min_effect_pct_flag: Option<f64> = None;
+            let mut max_regression_pct_flag: Option<f64> = None;
+            let mut max_wall_regression_flag: Option<f64> = None;
+            let mut max_rss_pct_flag: Option<f64> = None;
+            let mut max_rss_regression_flag: Option<f64> = None;
+            let mut alpha = 0.01f64;
+            let mut check_output = false;
+            let mut fail_on_regression = false;
+            let mut format = SnapshotDiffFormat::Text;
+            let mut theme = SvgTheme::Dark;
+            let mut no_footer = false;
+            let mut out_path: Option<String> = None;
+            let mut html_out_path: Option<String> = None;
+            let mut junit_out_path: Option<String> = None;
+            let mut sarif_out_path: Option<String> = None;
+            let mut csv_out_path: Option<String> = None;
+            let mut svg_out_path: Option<String> = None;
+
+            let mut i = 0;
+            let mut after_dd = false;
+            while i < rest.len() {
+                if after_dd {
+                    positional.push(rest[i].clone());
+                    i += 1;
+                    continue;
+                }
+                if rest[i] == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                let (flag, inline) = split_flag_arg(&rest[i]);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "--baseline" | "--base" => {
+                        baseline_flag = Some(take_val(rest, &mut i, inline, flag)?);
+                    }
+                    "--candidate" | "--cand" => {
+                        candidate_flag = Some(take_val(rest, &mut i, inline, flag)?);
+                    }
+                    "--metric" => {
+                        let v = take_val(rest, &mut i, inline, "--metric")?;
+                        metric = MetricTarget::parse_str(&v)?;
+                    }
+                    "--min-speedup" => {
+                        let v = take_val(rest, &mut i, inline, "--min-speedup")?;
+                        let parsed: f64 = v
+                            .parse()
+                            .map_err(|_| format!("invalid --min-speedup value '{v}'"))?;
+                        min_speedup_flag = Some(parsed);
+                    }
+                    "--min-effect-pct" => {
+                        let v = take_val(rest, &mut i, inline, "--min-effect-pct")?;
+                        min_effect_pct_flag = Some(parse_non_negative_pct("--min-effect-pct", &v)?);
+                    }
+                    "--max-regression-pct" => {
+                        let v = take_val(rest, &mut i, inline, "--max-regression-pct")?;
+                        max_regression_pct_flag =
+                            Some(parse_non_negative_pct("--max-regression-pct", &v)?);
+                    }
+                    "--max-wall-regression" => {
+                        let v = take_val(rest, &mut i, inline, "--max-wall-regression")?;
+                        let parsed: f64 = v
+                            .parse()
+                            .map_err(|_| format!("invalid --max-wall-regression value '{v}'"))?;
+                        max_wall_regression_flag = Some(parsed);
+                    }
+                    "--max-rss-pct" => {
+                        let v = take_val(rest, &mut i, inline, "--max-rss-pct")?;
+                        max_rss_pct_flag = Some(parse_non_negative_pct("--max-rss-pct", &v)?);
+                    }
+                    "--max-rss-regression" => {
+                        let v = take_val(rest, &mut i, inline, "--max-rss-regression")?;
+                        let parsed: f64 = v
+                            .parse()
+                            .map_err(|_| format!("invalid --max-rss-regression value '{v}'"))?;
+                        max_rss_regression_flag = Some(parsed);
+                    }
+                    "--alpha" => {
+                        let v = take_val(rest, &mut i, inline, "--alpha")?;
+                        alpha = v
+                            .parse()
+                            .map_err(|_| format!("invalid --alpha value '{v}'"))?;
+                    }
+                    "--check-output" => {
+                        reject_bool_value(flag, inline)?;
+                        check_output = true;
+                    }
+                    "--fail-on-regression" => {
+                        reject_bool_value(flag, inline)?;
+                        fail_on_regression = true;
+                    }
+                    "--format" => {
+                        let v = take_val(rest, &mut i, inline, "--format")?;
+                        format = SnapshotDiffFormat::parse_str(&v)?;
+                    }
+                    "--html" => {
+                        html_out_path = Some(take_val(rest, &mut i, inline, "--html")?);
+                    }
+                    "--junit" => {
+                        junit_out_path = Some(take_val(rest, &mut i, inline, "--junit")?);
+                    }
+                    "--sarif" => {
+                        sarif_out_path = Some(take_val(rest, &mut i, inline, "--sarif")?);
+                    }
+                    "--csv" => {
+                        csv_out_path = Some(take_val(rest, &mut i, inline, "--csv")?);
+                    }
+                    "--svg" => {
+                        svg_out_path = Some(take_val(rest, &mut i, inline, "--svg")?);
+                    }
+                    "--theme" => {
+                        let v = take_val(rest, &mut i, inline, "--theme")?;
+                        theme = SvgTheme::parse_str(&v)?;
+                    }
+                    "--no-footer" => {
+                        reject_bool_value(flag, inline)?;
+                        no_footer = true;
+                    }
+                    "-o" | "--out" => {
+                        out_path = Some(take_val(rest, &mut i, inline, flag)?);
+                    }
+                    "--json" => {
+                        reject_bool_value(flag, inline)?;
+                        format = SnapshotDiffFormat::Json;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown option '{}' for snapshot-diff", rest[i]));
+                    }
+                    _ => positional.push(rest[i].clone()),
+                }
+                i += 1;
+            }
+
+            if min_speedup_flag.is_some() && min_effect_pct_flag.is_some() {
+                return Err("cannot combine --min-speedup and --min-effect-pct".to_string());
+            }
+            if max_wall_regression_flag.is_some() && max_regression_pct_flag.is_some() {
+                return Err(
+                    "cannot combine --max-wall-regression and --max-regression-pct".to_string(),
+                );
+            }
+            if max_rss_regression_flag.is_some() && max_rss_pct_flag.is_some() {
+                return Err("cannot combine --max-rss-regression and --max-rss-pct".to_string());
+            }
+
+            let mut pos_iter = positional.into_iter();
+            let baseline_snapshot = match baseline_flag {
+                Some(p) => p,
+                None => pos_iter.next().ok_or_else(|| {
+                    "snapshot-diff requires <BASE_SNAPSHOT> <CAND_SNAPSHOT> (or --baseline <FILE> --candidate <FILE>)"
+                        .to_string()
+                })?,
+            };
+            let candidate_snapshot = match candidate_flag {
+                Some(p) => p,
+                None => pos_iter.next().ok_or_else(|| {
+                    "snapshot-diff requires <BASE_SNAPSHOT> <CAND_SNAPSHOT> (or --baseline <FILE> --candidate <FILE>)"
+                        .to_string()
+                })?,
+            };
+            if let Some(extra) = pos_iter.next() {
+                return Err(format!(
+                    "unexpected extra positional argument '{extra}' for snapshot-diff"
+                ));
+            }
+
+            let min_speedup = match (min_speedup_flag, min_effect_pct_flag) {
+                (Some(r), _) => r,
+                (None, Some(pct)) => 1.0 + pct / 100.0,
+                (None, None) => 1.03,
+            };
+            let max_wall_regression = match (max_wall_regression_flag, max_regression_pct_flag) {
+                (Some(r), _) => Some(r),
+                (None, Some(pct)) => Some(1.0 + pct / 100.0),
+                (None, None) => None,
+            };
+            let max_rss_regression = match (max_rss_regression_flag, max_rss_pct_flag) {
+                (Some(r), _) => Some(r),
+                (None, Some(pct)) => Some(1.0 + pct / 100.0),
+                (None, None) => None,
+            };
+
+            let res = diff_snapshots(SnapshotDiffParams {
+                baseline_snapshot,
+                candidate_snapshot,
+                metric,
+                max_rss_regression,
+                max_wall_regression,
+                min_speedup,
+                alpha,
+                check_output,
+            })?;
+
+            if let Some(ref file) = svg_out_path {
+                write_output_file(
+                    file,
+                    &render_compare_svg(&res, theme),
+                    "snapshot-diff SVG chart",
+                )?;
+            }
+            if let Some(ref file) = html_out_path {
+                write_output_file(
+                    file,
+                    &render_compare_html(&res, theme),
+                    "snapshot-diff HTML report",
+                )?;
+            }
+            if let Some(ref file) = csv_out_path {
+                write_output_file(file, &render_compare_csv(&res), "snapshot-diff CSV samples")?;
+            }
+            if let Some(ref file) = sarif_out_path {
+                write_output_file(
+                    file,
+                    &render_compare_sarif(&res),
+                    "snapshot-diff SARIF report",
+                )?;
+            }
+            if let Some(ref file) = junit_out_path {
+                write_output_file(
+                    file,
+                    &render_compare_junit(&res),
+                    "snapshot-diff JUnit XML report",
+                )?;
+            }
+
+            let rendered = match format {
+                SnapshotDiffFormat::Text => {
+                    let mut txt = render_snapshot_diff_text(&res);
+                    if let Some(ref file) = svg_out_path {
+                        txt.push_str(&format!("SVG     : {file}\n"));
+                    }
+                    if let Some(ref file) = html_out_path {
+                        txt.push_str(&format!("HTML    : {file}\n"));
+                    }
+                    if let Some(ref file) = csv_out_path {
+                        txt.push_str(&format!("CSV     : {file}\n"));
+                    }
+                    if let Some(ref file) = sarif_out_path {
+                        txt.push_str(&format!("SARIF   : {file}\n"));
+                    }
+                    if let Some(ref file) = junit_out_path {
+                        txt.push_str(&format!("JUnit   : {file}\n"));
+                    }
+                    txt
+                }
+                SnapshotDiffFormat::Json => format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                ),
+                SnapshotDiffFormat::Markdown => {
+                    render_compare_markdown_with_footer(&res, !no_footer)
+                }
+                SnapshotDiffFormat::Html => render_compare_html(&res, theme),
+                SnapshotDiffFormat::Junit => render_compare_junit(&res),
+                SnapshotDiffFormat::Sarif => render_compare_sarif(&res),
+                SnapshotDiffFormat::Csv => render_compare_csv(&res),
+                SnapshotDiffFormat::Svg => render_compare_svg(&res, theme),
+            };
+
+            if let Some(ref file) = out_path {
+                write_output_file(file, &rendered, "snapshot-diff report")?;
+                println!("Wrote snapshot-diff report to {file}");
+            } else {
+                print!("{rendered}");
+            }
+
+            if fail_on_regression && res.verdict == BenchVerdict::Slower {
+                Ok(ExitCode::from(2))
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
+        }
         "suite" => {
             let mut config_path: Option<String> = None;
             let mut filters: Vec<String> = Vec::new();
@@ -2391,6 +2691,7 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut format = SuiteFormat::Text;
             let mut theme = SvgTheme::Dark;
             let mut out_path: Option<String> = None;
+            let mut csv_out_path: Option<String> = None;
             let mut html_out_path: Option<String> = None;
             let mut sarif_out_path: Option<String> = None;
             let mut junit_out_path: Option<String> = None;
@@ -2453,6 +2754,9 @@ fn run_cli() -> Result<ExitCode, String> {
                     "--format" => {
                         let v = take_val(rest, &mut i, inline, "--format")?;
                         format = SuiteFormat::parse_str(&v)?;
+                    }
+                    "--csv" => {
+                        csv_out_path = Some(take_val(rest, &mut i, inline, "--csv")?);
                     }
                     "--html" => {
                         html_out_path = Some(take_val(rest, &mut i, inline, "--html")?);
@@ -2535,6 +2839,9 @@ fn run_cli() -> Result<ExitCode, String> {
                     .map_err(|e| format!("failed to write suite report to '{file}': {e}"))
             };
 
+            if let Some(ref file) = csv_out_path {
+                write_suite_file(file, &render_suite_csv(&rep))?;
+            }
             if let Some(ref file) = html_out_path {
                 write_suite_file(file, &render_suite_html(&rep, theme))?;
             }
@@ -2552,6 +2859,7 @@ fn run_cli() -> Result<ExitCode, String> {
                     serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
                 ),
                 SuiteFormat::Markdown => render_suite_markdown(&rep),
+                SuiteFormat::Csv => render_suite_csv(&rep),
                 SuiteFormat::Html => render_suite_html(&rep, theme),
                 SuiteFormat::Sarif => render_suite_sarif(&rep),
                 SuiteFormat::Junit => render_suite_junit(&rep),

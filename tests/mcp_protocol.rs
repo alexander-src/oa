@@ -173,6 +173,7 @@ fn mcp_ndjson_roundtrip_and_tools() {
             "oa_compare_matrix",
             "oa_bisect",
             "oa_trend",
+            "oa_snapshot_diff",
             "oa_profile_diff",
             "oa_suite",
             "oa_verify",
@@ -183,7 +184,7 @@ fn mcp_ndjson_roundtrip_and_tools() {
             "oa_clean",
         ]
     );
-    assert_eq!(tools.len(), 19);
+    assert_eq!(tools.len(), 20);
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
         assert!(
@@ -755,6 +756,7 @@ fn cli_mcp_help_and_strict_format_validation() {
         "oa_compare_matrix",
         "oa_bisect",
         "oa_trend",
+        "oa_snapshot_diff",
         "oa_profile_diff",
         "oa_suite",
         "oa_verify",
@@ -1188,6 +1190,122 @@ fn mcp_matrix_bisect_trend_and_snapshots() {
     assert_eq!(suite_live_json["passed"], true);
     assert_eq!(suite_live_json["executed_benches"], 1);
 
+    let suite_csv = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 78,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_suite",
+                "arguments": {
+                    "config": suite_cfg.to_string_lossy(),
+                    "dry_run": true,
+                    "format": "csv"
+                }
+            }
+        }),
+    );
+    assert_eq!(suite_csv["result"]["isError"], false);
+    let suite_csv_txt = suite_csv["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        suite_csv_txt.starts_with("name,status,passed,metric,")
+            && suite_csv_txt.contains("mcp_smoke,SKIPPED,true,"),
+        "unexpected oa_suite csv output: {suite_csv_txt}"
+    );
+
+    // 4d. Live oa_snapshot_diff via MCP (JSON + JUnit + SARIF + CSV)
+    let diff_base = dir.join("diff_base.json");
+    let diff_cand = dir.join("diff_cand.json");
+    let write_diff_snap = |p: &std::path::Path, label: &str, wall: Vec<f64>, rss: Vec<u64>| {
+        let sum = oa::stats::summarize(&wall);
+        let rss_f64: Vec<f64> = rss.iter().map(|&v| v as f64).collect();
+        let rss_sum = oa::stats::summarize(&rss_f64);
+        fs::write(
+            p,
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 1,
+                "created_at": "2026-11-30T00:00:00Z",
+                "created_at_unix": 1796000000u64,
+                "label": label,
+                "command": "bench",
+                "host": { "os": "linux", "arch": "x86_64", "cpu_model": "CI", "logical_cpus": 4 },
+                "wall_ms": wall,
+                "peak_rss_kib": rss,
+                "wall_summary": sum,
+                "peak_rss_summary": rss_sum,
+                "peak_rss_median_kib": rss[0],
+                "stdout_sha256": "a".repeat(64)
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    write_diff_snap(
+        &diff_base,
+        "v1",
+        vec![20.0, 20.1, 19.9, 20.0, 20.2, 19.8, 20.0, 20.1],
+        vec![8000, 8010, 7990, 8000, 8005, 7995, 8000, 8000],
+    );
+    write_diff_snap(
+        &diff_cand,
+        "v2",
+        vec![30.0, 30.2, 29.8, 30.1, 29.9, 30.0, 30.1, 29.9],
+        vec![10000, 10010, 9990, 10000, 10005, 9995, 10000, 10000],
+    );
+    let sdiff_json_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 79,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_snapshot_diff",
+                "arguments": {
+                    "baseline": diff_base.to_string_lossy(),
+                    "candidate": diff_cand.to_string_lossy(),
+                    "max_regression_pct": 5.0,
+                    "check_output": true
+                }
+            }
+        }),
+    );
+    assert_eq!(sdiff_json_resp["result"]["isError"], false);
+    let sdiff_json: Value = serde_json::from_str(
+        sdiff_json_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sdiff_json["verdict"], "SLOWER");
+    assert_eq!(sdiff_json["outputs_identical"], true);
+
+    let sdiff_junit_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 80,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_snapshot_diff",
+                "arguments": {
+                    "baseline": diff_base.to_string_lossy(),
+                    "candidate": diff_cand.to_string_lossy(),
+                    "format": "junit"
+                }
+            }
+        }),
+    );
+    assert_eq!(sdiff_junit_resp["result"]["isError"], false);
+    let sdiff_junit = sdiff_junit_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(sdiff_junit.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+    assert!(sdiff_junit.contains("OA001"));
+
     // 5. Invalid-argument JSON-RPC tool error checks
     for (id, tool_name, arguments, expected_substr) in [
         (
@@ -1214,6 +1332,23 @@ fn mcp_matrix_bisect_trend_and_snapshots() {
             "oa_profile_diff",
             json!({ "base": pf_base.to_string_lossy() }),
             "cand",
+        ),
+        (
+            13,
+            "oa_snapshot_diff",
+            json!({ "baseline": diff_base.to_string_lossy() }),
+            "candidate",
+        ),
+        (
+            14,
+            "oa_snapshot_diff",
+            json!({
+                "baseline": diff_base.to_string_lossy(),
+                "candidate": diff_cand.to_string_lossy(),
+                "min_speedup": 1.05,
+                "min_effect_pct": 5.0
+            }),
+            "min_speedup",
         ),
     ] {
         let err_resp = send_recv(

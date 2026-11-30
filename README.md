@@ -118,14 +118,15 @@ oa compare "./bin_old input.dat" "./bin_new input.dat" --pairs 15 --check-output
 # Statistically bisect a git commit range in O(log N) steps (never touches your working tree)
 oa bisect --good v1.0 --bad HEAD --bench "python3 bench.py" --threshold 5 --markdown bisect.md --html bisect.html
 
-# Save a portable baseline snapshot on main, gate PRs against it, and track trends over time
+# Save a portable baseline snapshot on main, diff snapshots offline, and track trends over time
 oa compare --save-snapshot snapshots/v1.json --label v1.0 -- "python3 bench.py"
 oa compare --baseline-snapshot snapshots/v1.json --check-output --fail-on-regression -- "python3 bench.py"
+oa snapshot-diff snapshots/v1.json snapshots/v2.json --fail-on-regression --max-regression-pct 5 --format junit --out diff.junit.xml
 oa trend snapshots/ --sort time --threshold 5 --fail-on-regression --format html --out trend.html
 
 # Gate a multi-benchmark suite and absolute wall/RSS budgets from oa.toml
 oa suite --init
-oa suite oa.toml --save-snapshots snapshots/ --format html --out suite.html --junit suite-junit.xml
+oa suite oa.toml --save-snapshots snapshots/ --format html --out suite.html --csv suite.csv --junit suite-junit.xml
 oa suite oa.toml --tag critical --format sarif --out suite.sarif
 
 # One-shot profile with source snippets and live Linux peak-heap attribution (no oa init required)
@@ -258,7 +259,7 @@ Running `oa report --format svg --theme dark` on a multi-step session (such as `
 | Built-in cross-language profiler + source snippets | Yes | No | No | No |
 | Peak RSS (`--metric rss` / `pareto`) on Linux, macOS, Windows | Yes | No | Partial | No |
 | Native Linux peak-live heap attribution (`--heap-track`) | Yes | No | No | No |
-| Stdio MCP server + `SKILL.md` for coding agents | Yes (19 tools) | No | No | No |
+| Stdio MCP server + `SKILL.md` for coding agents | Yes (20 tools) | No | No | No |
 | Statistical git regression bisection (`oa bisect`) | Yes (`O(log N)`) | No | No | No |
 | Markdown, SVG, offline HTML, CSV, SARIF 2.1.0, JUnit XML, and git patch export | Yes | Markdown / CSV | HTML / JSON | No |
 
@@ -295,7 +296,7 @@ Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`, single-
 
 ## MCP & CLI
 
-`oa mcp` speaks JSON-RPC 2.0 over stdio (both NDJSON and `Content-Length` framing) and exposes 19 tools:
+`oa mcp` speaks JSON-RPC 2.0 over stdio (both NDJSON and `Content-Length` framing) and exposes 20 tools:
 
 | MCP Tool | CLI Equivalent | Purpose |
 | --- | --- | --- |
@@ -314,12 +315,13 @@ Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`, single-
 | `oa_compare_matrix` | `oa compare` (3+ / `--git-refs`) | Multi-candidate cyclic round-robin matrix across 2+ commands or git revisions with statistical ranking |
 | `oa_bisect` | `oa bisect` | Statistical `O(log N)` git regression bisection across `good..bad` using detached shadow worktrees |
 | `oa_trend` | `oa trend` | Longitudinal wall-time and Peak RSS trend analysis and regression gating across 2+ saved snapshots (text, JSON, Markdown, CSV, HTML, SARIF, JUnit XML) |
+| `oa_snapshot_diff` | `oa snapshot-diff` | Offline statistical diff of two saved benchmark JSON snapshots without executing commands (text, JSON, Markdown, HTML, JUnit XML, SARIF, CSV, SVG) |
 | `oa_profile_diff` | `oa profile-diff` | Side-by-side hotspot diff across two `oa profile` JSON reports or folded stack files (text, JSON, Markdown, HTML) |
-| `oa_suite` | `oa suite` | Run a declarative multi-benchmark suite and absolute wall/RSS budgets from `oa.toml` (text, JSON, Markdown, HTML, SARIF, JUnit XML) |
+| `oa_suite` | `oa suite` | Run a declarative multi-benchmark suite and absolute wall/RSS budgets from `oa.toml` (text, JSON, Markdown, CSV, HTML, SARIF, JUnit XML) |
 | `oa_doctor` | `oa doctor` | Inspect local hardware, profilers (`python`, `node`, `go`, `cargo`, `perf`, `pahole`, `sample`), RSS support, host stability audit, and agent MCP/skill configs |
 | `oa_clean` | `oa clean [--refs]` | Remove `.oa/` shadow worktrees and session state (requires `confirm: true` via MCP, preserves working tree edits) |
 
-Additional CLI commands (all supporting both `--flag value` and `--flag=value`): `oa trend` (longitudinal wall/RSS trend analysis and HTML/CSV/SARIF/JUnit export across saved snapshot JSON files or directories with `--sort`, `--threshold`, `--fail-on-regression`, and `--format text|json|md|csv|html|sarif|junit`), `oa bisect` (statistical `O(log N)` git regression bisection with `--good`, `--bad`, `--bench`, `--threshold`, `--max-rss-regression`, `--markdown`, `--html`), `oa run` (autonomous `discover -> benchgen -> profile -> agent -> evaluate -> keep/revert` loop with `--agent claude|codex|gemini|opencode|cmd`, `--metric pareto`, and `--heap-track`), `oa completions <bash|zsh|fish|powershell>` (shell completions), `oa man [-o <FILE>]` (Unix `man(1)` roff manual page), `oa demo` (self-contained walkthrough), `oa doctor` (local profiler & agent check), `oa setup` (auto-configure MCP + `SKILL.md`), and `oa clean [--refs]`.
+Additional CLI commands (all supporting both `--flag value` and `--flag=value`): `oa snapshot-diff` (offline statistical diff of two saved snapshot JSON files with `--max-regression-pct`, `--max-rss-pct`, `--min-effect-pct`, `--check-output`, `--fail-on-regression`, and `--format text|json|md|html|junit|sarif|csv|svg`), `oa trend` (longitudinal wall/RSS trend analysis and HTML/CSV/SARIF/JUnit export across saved snapshot JSON files or directories with `--sort`, `--threshold`, `--fail-on-regression`, and `--format text|json|md|csv|html|sarif|junit`), `oa bisect` (statistical `O(log N)` git regression bisection with `--good`, `--bad`, `--bench`, `--threshold`, `--max-rss-regression`, `--markdown`, `--html`), `oa run` (autonomous `discover -> benchgen -> profile -> agent -> evaluate -> keep/revert` loop with `--agent claude|codex|gemini|opencode|cmd`, `--metric pareto`, and `--heap-track`), `oa completions <bash|zsh|fish|powershell>` (shell completions), `oa man [-o <FILE>]` (Unix `man(1)` roff manual page), `oa demo` (self-contained walkthrough), `oa doctor` (local profiler & agent check), `oa setup` (auto-configure MCP + `SKILL.md`), and `oa clean [--refs]`.
 
 ## FAQ
 

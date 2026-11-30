@@ -31,8 +31,8 @@ use oa::stats::{
     ComparisonStats, SampleSummary,
 };
 use oa::suite::{
-    parse_suite_toml, render_suite_markdown, render_suite_sarif, render_suite_text,
-    SuiteBenchResult, SuiteBenchStatus, SuiteReport,
+    parse_suite_toml, render_suite_csv, render_suite_markdown, render_suite_sarif,
+    render_suite_text, SuiteBenchResult, SuiteBenchStatus, SuiteReport,
 };
 use oa::svg::{
     render_bisect_svg, render_compare_svg, render_matrix_svg, render_profile_hotspot_diff_svg,
@@ -40,8 +40,9 @@ use oa::svg::{
     SvgTheme,
 };
 use oa::trend::{
-    parse_snapshot_str, render_trend_csv, render_trend_markdown, render_trend_text, TrendPoint,
-    TrendReport, TrendSort, SNAPSHOT_SCHEMA_VERSION,
+    compare_snapshots, parse_snapshot_str, render_snapshot_diff_text, render_trend_csv,
+    render_trend_markdown, render_trend_text, BenchmarkSnapshot, TrendPoint, TrendReport,
+    TrendSort, SNAPSHOT_SCHEMA_VERSION,
 };
 
 struct Rng(u64);
@@ -1105,6 +1106,56 @@ fn fuzz_malformed_snapshots_and_trend_renders_over_1500_cases() {
             c as u32,
             0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
         )));
+
+        // Also fuzz offline `compare_snapshots` + text/HTML/SARIF/JUnit/CSV renders on adversarial snapshots.
+        let s1 = BenchmarkSnapshot::from_samples(
+            adv_a.clone(),
+            adv_b.clone(),
+            None,
+            HostInfo {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                cpu_model: adv_a.clone(),
+                logical_cpus: 4,
+            },
+            vec![10.0, 10.2, 9.8, 10.1, 9.9],
+            vec![4096, 4100, 4092, 4096, 4096],
+            Some("a".repeat(64)),
+        )
+        .unwrap();
+        let s2 = BenchmarkSnapshot::from_samples(
+            adv_b.clone(),
+            adv_a.clone(),
+            None,
+            HostInfo {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                cpu_model: adv_b.clone(),
+                logical_cpus: 4,
+            },
+            vec![14.0, 14.3, 13.7, 14.1, 13.9],
+            vec![5120, 5130, 5110, 5120, 5120],
+            Some("a".repeat(64)),
+        )
+        .unwrap();
+        let diff_res = compare_snapshots(
+            &s1,
+            &s2,
+            MetricTarget::Pareto,
+            Some(1.05),
+            Some(1.05),
+            1.03,
+            0.05,
+            true,
+        )
+        .expect("valid compare_snapshots");
+        let diff_txt = render_snapshot_diff_text(&diff_res);
+        let diff_html = render_compare_html(&diff_res, theme);
+        let diff_junit = oa::junit::render_compare_junit(&diff_res);
+        assert!(diff_txt.starts_with("Verdict : "));
+        assert!(diff_html.starts_with("<!DOCTYPE html>") && !diff_html.contains("<script>"));
+        assert!(diff_junit.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
+        assert!(!diff_junit.contains("<script>"));
     }
 }
 
@@ -1415,6 +1466,7 @@ fn fuzz_suite_toml_and_renders_over_1500_cases() {
 
         let txt = render_suite_text(&rep);
         let md = render_suite_markdown(&rep);
+        let csv = render_suite_csv(&rep);
         let svg = render_suite_svg(&rep, theme);
         let html = render_suite_html(&rep, theme);
         let sarif = render_suite_sarif(&rep);
@@ -1422,6 +1474,8 @@ fn fuzz_suite_toml_and_renders_over_1500_cases() {
 
         assert!(txt.starts_with("oa suite"));
         assert!(md.starts_with("# oa Suite Report"));
+        assert!(csv.starts_with("name,status,passed,metric,"));
+        assert!(!csv.contains(",NaN,") && !csv.contains(",inf,") && !csv.contains(",-inf,"));
         assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>\n"));
         assert!(!svg.contains("<script>"));
         assert!(html.starts_with("<!DOCTYPE html>") && !html.contains("<script>"));

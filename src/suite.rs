@@ -9,8 +9,8 @@ use crate::env_audit::collect_env_audit;
 use crate::guard::hash_prefix;
 use crate::runner::{collect_host_info, HostInfo};
 use crate::session::{
-    compare_commands_with_candidate_snapshot, escape_md_table_cell, format_md_code_span,
-    CompareParams, CompareResult, MetricTarget,
+    compare_commands_with_candidate_snapshot, escape_csv_field, escape_md_table_cell,
+    format_md_code_span, CompareParams, CompareResult, MetricTarget,
 };
 use crate::stats::BenchVerdict;
 use crate::trend::{compare_against_snapshot, save_snapshot, CompareSnapshotParams};
@@ -31,6 +31,7 @@ pub enum SuiteFormat {
     Html,
     Sarif,
     Junit,
+    Csv,
 }
 
 impl SuiteFormat {
@@ -42,8 +43,9 @@ impl SuiteFormat {
             "html" => Ok(Self::Html),
             "sarif" => Ok(Self::Sarif),
             "junit" => Ok(Self::Junit),
+            "csv" => Ok(Self::Csv),
             other => Err(format!(
-                "invalid --format '{other}' for suite: expected text, json, md, markdown, html, sarif, or junit"
+                "invalid --format '{other}' for suite: expected text, json, md, markdown, html, sarif, junit, or csv"
             )),
         }
     }
@@ -2037,6 +2039,80 @@ pub fn render_suite_sarif(rep: &SuiteReport) -> String {
     serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string()) + "\n"
 }
 
+fn fmt_opt_f64(val: Option<f64>, decimals: usize) -> String {
+    match val {
+        Some(v) if v.is_finite() => format!("{v:.decimals$}"),
+        _ => String::new(),
+    }
+}
+
+fn fmt_opt_u64(val: Option<u64>) -> String {
+    val.map(|v| v.to_string()).unwrap_or_default()
+}
+
+fn fmt_opt_bool(val: Option<bool>) -> &'static str {
+    match val {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "",
+    }
+}
+
+/// Renders an `oa suite` report as RFC 4180 CSV (`oa suite --format csv` / `--csv <FILE>`).
+pub fn render_suite_csv(rep: &SuiteReport) -> String {
+    let mut out = String::with_capacity(256 + rep.results.len() * 200);
+    out.push_str(
+        "name,status,passed,metric,runs,warmup,threshold_pct,alpha,baseline_median_ms,candidate_median_ms,wall_delta_pct,speedup_ratio,ci95_low,ci95_high,mann_whitney_p,baseline_peak_rss_kib,candidate_peak_rss_kib,rss_delta_pct,max_wall_ms,max_rss_kib,outputs_identical,tags,failure_reasons\n",
+    );
+    for r in &rep.results {
+        let metric = match r.metric {
+            MetricTarget::Wall => "wall",
+            MetricTarget::Rss => "rss",
+            MetricTarget::Pareto => "pareto",
+        };
+        let threshold = if r.threshold.is_finite() {
+            format!("{:.2}", r.threshold)
+        } else {
+            "0.00".to_string()
+        };
+        let alpha = if r.alpha.is_finite() {
+            format!("{:.4}", r.alpha)
+        } else {
+            "0.0100".to_string()
+        };
+        let tags = r.tags.join(";");
+        let reasons = r.failure_reasons.join("; ");
+        let _ = writeln!(
+            out,
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            escape_csv_field(&r.name),
+            r.status.label(),
+            r.passed,
+            metric,
+            r.runs,
+            r.warmup,
+            threshold,
+            alpha,
+            fmt_opt_f64(r.baseline_median_ms, 4),
+            fmt_opt_f64(r.candidate_median_ms, 4),
+            fmt_opt_f64(r.wall_delta_pct, 2),
+            fmt_opt_f64(r.speedup_ratio, 4),
+            fmt_opt_f64(r.ci95_low, 4),
+            fmt_opt_f64(r.ci95_high, 4),
+            fmt_opt_f64(r.mann_whitney_p, 6),
+            fmt_opt_u64(r.baseline_peak_rss_kib),
+            fmt_opt_u64(r.candidate_peak_rss_kib),
+            fmt_opt_f64(r.rss_delta_pct, 2),
+            fmt_opt_f64(r.max_wall_ms, 2),
+            fmt_opt_u64(r.max_rss_kib),
+            fmt_opt_bool(r.outputs_identical),
+            escape_csv_field(&tags),
+            escape_csv_field(&reasons),
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2217,6 +2293,81 @@ cwd = "sub/dir"
         assert!(dry.dry_run && dry.passed);
         assert_eq!(dry.selected_benches, 2);
 
+        let csv = render_suite_csv(&dry);
+        assert!(csv.starts_with("name,status,passed,metric,"));
+        assert_eq!(csv.lines().count(), 3);
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suite_csv_escapes_rfc4180_commas_quotes_and_newlines() {
+        let rep = SuiteReport {
+            config_path: "oa.toml".to_string(),
+            host: HostInfo {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                cpu_model: "CI".to_string(),
+                logical_cpus: 4,
+            },
+            dry_run: false,
+            passed: false,
+            total_benches: 1,
+            selected_benches: 1,
+            executed_benches: 1,
+            improved_count: 0,
+            passed_count: 0,
+            regressed_count: 1,
+            budget_exceeded_count: 0,
+            output_mismatch_count: 0,
+            error_count: 0,
+            skipped_count: 0,
+            results: vec![SuiteBenchResult {
+                name: "bench, \"quoted\"\nline2".to_string(),
+                status: SuiteBenchStatus::Regressed,
+                passed: false,
+                metric: MetricTarget::Pareto,
+                runs: 8,
+                warmup: 1,
+                threshold: 5.0,
+                alpha: 0.01,
+                check_output: true,
+                baseline: Some("a".to_string()),
+                baseline_snapshot: None,
+                candidate: "b".to_string(),
+                tags: vec!["tag,1".to_string(), "\"hot\"".to_string()],
+                max_wall_ms: Some(f64::NAN),
+                max_rss_kib: Some(65536),
+                verdict: Some(BenchVerdict::Slower),
+                baseline_median_ms: Some(10.0),
+                candidate_median_ms: Some(15.0),
+                wall_delta_pct: Some(50.0),
+                speedup_ratio: Some(0.6667),
+                ci95_low: Some(0.6),
+                ci95_high: Some(0.7),
+                mann_whitney_p: Some(0.001),
+                baseline_peak_rss_kib: Some(4096),
+                candidate_peak_rss_kib: Some(5120),
+                rss_delta_pct: Some(25.0),
+                outputs_identical: Some(true),
+                stdout_sha256_a: None,
+                stdout_sha256_b: None,
+                wall_regressed: true,
+                rss_regressed: false,
+                wall_budget_exceeded: false,
+                rss_budget_exceeded: false,
+                output_mismatch: false,
+                failure_reasons: vec!["wall +50%, \"slower\"".to_string()],
+                warnings: Vec::new(),
+                snapshot_path: None,
+            }],
+            filtered_out_benches: Vec::new(),
+            env_warnings: Vec::new(),
+        };
+        let csv = render_suite_csv(&rep);
+        assert!(csv.contains("\"bench, \"\"quoted\"\"\nline2\""));
+        assert!(csv.contains("\"tag,1;\"\"hot\"\"\""));
+        assert!(csv.contains("\"wall +50%, \"\"slower\"\"\""));
+        assert!(!csv.contains("NaN"));
     }
 }

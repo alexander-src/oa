@@ -17,11 +17,11 @@ pub enum SvgTheme {
 
 impl SvgTheme {
     pub fn parse_str(s: &str) -> Result<Self, String> {
-        match s.to_ascii_lowercase().as_str() {
-            "dark" => Ok(Self::Dark),
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "dark" => Ok(Self::Dark),
             "light" => Ok(Self::Light),
             other => Err(format!(
-                "invalid SVG theme '{other}': expected 'dark' or 'light'"
+                "invalid SVG theme '{other}': expected 'auto', 'dark', or 'light'"
             )),
         }
     }

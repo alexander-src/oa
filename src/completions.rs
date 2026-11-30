@@ -52,7 +52,7 @@ _oa_completions() {
         prev="${COMP_WORDS[COMP_CWORD-1]}"
     fi
 
-    local subcommands="init discover benchgen run profile profile-diff evaluate bench checkpoint verify status ledger report diff clean compare suite trend bisect demo doctor setup completions man mcp help"
+    local subcommands="init discover benchgen run profile profile-diff evaluate bench checkpoint verify status ledger report diff clean compare snapshot-diff suite trend bisect demo doctor setup completions man mcp help"
 
     if [ "${COMP_CWORD}" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "${subcommands} --help --version" -- "${cur}") )
@@ -69,7 +69,7 @@ _oa_completions() {
         case "${flag}" in
             --metric) choices="wall rss pareto" ;;
             --mode) choices="auto python node go perf sample native heaptrack" ;;
-            --theme) choices="dark light" ;;
+            --theme) choices="auto dark light" ;;
             --against) choices="best baseline" ;;
             --diff-from) choices="baseline best" ;;
             --sort) choices="time name none" ;;
@@ -77,7 +77,8 @@ _oa_completions() {
                 case "${cmd}" in
                     report) choices="md markdown json svg html csv sarif junit" ;;
                     compare) choices="text json md markdown sarif junit" ;;
-                    suite) choices="text json md markdown html sarif junit" ;;
+                    snapshot-diff) choices="text json md markdown html junit sarif csv svg" ;;
+                    suite) choices="text json md markdown csv html sarif junit" ;;
                     trend) choices="text json md markdown csv html sarif junit" ;;
                     profile-diff) choices="text json md markdown html" ;;
                     diff) choices="patch json stat" ;;
@@ -93,7 +94,7 @@ _oa_completions() {
                 COMPREPLY=( $(compgen -d -P "${flag}=" -- "${val}") )
                 return 0
                 ;;
-            --config|--out|--patch|--svg|--diff-svg|--html|--csv|--sarif|--junit|--output-file|--lock|--copy|--save-snapshot|--baseline-snapshot)
+            --config|--out|--patch|--svg|--diff-svg|--html|--csv|--sarif|--junit|--output-file|--lock|--copy|--save-snapshot|--baseline-snapshot|--baseline|--candidate)
                 COMPREPLY=( $(compgen -f -P "${flag}=" -- "${val}") )
                 return 0
                 ;;
@@ -121,7 +122,7 @@ _oa_completions() {
             return 0
             ;;
         --theme)
-            COMPREPLY=( $(compgen -W "dark light" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "auto dark light" -- "${cur}") )
             return 0
             ;;
         --against)
@@ -140,7 +141,8 @@ _oa_completions() {
             case "${cmd}" in
                 report) COMPREPLY=( $(compgen -W "md markdown json svg html csv sarif junit" -- "${cur}") ) ;;
                 compare) COMPREPLY=( $(compgen -W "text json md markdown sarif junit" -- "${cur}") ) ;;
-                suite) COMPREPLY=( $(compgen -W "text json md markdown html sarif junit" -- "${cur}") ) ;;
+                snapshot-diff) COMPREPLY=( $(compgen -W "text json md markdown html junit sarif csv svg" -- "${cur}") ) ;;
+                suite) COMPREPLY=( $(compgen -W "text json md markdown csv html sarif junit" -- "${cur}") ) ;;
                 trend) COMPREPLY=( $(compgen -W "text json md markdown csv html sarif junit" -- "${cur}") ) ;;
                 profile-diff) COMPREPLY=( $(compgen -W "text json md markdown html" -- "${cur}") ) ;;
                 diff) COMPREPLY=( $(compgen -W "patch json stat" -- "${cur}") ) ;;
@@ -158,7 +160,7 @@ _oa_completions() {
             COMPREPLY=( $(compgen -d -- "${cur}") )
             return 0
             ;;
-        -o|--config|--out|--patch|--svg|--diff-svg|--html|--csv|--sarif|--junit|--output-file|--lock|--copy|--save-snapshot|--baseline-snapshot)
+        -o|--config|--out|--patch|--svg|--diff-svg|--html|--csv|--sarif|--junit|--output-file|--lock|--copy|--save-snapshot|--baseline-snapshot|--baseline|--candidate)
             COMPREPLY=( $(compgen -f -- "${cur}") )
             return 0
             ;;
@@ -220,9 +222,16 @@ _oa_completions() {
         compare)
             COMPREPLY=( $(compgen -W "-a --a --cmd-a -b --b --cmd-b --matrix --git --git-refs --save-snapshot --baseline-snapshot --label --bench --build --copy --env --metric --max-rss-regression --max-wall-regression --pairs --warmup --min-speedup --alpha --pin-core --check-output --heap-track --fail-on-regression --format -o --out --markdown --md --no-footer --svg --diff-svg --html --theme --csv --sarif --junit --path --json --help" -- "${cur}") )
             ;;
+        snapshot-diff)
+            if [[ "${cur}" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--baseline --candidate --metric --min-speedup --min-effect-pct --max-regression-pct --max-wall-regression --max-rss-pct --max-rss-regression --alpha --check-output --fail-on-regression --format --html --junit --sarif --csv --svg --theme --no-footer -o --out --json --help" -- "${cur}") )
+            else
+                COMPREPLY=( $(compgen -f -- "${cur}") )
+            fi
+            ;;
         suite)
             if [[ "${cur}" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--init --force --config --filter --tag --dry-run --fail-fast --save-snapshots --format --html --sarif --junit --theme -o --out --json --help" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "--init --force --config --filter --tag --dry-run --fail-fast --save-snapshots --format --csv --html --sarif --junit --theme -o --out --json --help" -- "${cur}") )
             else
                 COMPREPLY=( $(compgen -f -- "${cur}") )
             fi
@@ -287,6 +296,7 @@ _oa() {
         'diff:Export unified patch between baseline and best'
         'clean:Remove .oa/ shadow worktrees and session state'
         'compare:Standalone interleaved A/B, snapshot, or matrix comparison of commands or git revisions'
+        'snapshot-diff:Offline statistical diff of two saved benchmark JSON snapshots'
         'suite:Run a declarative multi-benchmark suite and budgets from oa.toml'
         'trend:Analyze longitudinal performance and RSS trends across saved benchmark snapshots'
         'bisect:Statistically bisect a git commit range to find the first regression'
@@ -496,6 +506,34 @@ _oa() {
                 '--json[Emit raw JSON output]' \
                 '(-h --help)'{-h,--help}'[Show help]'
             ;;
+        snapshot-diff)
+            _arguments \
+                '--baseline=[Baseline snapshot JSON file]:file:_files' \
+                '--candidate=[Candidate snapshot JSON file]:file:_files' \
+                '--metric=[Metric to compare]:metric:(wall rss pareto)' \
+                '--min-speedup=[Minimum 95% CI lower-bound ratio]:ratio:' \
+                '--min-effect-pct=[Minimum effect size in percent]:pct:' \
+                '--max-regression-pct=[Max wall regression in percent]:pct:' \
+                '--max-wall-regression=[Max wall ratio vs baseline]:ratio:' \
+                '--max-rss-pct=[Max peak RSS regression in percent]:pct:' \
+                '--max-rss-regression=[Max peak RSS ratio vs baseline]:ratio:' \
+                '--alpha=[Mann-Whitney U alpha threshold]:alpha:' \
+                '--check-output[Fail if stdout SHA-256 differs]' \
+                '--fail-on-regression[Exit code 2 if verdict is Slower]' \
+                '--format=[Primary output format]:format:(text json md markdown html junit sarif csv svg)' \
+                '--html=[Also write self-contained HTML report]:file:_files' \
+                '--junit=[Also write JUnit XML report]:file:_files' \
+                '--sarif=[Also write SARIF 2.1.0 report]:file:_files' \
+                '--csv=[Also write raw samples as CSV]:file:_files' \
+                '--svg=[Also write comparison SVG chart]:file:_files' \
+                '--theme=[Color theme]:theme:(auto dark light)' \
+                '--no-footer[Omit attribution footer from Markdown]' \
+                '(-o --out)'{-o,--out}'=[Write primary formatted output to file]:file:_files' \
+                '--json[Emit raw JSON output]' \
+                '(-h --help)'{-h,--help}'[Show help]' \
+                '1:baseline snapshot:_files' \
+                '2:candidate snapshot:_files'
+            ;;
         suite)
             _arguments \
                 '--init[Write a starter oa.toml configuration file]' \
@@ -506,11 +544,12 @@ _oa() {
                 '--dry-run[Validate config and print execution plan]' \
                 '--fail-fast[Stop after first failing benchmark]' \
                 '--save-snapshots=[Directory to save candidate snapshots]:directory:_directories' \
-                '--format=[Output format]:format:(text json md markdown html sarif junit)' \
+                '--format=[Output format]:format:(text json md markdown csv html sarif junit)' \
+                '--csv=[Also write RFC 4180 CSV report]:file:_files' \
                 '--html=[Also write offline HTML dashboard]:file:_files' \
                 '--sarif=[Also write SARIF 2.1.0 report]:file:_files' \
                 '--junit=[Also write JUnit XML report]:file:_files' \
-                '--theme=[Color theme for HTML output]:theme:(dark light)' \
+                '--theme=[Color theme for HTML output]:theme:(auto dark light)' \
                 '(-o --out)'{-o,--out}'=[Write suite report to file]:file:_files' \
                 '--json[Emit raw JSON output]' \
                 '(-h --help)'{-h,--help}'[Show help]' \
@@ -612,7 +651,7 @@ fi
 const FISH_COMPLETIONS: &str = r#"# Fish completion for oa (Optimize Anything)
 # Load with: oa completions fish | source
 
-set -l oa_subcommands init discover benchgen run profile profile-diff evaluate bench checkpoint verify status ledger report diff clean compare suite trend bisect demo doctor setup completions man mcp help
+set -l oa_subcommands init discover benchgen run profile profile-diff evaluate bench checkpoint verify status ledger report diff clean compare snapshot-diff suite trend bisect demo doctor setup completions man mcp help
 
 complete -c oa -f
 
@@ -633,6 +672,7 @@ complete -c oa -n "__fish_use_subcommand" -a report -d "Generate Markdown, JSON,
 complete -c oa -n "__fish_use_subcommand" -a diff -d "Export unified patch between baseline and best"
 complete -c oa -n "__fish_use_subcommand" -a clean -d "Remove .oa/ shadow worktrees and session state"
 complete -c oa -n "__fish_use_subcommand" -a compare -d "Standalone interleaved A/B, snapshot, or matrix comparison"
+complete -c oa -n "__fish_use_subcommand" -a snapshot-diff -d "Offline statistical diff of two saved benchmark JSON snapshots"
 complete -c oa -n "__fish_use_subcommand" -a suite -d "Run a declarative multi-benchmark suite and budgets from oa.toml"
 complete -c oa -n "__fish_use_subcommand" -a trend -d "Analyze longitudinal performance and RSS trends across snapshots"
 complete -c oa -n "__fish_use_subcommand" -a bisect -d "Statistically bisect a git commit range to find the first regression"
@@ -821,6 +861,32 @@ complete -c oa -n "__fish_seen_subcommand_from compare" -l path -r -a "(__fish_c
 complete -c oa -n "__fish_seen_subcommand_from compare" -l json -d "Emit raw JSON output"
 complete -c oa -n "__fish_seen_subcommand_from compare" -s h -l help -d "Show help"
 
+# snapshot-diff
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -F
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -l baseline -r -F -d "Baseline snapshot JSON file"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -l candidate -r -F -d "Candidate snapshot JSON file"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -l metric -x -a "wall rss pareto" -d "Metric to compare"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -l min-speedup -r -d "Minimum 95% CI lower-bound ratio"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -l min-effect-pct -r -d "Minimum effect size in percent"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -l max-regression-pct -r -d "Max wall regression in percent"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -l max-wall-regression -r -d "Max wall ratio vs baseline"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -l max-rss-pct -r -d "Max peak RSS regression in percent"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -l max-rss-regression -r -d "Max peak RSS ratio vs baseline"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -l alpha -r -d "Mann-Whitney U alpha"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -l check-output -d "Fail if stdout SHA-256 differs"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -l fail-on-regression -d "Exit code 2 if verdict is Slower"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -l format -x -a "text json md markdown html junit sarif csv svg" -d "Primary output format"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -l html -r -F -d "Also write offline HTML report"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -l junit -r -F -d "Also write JUnit XML report"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -l sarif -r -F -d "Also write SARIF 2.1.0 report"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -l csv -r -F -d "Also write raw samples as CSV"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -l svg -r -F -d "Also write comparison SVG chart"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -l theme -x -a "auto dark light" -d "Color theme"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -l no-footer -d "Omit attribution footer from Markdown"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -s o -l out -r -F -d "Write report to file"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -l json -d "Emit raw JSON output"
+complete -c oa -n "__fish_seen_subcommand_from snapshot-diff" -s h -l help -d "Show help"
+
 # suite
 complete -c oa -n "__fish_seen_subcommand_from suite" -F
 complete -c oa -n "__fish_seen_subcommand_from suite" -l init -d "Write a starter oa.toml configuration file"
@@ -831,11 +897,12 @@ complete -c oa -n "__fish_seen_subcommand_from suite" -l tag -r -d "Filter bench
 complete -c oa -n "__fish_seen_subcommand_from suite" -l dry-run -d "Validate oa.toml and print execution plan"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l fail-fast -d "Stop after first failing benchmark"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l save-snapshots -r -d "Directory to save candidate snapshots"
-complete -c oa -n "__fish_seen_subcommand_from suite" -l format -x -a "text json md markdown html sarif junit" -d "Output format"
+complete -c oa -n "__fish_seen_subcommand_from suite" -l format -x -a "text json md markdown csv html sarif junit" -d "Output format"
+complete -c oa -n "__fish_seen_subcommand_from suite" -l csv -r -F -d "Also write RFC 4180 CSV report"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l html -r -F -d "Also write offline HTML dashboard"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l sarif -r -F -d "Also write SARIF 2.1.0 report"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l junit -r -F -d "Also write JUnit XML report"
-complete -c oa -n "__fish_seen_subcommand_from suite" -l theme -x -a "dark light" -d "Color theme for HTML output"
+complete -c oa -n "__fish_seen_subcommand_from suite" -l theme -x -a "auto dark light" -d "Color theme for HTML output"
 complete -c oa -n "__fish_seen_subcommand_from suite" -s o -l out -r -F -d "Write suite report to file"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l json -d "Emit raw JSON output"
 complete -c oa -n "__fish_seen_subcommand_from suite" -s h -l help -d "Show help"
@@ -939,6 +1006,7 @@ Register-ArgumentCompleter -Native -CommandName oa -ScriptBlock {
         @{ Name = 'diff'; Desc = 'Export unified patch between baseline and best' }
         @{ Name = 'clean'; Desc = 'Remove .oa/ shadow worktrees and session state' }
         @{ Name = 'compare'; Desc = 'Standalone interleaved A/B, snapshot, or matrix comparison' }
+        @{ Name = 'snapshot-diff'; Desc = 'Offline statistical diff of two saved benchmark JSON snapshots' }
         @{ Name = 'suite'; Desc = 'Run a declarative multi-benchmark suite and budgets from oa.toml' }
         @{ Name = 'trend'; Desc = 'Analyze longitudinal performance and RSS trends across snapshots' }
         @{ Name = 'bisect'; Desc = 'Statistically bisect a git commit range to find the first regression' }
@@ -967,8 +1035,9 @@ Register-ArgumentCompleter -Native -CommandName oa -ScriptBlock {
         'report'       = @('--format', '--theme', '--svg', '--html', '--csv', '--sarif', '--junit', '-o', '--out', '--path', '--help')
         'diff'         = @('--format', '--out', '--patch', '--stat', '--path', '--json', '--help')
         'clean'        = @('--refs', '--path', '--json', '--help')
-        'compare'      = @('-a', '--a', '--cmd-a', '-b', '--b', '--cmd-b', '--matrix', '--git', '--git-refs', '--save-snapshot', '--baseline-snapshot', '--label', '--bench', '--build', '--copy', '--env', '--metric', '--max-rss-regression', '--max-wall-regression', '--pairs', '--warmup', '--min-speedup', '--alpha', '--pin-core', '--check-output', '--heap-track', '--fail-on-regression', '--format', '-o', '--out', '--markdown', '--md', '--no-footer', '--svg', '--diff-svg', '--html', '--theme', '--csv', '--sarif', '--junit', '--path', '--json', '--help')
-        'suite'        = @('--init', '--force', '--config', '--filter', '--tag', '--dry-run', '--fail-fast', '--save-snapshots', '--format', '--html', '--sarif', '--junit', '--theme', '-o', '--out', '--json', '--help')
+        'compare'       = @('-a', '--a', '--cmd-a', '-b', '--b', '--cmd-b', '--matrix', '--git', '--git-refs', '--save-snapshot', '--baseline-snapshot', '--label', '--bench', '--build', '--copy', '--env', '--metric', '--max-rss-regression', '--max-wall-regression', '--pairs', '--warmup', '--min-speedup', '--alpha', '--pin-core', '--check-output', '--heap-track', '--fail-on-regression', '--format', '-o', '--out', '--markdown', '--md', '--no-footer', '--svg', '--diff-svg', '--html', '--theme', '--csv', '--sarif', '--junit', '--path', '--json', '--help')
+        'snapshot-diff' = @('--baseline', '--candidate', '--metric', '--min-speedup', '--min-effect-pct', '--max-regression-pct', '--max-wall-regression', '--max-rss-pct', '--max-rss-regression', '--alpha', '--check-output', '--fail-on-regression', '--format', '--html', '--junit', '--sarif', '--csv', '--svg', '--theme', '--no-footer', '-o', '--out', '--json', '--help')
+        'suite'         = @('--init', '--force', '--config', '--filter', '--tag', '--dry-run', '--fail-fast', '--save-snapshots', '--format', '--csv', '--html', '--sarif', '--junit', '--theme', '-o', '--out', '--json', '--help')
         'trend'        = @('--sort', '--metric', '--threshold', '--alpha', '--fail-on-regression', '--format', '--csv', '--html', '--sarif', '--junit', '--theme', '-o', '--out', '--json', '--help')
         'bisect'       = @('--good', '--bad', '--bench', '--build', '--runs', '--warmup', '--threshold', '--alpha', '--max-rss-regression', '--check-output', '--pin-core', '--copy', '--env', '--markdown', '--html', '--theme', '--path', '--json', '--help')
         'demo'         = @('--json', '--help')
@@ -1008,19 +1077,20 @@ Register-ArgumentCompleter -Native -CommandName oa -ScriptBlock {
         switch ($flagName) {
             '--metric'    { return @('wall', 'rss', 'pareto') }
             '--mode'      { return @('auto', 'python', 'node', 'go', 'perf', 'sample', 'native', 'heaptrack') }
-            '--theme'     { return @('dark', 'light') }
+            '--theme'     { return @('auto', 'dark', 'light') }
             '--against'   { return @('best', 'baseline') }
             '--diff-from' { return @('baseline', 'best') }
             '--sort'      { return @('time', 'name', 'none') }
             '--format' {
                 switch ($subcmd) {
-                    'report'       { return @('md', 'markdown', 'json', 'svg', 'html', 'csv', 'sarif', 'junit') }
-                    'compare'      { return @('text', 'json', 'md', 'markdown', 'sarif', 'junit') }
-                    'suite'        { return @('text', 'json', 'md', 'markdown', 'html', 'sarif', 'junit') }
-                    'trend'        { return @('text', 'json', 'md', 'markdown', 'csv', 'html', 'sarif', 'junit') }
-                    'profile-diff' { return @('text', 'json', 'md', 'markdown', 'html') }
-                    'diff'         { return @('patch', 'json', 'stat') }
-                    default        { return @() }
+                    'report'        { return @('md', 'markdown', 'json', 'svg', 'html', 'csv', 'sarif', 'junit') }
+                    'compare'       { return @('text', 'json', 'md', 'markdown', 'sarif', 'junit') }
+                    'snapshot-diff' { return @('text', 'json', 'md', 'markdown', 'html', 'junit', 'sarif', 'csv', 'svg') }
+                    'suite'         { return @('text', 'json', 'md', 'markdown', 'csv', 'html', 'sarif', 'junit') }
+                    'trend'         { return @('text', 'json', 'md', 'markdown', 'csv', 'html', 'sarif', 'junit') }
+                    'profile-diff'  { return @('text', 'json', 'md', 'markdown', 'html') }
+                    'diff'          { return @('patch', 'json', 'stat') }
+                    default         { return @() }
                 }
             }
             '--agent' {
@@ -1102,6 +1172,7 @@ mod tests {
             "diff",
             "clean",
             "compare",
+            "snapshot-diff",
             "suite",
             "trend",
             "bisect",
@@ -1176,6 +1247,9 @@ mod tests {
             "save-snapshots",
             "min-delta",
             "inclusive",
+            "min-effect-pct",
+            "max-regression-pct",
+            "max-rss-pct",
         ];
 
         for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
