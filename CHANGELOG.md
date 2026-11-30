@@ -2,6 +2,16 @@
 
 All notable changes to `oa` are documented in this file.
 
+## [0.17.0] - 2026-11-30
+
+### Ranked matrix CSV export and compact `oa suite --summary`
+- Added strict RFC 4180 ranked matrix CSV export (`render_matrix_summary_csv` emitting `rank,label,command,median_ms,p95_ms,iqr_ms,cv_pct,peak_rss_kib,speedup_vs_baseline,ci95_low,ci95_high,mann_whitney_p,verdict,rss_delta_pct,outputs_identical`) via `--format csv` and sidecar `--summary-csv <FILE>` on `oa compare --matrix` and `oa compare --git-refs` (preserving raw-samples `--csv <FILE>` compatibility with non-finite float guards), and added `format` (`json`, `md`, `csv`, `sarif`, `junit`) on MCP tool `oa_compare_matrix` (#44).
+- Added compact `oa suite --summary` (`SuiteSummary`, `summarize_suite`) across `text`, `json`, `md`, and `csv` (including `--csv <FILE>` sidecar and MCP `oa_suite` `summary: true`), reporting pass/fail/regressed/budget/mismatch/error/skipped counts, geometric mean speedup across all passing benchmarks, worst regression, and max RSS delta while preserving exit code `2` and `--fail-fast` early-stop behavior (#44).
+
+### Dry-run `oa suite --list` manifest inventory and `oa snapshot-info --sort-by`
+- Added `oa suite --list` (`list_suite`, `SuiteListReport`, and MCP `oa_suite` `list_only: true`) to strictly parse and validate `oa.toml` (checking duplicate benchmark names, empty commands, invalid budgets/thresholds/runs, and `--filter`/`--tag` selection) without executing any commands, emitting resolved benchmark inventory across `text`, `json`, `md`, and RFC 4180 `csv` (#45).
+- Added deterministic `oa snapshot-info --sort-by <name|median|rss|timestamp|none>` (`SnapshotInfoSort`, backward-compatible `--sort` alias) sorting multi-snapshot tables across `text`, `json`, `md`, and `csv`, synced across Bash/Zsh/Fish/PowerShell completions, `oa man` (0 groff warnings at `65n`/`78n`/`80n`), `README.md`, Python `csv.reader` CLI E2E checks, and fuzz invariants (#45).
+
 ## [0.16.0] - 2026-11-30
 
 ### Offline `oa snapshot-diff`, MCP tool #20, and `oa suite` CSV export
