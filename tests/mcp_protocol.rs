@@ -1137,6 +1137,36 @@ fn mcp_matrix_bisect_trend_and_snapshots() {
     assert_eq!(pdiff_json["improved_count"], 1);
     assert_eq!(pdiff_json["added_count"], 1);
 
+    let pdiff_csv_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 750,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_profile_diff",
+                "arguments": {
+                    "base": pf_base.to_string_lossy(),
+                    "cand": pf_cand.to_string_lossy(),
+                    "top": 10,
+                    "min_delta": 1.0,
+                    "format": "csv"
+                }
+            }
+        }),
+    );
+    assert_eq!(pdiff_csv_resp["result"]["isError"], false);
+    let pdiff_csv_txt = pdiff_csv_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        pdiff_csv_txt.starts_with(
+            "frame,baseline_pct,candidate_pct,delta_pct,baseline_samples,candidate_samples,status\n"
+        ) && pdiff_csv_txt.contains("parse,70.00,30.00,-40.00,70,30,improved\n"),
+        "unexpected oa_profile_diff csv: {pdiff_csv_txt}"
+    );
+
     // 4c. Live oa_suite via MCP (dry_run and live execution)
     let suite_cfg = dir.join("oa.toml");
     fs::write(

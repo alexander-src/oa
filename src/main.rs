@@ -24,8 +24,8 @@ use oa::junit::{
 use oa::manpage::generate_manpage;
 use oa::mcp;
 use oa::profile_diff::{
-    render_profile_diff_markdown, render_profile_diff_text, run_profile_diff, ProfileDiffFormat,
-    ProfileDiffParams,
+    render_profile_diff_csv, render_profile_diff_markdown, render_profile_diff_text,
+    run_profile_diff, ProfileDiffFormat, ProfileDiffParams,
 };
 use oa::session::{
     checkpoint_session, clean_session, compare_commands_with_snapshot, compare_git_matrix,
@@ -48,10 +48,12 @@ use oa::svg::{
     render_compare_svg, render_heap_diff_svg, render_matrix_svg, render_profile_diff_svg, SvgTheme,
 };
 use oa::trend::{
-    capture_snapshot, compare_against_snapshot, diff_snapshots, render_snapshot_diff_text,
-    render_trend_csv, render_trend_markdown, render_trend_sarif, render_trend_text, run_trend,
-    save_snapshot, CaptureSnapshotParams, CompareSnapshotParams, SnapshotDiffFormat,
-    SnapshotDiffParams, TrendFormat, TrendParams, TrendSort,
+    capture_snapshot, compare_against_snapshot, diff_snapshots, inspect_snapshots,
+    render_snapshot_diff_text, render_snapshot_info_csv, render_snapshot_info_markdown,
+    render_snapshot_info_text, render_trend_csv, render_trend_markdown, render_trend_sarif,
+    render_trend_text, run_trend, save_snapshot, CaptureSnapshotParams, CompareSnapshotParams,
+    SnapshotDiffFormat, SnapshotDiffParams, SnapshotInfoFormat, TrendFormat, TrendParams,
+    TrendSort,
 };
 
 const HELP: &str = "\
@@ -77,6 +79,7 @@ COMMANDS:
   clean       Remove .oa/ shadow worktrees and session state (preserves working tree edits)
   compare       Standalone interleaved A/B, snapshot, or multi-candidate matrix comparison
   snapshot-diff Offline statistical diff of two saved benchmark JSON snapshots (no command execution)
+  snapshot-info Inspect metadata and statistics of 1+ saved benchmark JSON snapshots offline
   suite         Run a declarative multi-benchmark suite and budgets from oa.toml
   trend         Analyze longitudinal performance and RSS trends across saved benchmark snapshots
   bisect      Statistically bisect a git commit range to pinpoint the first regressing commit
@@ -99,7 +102,7 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
             "USAGE:\n  oa profile [CMD] [OPTIONS]\n\nOPTIONS:\n  --cmd <CMD>                                                Standalone command to profile (or pass CMD positionally)\n  --mode <auto|python|node|go|perf|sample|native|heaptrack>  Profiler backend (default auto)\n  --heap-track                                               Linux: attach native LD_PRELOAD peak-live heap interposer\n  --top <N>                                                  Max hotspots (default 10)\n  --diff-from <baseline|best>                                Compare hotspot self-time against baseline or best\n  --svg <FILE>                                               Write diverging hotspot diff SVG (with --diff-from)\n  --theme <dark|light>                                       SVG color theme (default dark)\n  --skip-build                                               Skip build_cmd before profiling\n  --path <DIR>                                               Target repository directory\n  --json                                                     Emit raw JSON output"
         ),
         "profile-diff" => println!(
-            "USAGE:\n  oa profile-diff <BASE> <CAND> [OPTIONS]\n\nOPTIONS:\n  --top <N>                          Maximum hotspots displayed (default 20)\n  --min-delta <PP>                   Minimum absolute percentage-point delta to display (default 0.5)\n  --inclusive                        Compare inclusive/cumulative share instead of self share\n  --format <text|json|md|html>       Output format (default text; md/markdown accepted)\n  --theme <dark|light>               Color theme for --format html (default dark)\n  -o, --out <FILE>                   Write diff report to FILE instead of stdout\n  --json                             Shorthand for --format json"
+            "USAGE:\n  oa profile-diff <BASE> <CAND> [OPTIONS]\n\nOPTIONS:\n  --top <N>                              Maximum hotspots displayed (default 20)\n  --min-delta <PP>                       Minimum absolute percentage-point delta to display (default 0.5)\n  --inclusive                            Compare inclusive/cumulative share instead of self share\n  --format <text|json|md|csv|html>       Output format (default text; md/markdown accepted)\n  --csv <FILE>                           Also write RFC 4180 CSV report to FILE\n  --theme <auto|dark|light>              Color theme for --format html (default dark)\n  -o, --out <FILE>                       Write diff report to FILE instead of stdout\n  --json                                 Shorthand for --format json"
         ),
         "evaluate" | "bench" => println!(
             "USAGE:\n  oa evaluate [OPTIONS]\n\nOPTIONS:\n  --against <best|baseline>      Reference worktree to interleave against (default best)\n  --metric <wall|rss|pareto>     Override metric (wall, rss, or pareto)\n  --max-rss-regression <RATIO>   Reject if peak RSS exceeds RATIO x reference (e.g. 1.05)\n  --max-wall-regression <RATIO>  Reject if wall time exceeds RATIO x reference (e.g. 1.05)\n  --pairs <N>                    Override interleaved A/B pairs\n  --warmup <N>                   Override warmup pairs\n  --min-speedup <RATIO>          Override min speedup threshold\n  --alpha <P>                    Override Mann-Whitney alpha\n  --path <DIR>                   Target repository directory\n  --json                         Emit raw JSON output"
@@ -139,6 +142,9 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
         ),
         "snapshot-diff" => println!(
             "USAGE:\n  oa snapshot-diff <BASE_SNAPSHOT> <CAND_SNAPSHOT> [OPTIONS]\n  oa snapshot-diff --baseline <BASE.json> --candidate <CAND.json> [OPTIONS]\n\nStatistically compares two saved oa benchmark JSON snapshots offline without executing commands.\nExits 0 by default, or 2 when --fail-on-regression is set and the candidate regresses.\n\nOPTIONS:\n  --baseline <FILE>                                     Baseline snapshot JSON path (alternative to 1st positional arg)\n  --candidate <FILE>                                    Candidate snapshot JSON path (alternative to 2nd positional arg)\n  --metric <wall|rss|pareto>                            Metric to compare: wall (ms, default), rss (peak KiB), or pareto\n  --min-speedup <RATIO>                                 Minimum 95% CI lower-bound ratio (default 1.03)\n  --min-effect-pct <PCT>                                Minimum effect size in percent (converts to min-speedup 1 + PCT/100)\n  --max-regression-pct <PCT>                            Fail wall guardrail if candidate median regresses more than PCT percent\n  --max-wall-regression <RATIO>                         Fail wall guardrail if candidate wall exceeds RATIO x baseline (e.g. 1.05)\n  --max-rss-pct <PCT>                                   Fail RSS guardrail if peak RSS regresses more than PCT percent\n  --max-rss-regression <RATIO>                          Fail RSS guardrail if peak RSS exceeds RATIO x baseline (e.g. 1.05)\n  --alpha <P>                                           Mann-Whitney U two-sided alpha threshold (default 0.01)\n  --check-output                                        Fail if baseline and candidate stdout SHA-256 hashes differ\n  --fail-on-regression                                  Exit non-zero (code 2) if verdict is Slower\n  --format <text|json|md|html|junit|sarif|csv|svg>      Primary output format (default text; md/markdown accepted)\n  --html <FILE>                                         Also write a self-contained dark/light HTML report to FILE\n  --junit <FILE>                                        Also write a JUnit XML report to FILE\n  --sarif <FILE>                                        Also write a SARIF 2.1.0 report to FILE\n  --csv <FILE>                                          Also write raw snapshot samples as CSV to FILE\n  --svg <FILE>                                          Also write a dark/light SVG comparison chart to FILE\n  --theme <auto|dark|light>                             Color theme for HTML/SVG output (default dark; auto -> dark)\n  --no-footer                                           Omit the one-line attribution footer from Markdown output\n  -o, --out <FILE>                                      Write primary formatted output to FILE instead of stdout\n  --json                                                Shorthand for --format json"
+        ),
+        "snapshot-info" => println!(
+            "USAGE:\n  oa snapshot-info <SNAPSHOT_OR_DIR...> [OPTIONS]\n\nInspects metadata, timing distributions, Peak RSS, and output SHA-256 hashes for 1 or more saved oa benchmark snapshots offline.\n\nOPTIONS:\n  --sort <none|time|name>       Snapshot ordering: none (CLI/sorted-dir order, default), time, or name\n  --format <text|json|md|csv>   Output format (default text; md/markdown accepted)\n  --csv <FILE>                  Also write RFC 4180 CSV summary to FILE\n  -o, --out <FILE>              Write summary report to FILE instead of stdout\n  --json                        Shorthand for --format json"
         ),
         "suite" => println!(
             "USAGE:\n  oa suite [CONFIG] [OPTIONS]\n  oa suite --init [PATH] [--force]\n\nRuns a declarative multi-benchmark suite defined in CONFIG (defaults to oa.toml).\nExits 0 when all gates pass or 2 when any benchmark fails regression, budget, or output-equivalence checks.\n\nOPTIONS:\n  --init                                        Write a documented starter oa.toml (refuses to overwrite without --force)\n  --force                                       Overwrite an existing config file when used with --init\n  --config <FILE>                               Path to oa.toml suite config (alternative to positional CONFIG)\n  --filter <NAME_OR_GLOB>                       Run only benchmarks matching name or glob (repeatable)\n  --tag <TAG>                                   Run only benchmarks with TAG (repeatable)\n  --dry-run                                     Validate oa.toml and print execution plan without running commands\n  --fail-fast                                   Stop after the first failing benchmark\n  --save-snapshots <DIR>                        Save each candidate snapshot to <DIR>/<name>.json for oa trend\n  --format <text|json|md|csv|html|sarif|junit>  Output format (default text; md/markdown accepted)\n  --csv <FILE>                                  Also write RFC 4180 CSV report to FILE\n  --html <FILE>                                 Also write a self-contained dark/light HTML dashboard to FILE\n  --sarif <FILE>                                Also write a SARIF 2.1.0 report to FILE\n  --junit <FILE>                                Also write a JUnit XML report to FILE\n  --theme <auto|dark|light>                     Color theme for HTML output (default dark)\n  -o, --out <FILE>                              Write suite report to FILE instead of stdout\n  --json                                        Shorthand for --format json"
@@ -705,6 +711,7 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut format = ProfileDiffFormat::Text;
             let mut theme = SvgTheme::Dark;
             let mut out_path: Option<String> = None;
+            let mut csv_out_path: Option<String> = None;
 
             let mut i = 0;
             let mut after_dd = false;
@@ -746,6 +753,9 @@ fn run_cli() -> Result<ExitCode, String> {
                         let v = take_val(rest, &mut i, inline, "--format")?;
                         format = ProfileDiffFormat::parse_str(&v)?;
                     }
+                    "--csv" => {
+                        csv_out_path = Some(take_val(rest, &mut i, inline, "--csv")?);
+                    }
                     "--theme" => {
                         let v = take_val(rest, &mut i, inline, "--theme")?;
                         theme = SvgTheme::parse_str(&v)?;
@@ -780,6 +790,10 @@ fn run_cli() -> Result<ExitCode, String> {
                 inclusive,
             })?;
 
+            if let Some(ref file) = csv_out_path {
+                write_output_file(file, &render_profile_diff_csv(&rep), "profile-diff CSV")?;
+            }
+
             let rendered = match format {
                 ProfileDiffFormat::Text => render_profile_diff_text(&rep),
                 ProfileDiffFormat::Json => {
@@ -788,6 +802,7 @@ fn run_cli() -> Result<ExitCode, String> {
                     s
                 }
                 ProfileDiffFormat::Markdown => render_profile_diff_markdown(&rep),
+                ProfileDiffFormat::Csv => render_profile_diff_csv(&rep),
                 ProfileDiffFormat::Html => render_profile_diff_html(&rep, theme),
             };
 
@@ -2678,6 +2693,88 @@ fn run_cli() -> Result<ExitCode, String> {
             } else {
                 Ok(ExitCode::SUCCESS)
             }
+        }
+        "snapshot-info" => {
+            let mut inputs: Vec<String> = Vec::new();
+            let mut sort = TrendSort::None;
+            let mut format = SnapshotInfoFormat::Text;
+            let mut out_path: Option<String> = None;
+            let mut csv_out_path: Option<String> = None;
+
+            let mut i = 0;
+            let mut after_dd = false;
+            while i < rest.len() {
+                if after_dd {
+                    inputs.push(rest[i].clone());
+                    i += 1;
+                    continue;
+                }
+                if rest[i] == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                let (flag, inline) = split_flag_arg(&rest[i]);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "--sort" => {
+                        let v = take_val(rest, &mut i, inline, "--sort")?;
+                        sort = TrendSort::parse_str(&v)?;
+                    }
+                    "--format" => {
+                        let v = take_val(rest, &mut i, inline, "--format")?;
+                        format = SnapshotInfoFormat::parse_str(&v)?;
+                    }
+                    "--csv" => {
+                        csv_out_path = Some(take_val(rest, &mut i, inline, "--csv")?);
+                    }
+                    "-o" | "--out" => {
+                        out_path = Some(take_val(rest, &mut i, inline, flag)?);
+                    }
+                    "--json" => {
+                        reject_bool_value(flag, inline)?;
+                        format = SnapshotInfoFormat::Json;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown option '{}' for snapshot-info", rest[i]));
+                    }
+                    _ => inputs.push(rest[i].clone()),
+                }
+                i += 1;
+            }
+
+            let rep = inspect_snapshots(&inputs, sort)?;
+
+            if let Some(ref file) = csv_out_path {
+                write_output_file(
+                    file,
+                    &render_snapshot_info_csv(&rep),
+                    "snapshot-info CSV report",
+                )?;
+            }
+
+            let rendered = match format {
+                SnapshotInfoFormat::Text => render_snapshot_info_text(&rep),
+                SnapshotInfoFormat::Json => format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+                ),
+                SnapshotInfoFormat::Markdown => render_snapshot_info_markdown(&rep),
+                SnapshotInfoFormat::Csv => render_snapshot_info_csv(&rep),
+            };
+
+            if let Some(ref file) = out_path {
+                write_output_file(file, &rendered, "snapshot-info report")?;
+                println!("Wrote snapshot-info report to {file}");
+            } else {
+                print!("{rendered}");
+            }
+
+            Ok(ExitCode::SUCCESS)
         }
         "suite" => {
             let mut config_path: Option<String> = None;

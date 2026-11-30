@@ -9,7 +9,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::profiler::ProfileReport;
-use crate::session::{escape_md_table_cell, format_md_code_span, ProfileResponse};
+use crate::session::{
+    escape_csv_field, escape_md_table_cell, format_md_code_span, ProfileResponse,
+};
 
 /// Maximum folded-stack lines accepted to bound memory on adversarial inputs.
 const MAX_FOLDED_LINES: usize = 2_000_000;
@@ -114,6 +116,7 @@ pub enum ProfileDiffFormat {
     Text,
     Json,
     Markdown,
+    Csv,
     Html,
 }
 
@@ -123,9 +126,10 @@ impl ProfileDiffFormat {
             "text" | "table" => Ok(Self::Text),
             "json" => Ok(Self::Json),
             "md" | "markdown" => Ok(Self::Markdown),
+            "csv" => Ok(Self::Csv),
             "html" => Ok(Self::Html),
             other => Err(format!(
-                "invalid --format '{other}' for profile-diff: expected text, json, md, markdown, or html"
+                "invalid --format '{other}' for profile-diff: expected text, json, md, markdown, csv, or html"
             )),
         }
     }
@@ -143,6 +147,16 @@ pub enum HotspotStatus {
 }
 
 impl HotspotStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Regressed => "regressed",
+            Self::Improved => "improved",
+            Self::Added => "added",
+            Self::Removed => "removed",
+            Self::Unchanged => "unchanged",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Regressed => "REGRESSED",
@@ -1326,6 +1340,44 @@ pub fn render_profile_diff_markdown(rep: &ProfileDiffReport) -> String {
     out
 }
 
+fn format_csv_sample_num(val: f64) -> String {
+    let v = sanitize_non_neg(val);
+    if (v - v.round()).abs() < 1e-6 {
+        format!("{:.0}", v.round())
+    } else {
+        format!("{v:.2}")
+    }
+}
+
+/// Renders an RFC 4180 CSV report for `oa profile-diff --format csv` and `--csv <FILE>`.
+pub fn render_profile_diff_csv(rep: &ProfileDiffReport) -> String {
+    let mut out = String::with_capacity(128 + rep.entries.len() * 84);
+    out.push_str(
+        "frame,baseline_pct,candidate_pct,delta_pct,baseline_samples,candidate_samples,status\n",
+    );
+    for e in &rep.entries {
+        let base_pct = sanitize_pct(e.base_pct);
+        let cand_pct = sanitize_pct(e.cand_pct);
+        let delta_pct = if e.delta_pp.is_finite() {
+            e.delta_pp.clamp(-100.0, 100.0)
+        } else {
+            0.0
+        };
+        let _ = writeln!(
+            out,
+            "{},{:.2},{:.2},{:.2},{},{},{}",
+            escape_csv_field(&e.function),
+            base_pct,
+            cand_pct,
+            delta_pct,
+            format_csv_sample_num(e.base_samples),
+            format_csv_sample_num(e.cand_samples),
+            escape_csv_field(e.status.as_str()),
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1596,5 +1648,84 @@ main;fast_hash 50
             serde_json::to_string(&mem_rep).unwrap(),
             "streaming disk fast-path must match in-memory BTreeMap path bit-for-bit"
         );
+    }
+
+    #[test]
+    fn profile_diff_csv_escapes_rfc4180_and_sanitizes_nonfinite() {
+        let rep = ProfileDiffReport {
+            base_label: "base.folded".to_string(),
+            cand_label: "cand.folded".to_string(),
+            base_format: ProfileSourceFormat::FoldedStacks,
+            cand_format: ProfileSourceFormat::FoldedStacks,
+            unit: "samples".to_string(),
+            inclusive: false,
+            top: 20,
+            min_delta_pp: 0.5,
+            base_total_samples: 100.0,
+            cand_total_samples: 100.0,
+            total_functions: 2,
+            displayed_functions: 2,
+            regressed_count: 1,
+            improved_count: 1,
+            added_count: 0,
+            removed_count: 0,
+            unchanged_count: 0,
+            entries: vec![
+                ProfileDiffEntry {
+                    function: "pkg::parse, \"quoted\"\nline2".to_string(),
+                    file: None,
+                    status: HotspotStatus::Regressed,
+                    base_samples: 20.0,
+                    cand_samples: 60.0,
+                    delta_samples: 40.0,
+                    base_pct: 20.0,
+                    cand_pct: 60.0,
+                    delta_pp: 40.0,
+                    base_self_samples: 20.0,
+                    cand_self_samples: 60.0,
+                    base_self_pct: 20.0,
+                    cand_self_pct: 60.0,
+                    self_delta_pp: 40.0,
+                    base_inclusive_samples: 20.0,
+                    cand_inclusive_samples: 60.0,
+                    base_inclusive_pct: 20.0,
+                    cand_inclusive_pct: 60.0,
+                    inclusive_delta_pp: 40.0,
+                },
+                ProfileDiffEntry {
+                    function: "pkg::nan_case".to_string(),
+                    file: None,
+                    status: HotspotStatus::Improved,
+                    base_samples: f64::NAN,
+                    cand_samples: f64::INFINITY,
+                    delta_samples: f64::NEG_INFINITY,
+                    base_pct: f64::NAN,
+                    cand_pct: f64::INFINITY,
+                    delta_pp: f64::NAN,
+                    base_self_samples: 0.0,
+                    cand_self_samples: 0.0,
+                    base_self_pct: 0.0,
+                    cand_self_pct: 0.0,
+                    self_delta_pp: 0.0,
+                    base_inclusive_samples: 0.0,
+                    cand_inclusive_samples: 0.0,
+                    base_inclusive_pct: 0.0,
+                    cand_inclusive_pct: 0.0,
+                    inclusive_delta_pp: 0.0,
+                },
+            ],
+        };
+        assert_eq!(
+            ProfileDiffFormat::parse_str("csv").unwrap(),
+            ProfileDiffFormat::Csv
+        );
+        let csv = render_profile_diff_csv(&rep);
+        assert!(csv.starts_with(
+            "frame,baseline_pct,candidate_pct,delta_pct,baseline_samples,candidate_samples,status\n"
+        ));
+        assert!(csv
+            .contains("\"pkg::parse, \"\"quoted\"\"\nline2\",20.00,60.00,40.00,20,60,regressed\n"));
+        assert!(csv.contains("pkg::nan_case,0.00,0.00,0.00,0,0,improved\n"));
+        assert!(!csv.contains("NaN") && !csv.contains("inf"));
     }
 }
