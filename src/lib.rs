@@ -9,6 +9,7 @@ pub mod doctor;
 pub mod git;
 pub mod guard;
 pub mod heaptrack;
+pub mod html;
 pub mod mcp;
 pub mod profiler;
 pub mod runner;

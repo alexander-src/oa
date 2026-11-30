@@ -1709,23 +1709,13 @@ pub fn render_markdown_report(path: Option<&str>) -> Result<String, String> {
     ))
 }
 
-/// Renders a dark or light SVG chart of the current optimization session.
-pub fn render_svg_report(
-    path: Option<&str>,
-    theme: crate::svg::SvgTheme,
-) -> Result<String, String> {
-    let root = resolve_root(path)?;
-    let config: SessionConfig = read_json(&oa_path(&root, "config.json"))?;
-    let baseline: BaselineRecord = read_json(&oa_path(&root, "baseline.json"))?;
-    let locks: FileLocks = read_json(&oa_path(&root, "locks.json"))?;
-    let ledger = get_ledger(path)?;
-
-    let repo_name = root
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("workspace")
-        .to_string();
-
+pub(crate) fn build_session_svg_data(
+    repo_name: &str,
+    config: &SessionConfig,
+    baseline: &BaselineRecord,
+    ledger: &LedgerResponse,
+    locked_files: usize,
+) -> crate::svg::SvgChartData {
     let (baseline_value, best_value) = match config.metric {
         MetricTarget::Wall | MetricTarget::Pareto => {
             (ledger.baseline_median_ms, ledger.best_median_ms)
@@ -1787,8 +1777,8 @@ pub fn render_svg_report(
         });
     }
 
-    let data = crate::svg::SvgChartData {
-        repo_name,
+    crate::svg::SvgChartData {
+        repo_name: repo_name.to_string(),
         metric: config.metric,
         baseline_value,
         best_value,
@@ -1796,13 +1786,57 @@ pub fn render_svg_report(
         rss_before_kb: baseline.peak_rss_kb,
         rss_after_kb: config.best_peak_rss_kb,
         sha256_prefix: guard::hash_prefix(&baseline.output_snapshot.stdout_sha256, 16).to_string(),
-        locked_files: locks.files.len(),
+        locked_files,
         kept_count: ledger.kept_count,
         reverted_count: ledger.reverted_count,
         steps,
-    };
+    }
+}
 
+/// Renders a dark or light SVG chart of the current optimization session.
+pub fn render_svg_report(
+    path: Option<&str>,
+    theme: crate::svg::SvgTheme,
+) -> Result<String, String> {
+    let root = resolve_root(path)?;
+    let config: SessionConfig = read_json(&oa_path(&root, "config.json"))?;
+    let baseline: BaselineRecord = read_json(&oa_path(&root, "baseline.json"))?;
+    let locks: FileLocks = read_json(&oa_path(&root, "locks.json"))?;
+    let ledger = get_ledger(path)?;
+
+    let repo_name = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("workspace");
+
+    let data = build_session_svg_data(repo_name, &config, &baseline, &ledger, locks.files.len());
     Ok(crate::svg::render_session_svg(&data, theme))
+}
+
+/// Renders a self-contained dark or light HTML report of the current optimization session.
+pub fn render_html_report(
+    path: Option<&str>,
+    theme: crate::svg::SvgTheme,
+) -> Result<String, String> {
+    let root = resolve_root(path)?;
+    let config: SessionConfig = read_json(&oa_path(&root, "config.json"))?;
+    let baseline: BaselineRecord = read_json(&oa_path(&root, "baseline.json"))?;
+    let locks: FileLocks = read_json(&oa_path(&root, "locks.json"))?;
+    let ledger = get_ledger(path)?;
+
+    let repo_name = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("workspace");
+
+    Ok(crate::html::render_session_html(
+        repo_name,
+        &config,
+        &baseline,
+        &ledger,
+        locks.files.len(),
+        theme,
+    ))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2589,6 +2623,696 @@ pub fn render_compare_csv(res: &CompareResult) -> String {
     out
 }
 
+/// Parameters for a standalone multi-candidate interleaved matrix comparison.
+#[derive(Debug, Clone)]
+pub struct CompareMatrixParams {
+    pub path: Option<String>,
+    pub commands: Vec<String>,
+    pub env_vars: Vec<(String, String)>,
+    pub metric: MetricTarget,
+    pub max_rss_regression: Option<f64>,
+    pub max_wall_regression: Option<f64>,
+    pub pairs: usize,
+    pub warmup: usize,
+    pub min_speedup: f64,
+    pub alpha: f64,
+    pub pin_core: Option<usize>,
+    pub check_output: bool,
+}
+
+/// Parameters for comparing multiple git revisions in a balanced round-robin matrix.
+#[derive(Debug, Clone)]
+pub struct CompareGitMatrixParams {
+    pub path: Option<String>,
+    pub git_refs: Vec<String>,
+    pub bench_cmd: String,
+    pub build_cmd: Option<String>,
+    pub copy_files: Vec<String>,
+    pub env_vars: Vec<(String, String)>,
+    pub metric: MetricTarget,
+    pub max_rss_regression: Option<f64>,
+    pub max_wall_regression: Option<f64>,
+    pub pairs: usize,
+    pub warmup: usize,
+    pub min_speedup: f64,
+    pub alpha: f64,
+    pub pin_core: Option<usize>,
+    pub check_output: bool,
+}
+
+/// Per-candidate result in a multi-candidate matrix comparison.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatrixCandidateResult {
+    pub index: usize,
+    pub rank: usize,
+    pub label: String,
+    pub is_baseline: bool,
+    pub verdict: stats::BenchVerdict,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub summary: SampleSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vs_baseline: Option<ComparisonStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_vs_baseline: Option<ComparisonStats>,
+    pub speedup_vs_baseline: f64,
+    pub ci95_low: f64,
+    pub ci95_high: f64,
+    pub mann_whitney_p: f64,
+    pub median_wall_ms: f64,
+    pub peak_rss_kb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rss_delta_pct: Option<f64>,
+    pub stdout_sha256: String,
+    pub matches_baseline_output: bool,
+}
+
+/// One balanced round-robin round in a multi-candidate matrix run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatrixRoundSample {
+    pub round: usize,
+    pub order: Vec<usize>,
+    pub values: Vec<f64>,
+}
+
+/// Result of a multi-candidate interleaved matrix comparison.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompareMatrixResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bench_cmd: Option<String>,
+    pub metric: MetricTarget,
+    pub host: HostInfo,
+    pub baseline_label: String,
+    pub baseline_stdout_sha256: String,
+    pub rounds: usize,
+    pub warmup: usize,
+    pub all_outputs_identical: bool,
+    pub fastest_label: String,
+    pub candidates: Vec<MatrixCandidateResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub round_samples: Vec<MatrixRoundSample>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Returns the cyclic round-robin execution order for `round` across `count` candidates.
+///
+/// Rotating `[0, 1, 2]`, `[1, 2, 0]`, `[2, 0, 1]`, ... places every candidate equally
+/// in each position across a full cycle to cancel linear host drift.
+pub fn matrix_round_order(count: usize, round: usize) -> Vec<usize> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let offset = round % count;
+    (0..count).map(|i| (offset + i) % count).collect()
+}
+
+fn finite_sort_key(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        f64::INFINITY
+    }
+}
+
+fn finite_ratio_desc_key(v: f64) -> f64 {
+    if v.is_finite() && v > 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
+
+/// Sorts matrix candidates fastest-to-slowest according to `metric` and assigns 1-based ranks.
+pub fn rank_matrix_candidates(candidates: &mut [MatrixCandidateResult], metric: MetricTarget) {
+    candidates.sort_by(|a, b| match metric {
+        MetricTarget::Wall | MetricTarget::Rss => finite_sort_key(a.summary.median_ms)
+            .total_cmp(&finite_sort_key(b.summary.median_ms))
+            .then_with(|| {
+                finite_ratio_desc_key(b.speedup_vs_baseline)
+                    .total_cmp(&finite_ratio_desc_key(a.speedup_vs_baseline))
+            })
+            .then_with(|| {
+                a.peak_rss_kb
+                    .unwrap_or(u64::MAX)
+                    .cmp(&b.peak_rss_kb.unwrap_or(u64::MAX))
+            })
+            .then_with(|| a.index.cmp(&b.index)),
+        MetricTarget::Pareto => {
+            let a_slower = !a.is_baseline && a.verdict == BenchVerdict::Slower;
+            let b_slower = !b.is_baseline && b.verdict == BenchVerdict::Slower;
+            a_slower
+                .cmp(&b_slower)
+                .then_with(|| {
+                    finite_sort_key(a.median_wall_ms).total_cmp(&finite_sort_key(b.median_wall_ms))
+                })
+                .then_with(|| {
+                    a.peak_rss_kb
+                        .unwrap_or(u64::MAX)
+                        .cmp(&b.peak_rss_kb.unwrap_or(u64::MAX))
+                })
+                .then_with(|| a.index.cmp(&b.index))
+        }
+    });
+    for (pos, cand) in candidates.iter_mut().enumerate() {
+        cand.rank = pos + 1;
+    }
+}
+
+struct MatrixExecEntry {
+    dir: PathBuf,
+    exec: String,
+    label: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_interleaved_matrix(
+    entries: &[MatrixExecEntry],
+    bench_cmd: Option<String>,
+    env_vars: &[(String, String)],
+    metric: MetricTarget,
+    max_rss_regression: Option<f64>,
+    max_wall_regression: Option<f64>,
+    pairs: usize,
+    warmup: usize,
+    min_speedup: f64,
+    alpha: f64,
+    pin_core: Option<usize>,
+    check_output: bool,
+) -> Result<CompareMatrixResult, String> {
+    if entries.len() < 2 {
+        return Err("matrix comparison requires at least 2 candidates".to_string());
+    }
+    let min_speedup = validate_min_speedup(min_speedup)?;
+    let alpha = validate_alpha(alpha)?;
+    let max_rss_regression =
+        validate_regression_guardrail("max_rss_regression", max_rss_regression)?;
+    let max_wall_regression =
+        validate_regression_guardrail("max_wall_regression", max_wall_regression)?;
+    let rounds = pairs.max(3);
+    let count = entries.len();
+    let require_rss = metric == MetricTarget::Rss
+        || metric == MetricTarget::Pareto
+        || max_rss_regression.is_some();
+    let measure_round_rss = require_rss
+        || (cfg!(target_os = "linux") && runner::has_gnu_time())
+        || (cfg!(target_os = "macos") && Path::new("/usr/bin/time").is_file());
+
+    let mut shas = Vec::with_capacity(count);
+    let mut rss_all_samples: Vec<Vec<u64>> = vec![Vec::new(); count];
+
+    // Initial probe for exit status, stdout SHA-256, and peak RSS capability.
+    for (idx, entry) in entries.iter().enumerate() {
+        let probe =
+            runner::run_command_with_env(&entry.exec, &entry.dir, pin_core, true, env_vars)?;
+        if probe.exit_code != 0 {
+            return Err(format!(
+                "candidate {} ({}) exited {}: {}",
+                idx + 1,
+                entry.label,
+                probe.exit_code,
+                snippet_output(&probe.stderr, 300)
+            ));
+        }
+        if require_rss && probe.peak_rss_kb.is_none() {
+            return Err(
+                "metric 'rss'/'pareto' or --max-rss-regression requires peak RSS measurement (/usr/bin/time or python3 on Linux/macOS; python Win32 K32GetProcessMemoryInfo on Windows)"
+                    .to_string(),
+            );
+        }
+        if let Some(kb) = probe.peak_rss_kb {
+            rss_all_samples[idx].push(kb);
+        }
+        shas.push(crate::sha256::sha256_hex(&probe.stdout));
+    }
+
+    let baseline_sha = shas[0].clone();
+    let matches_baseline: Vec<bool> = shas.iter().map(|s| s == &baseline_sha).collect();
+    let all_outputs_identical = matches_baseline.iter().all(|&m| m);
+    if check_output && !all_outputs_identical {
+        if let Some((idx, sha)) = shas
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, s)| *s != &baseline_sha)
+        {
+            return Err(format!(
+                "stdout SHA-256 mismatch: baseline ({})={}.. vs candidate {} ({})={}..",
+                entries[0].label,
+                guard::hash_prefix(&baseline_sha, 16),
+                idx + 1,
+                entries[idx].label,
+                guard::hash_prefix(sha, 16)
+            ));
+        }
+    }
+
+    // Balanced round-robin warmups.
+    for w in 0..warmup {
+        for idx in matrix_round_order(count, w) {
+            let entry = &entries[idx];
+            let out =
+                runner::run_command_with_env(&entry.exec, &entry.dir, pin_core, false, env_vars)?;
+            if out.exit_code != 0 {
+                return Err(format!(
+                    "candidate {} ({}) failed during warmup {} (exit {})",
+                    idx + 1,
+                    entry.label,
+                    w + 1,
+                    out.exit_code
+                ));
+            }
+        }
+    }
+
+    let mut wall_samples: Vec<Vec<f64>> = vec![Vec::with_capacity(rounds); count];
+    let mut round_rss_samples: Vec<Vec<f64>> = vec![Vec::with_capacity(rounds); count];
+    let mut round_samples = Vec::with_capacity(rounds);
+
+    // Balanced cyclic round-robin timed rounds.
+    for r in 0..rounds {
+        let order = matrix_round_order(count, r);
+        let mut round_values = vec![0.0; count];
+        for &idx in &order {
+            let entry = &entries[idx];
+            let out = runner::run_command_with_env(
+                &entry.exec,
+                &entry.dir,
+                pin_core,
+                measure_round_rss,
+                env_vars,
+            )?;
+            if out.exit_code != 0 {
+                return Err(format!(
+                    "candidate {} ({}) failed on round {} (exit {})",
+                    idx + 1,
+                    entry.label,
+                    r + 1,
+                    out.exit_code
+                ));
+            }
+            wall_samples[idx].push(out.wall_ms);
+            if let Some(kb) = out.peak_rss_kb {
+                rss_all_samples[idx].push(kb);
+            }
+            if measure_round_rss {
+                if let Some(kb) = out.peak_rss_kb {
+                    round_rss_samples[idx].push(kb as f64);
+                } else if require_rss {
+                    return Err("peak RSS measurement unavailable on this platform".to_string());
+                }
+            }
+            let primary_val = match metric {
+                MetricTarget::Wall | MetricTarget::Pareto => out.wall_ms,
+                MetricTarget::Rss => out.peak_rss_kb.ok_or_else(|| {
+                    "peak RSS measurement unavailable on this platform".to_string()
+                })? as f64,
+            };
+            round_values[idx] = primary_val;
+        }
+        round_samples.push(MatrixRoundSample {
+            round: r + 1,
+            order,
+            values: round_values,
+        });
+    }
+
+    let base_wall_summary = stats::summarize(&wall_samples[0]);
+    let base_rss_summary =
+        (round_rss_samples[0].len() == rounds).then(|| stats::summarize(&round_rss_samples[0]));
+    let base_primary_summary = if metric == MetricTarget::Rss {
+        base_rss_summary
+            .clone()
+            .unwrap_or_else(|| base_wall_summary.clone())
+    } else {
+        base_wall_summary.clone()
+    };
+    let baseline_peak_rss_kb = median_u64(&rss_all_samples[0]);
+
+    let mut warnings = Vec::new();
+    if metric == MetricTarget::Wall && base_wall_summary.median_ms < 15.0 {
+        warnings.push(format!(
+            "baseline median is {:.2} ms (<15 ms); process spawn overhead may dilute ratios (increase inner workload iterations for cleaner signal)",
+            base_wall_summary.median_ms
+        ));
+    }
+    if base_primary_summary.cv_pct > 8.0 {
+        warnings.push(format!(
+            "elevated run-to-run variance on baseline '{}' (CV {:.1}%); consider --pin-core or more --pairs",
+            entries[0].label, base_primary_summary.cv_pct
+        ));
+    }
+
+    let mut candidates = Vec::with_capacity(count);
+    candidates.push(MatrixCandidateResult {
+        index: 0,
+        rank: 1,
+        label: entries[0].label.clone(),
+        is_baseline: true,
+        verdict: BenchVerdict::Noise,
+        reason: Some("reference baseline".to_string()),
+        summary: base_primary_summary,
+        vs_baseline: None,
+        secondary_vs_baseline: None,
+        speedup_vs_baseline: 1.0,
+        ci95_low: 1.0,
+        ci95_high: 1.0,
+        mann_whitney_p: 1.0,
+        median_wall_ms: base_wall_summary.median_ms,
+        peak_rss_kb: baseline_peak_rss_kb,
+        rss_delta_pct: baseline_peak_rss_kb.map(|_| 0.0),
+        stdout_sha256: baseline_sha.clone(),
+        matches_baseline_output: true,
+    });
+
+    for idx in 1..count {
+        let wall_cmp =
+            stats::compare_samples(&wall_samples[0], &wall_samples[idx], min_speedup, alpha);
+        let rss_cmp =
+            if round_rss_samples[0].len() == rounds && round_rss_samples[idx].len() == rounds {
+                Some(stats::compare_samples(
+                    &round_rss_samples[0],
+                    &round_rss_samples[idx],
+                    min_speedup,
+                    alpha,
+                ))
+            } else {
+                None
+            };
+        let (primary_cmp, secondary_cmp, verdict, reason) = evaluate_joint_verdict(
+            metric,
+            wall_cmp,
+            rss_cmp,
+            max_rss_regression,
+            max_wall_regression,
+        )?;
+        let median_wall_ms = if metric == MetricTarget::Rss {
+            secondary_cmp
+                .as_ref()
+                .map(|s| s.candidate.median_ms)
+                .unwrap_or_else(|| stats::summarize(&wall_samples[idx]).median_ms)
+        } else {
+            primary_cmp.candidate.median_ms
+        };
+        let peak_rss_kb = median_u64(&rss_all_samples[idx]);
+        let rss_delta_pct = match (baseline_peak_rss_kb, peak_rss_kb) {
+            (Some(b), Some(c)) if b > 0 => Some(((c as f64 - b as f64) / b as f64) * 100.0),
+            _ => None,
+        };
+        if primary_cmp.candidate.cv_pct > 8.0 {
+            warnings.push(format!(
+                "elevated run-to-run variance on '{}' (CV {:.1}%); consider --pin-core or more --pairs",
+                entries[idx].label, primary_cmp.candidate.cv_pct
+            ));
+        }
+
+        let summary = primary_cmp.candidate.clone();
+        let speedup_vs_baseline = primary_cmp.paired_ratio_median;
+        let ci95_low = primary_cmp.ci95_low;
+        let ci95_high = primary_cmp.ci95_high;
+        let mann_whitney_p = primary_cmp.mann_whitney_p;
+
+        candidates.push(MatrixCandidateResult {
+            index: idx,
+            rank: idx + 1,
+            label: entries[idx].label.clone(),
+            is_baseline: false,
+            verdict,
+            reason: Some(reason),
+            summary,
+            vs_baseline: Some(primary_cmp),
+            secondary_vs_baseline: secondary_cmp,
+            speedup_vs_baseline,
+            ci95_low,
+            ci95_high,
+            mann_whitney_p,
+            median_wall_ms,
+            peak_rss_kb,
+            rss_delta_pct,
+            stdout_sha256: shas[idx].clone(),
+            matches_baseline_output: matches_baseline[idx],
+        });
+    }
+
+    rank_matrix_candidates(&mut candidates, metric);
+    let fastest_label = candidates
+        .first()
+        .map(|c| c.label.clone())
+        .unwrap_or_default();
+
+    Ok(CompareMatrixResult {
+        bench_cmd,
+        metric,
+        host: runner::collect_host_info(),
+        baseline_label: entries[0].label.clone(),
+        baseline_stdout_sha256: baseline_sha,
+        rounds,
+        warmup,
+        all_outputs_identical,
+        fastest_label,
+        candidates,
+        round_samples,
+        warnings,
+    })
+}
+
+/// Standalone balanced round-robin matrix comparison across 2+ shell commands (candidate 0 is baseline).
+pub fn compare_matrix(params: CompareMatrixParams) -> Result<CompareMatrixResult, String> {
+    if params.commands.len() < 2 {
+        return Err("compare matrix requires at least 2 commands".to_string());
+    }
+    let cwd = match params.path {
+        Some(p) => PathBuf::from(p),
+        None => std::env::current_dir().map_err(|e| format!("failed to get cwd: {e}"))?,
+    };
+    let entries: Vec<MatrixExecEntry> = params
+        .commands
+        .into_iter()
+        .map(|cmd| MatrixExecEntry {
+            dir: cwd.clone(),
+            label: cmd.clone(),
+            exec: cmd,
+        })
+        .collect();
+    run_interleaved_matrix(
+        &entries,
+        None,
+        &params.env_vars,
+        params.metric,
+        params.max_rss_regression,
+        params.max_wall_regression,
+        params.pairs,
+        params.warmup,
+        params.min_speedup,
+        params.alpha,
+        params.pin_core,
+        params.check_output,
+    )
+}
+
+/// Zero-setup balanced round-robin matrix comparison across 2+ git revisions (all shadow worktrees cleaned via RAII).
+pub fn compare_git_matrix(params: CompareGitMatrixParams) -> Result<CompareMatrixResult, String> {
+    if params.git_refs.len() < 2 {
+        return Err("compare --git-refs requires at least 2 git revisions".to_string());
+    }
+    if params.bench_cmd.trim().is_empty() {
+        return Err("compare --git-refs requires a non-empty --bench <CMD>".to_string());
+    }
+    let _ = validate_min_speedup(params.min_speedup)?;
+    let _ = validate_alpha(params.alpha)?;
+    let _ = validate_regression_guardrail("max_rss_regression", params.max_rss_regression)?;
+    let _ = validate_regression_guardrail("max_wall_regression", params.max_wall_regression)?;
+
+    let root = resolve_root(params.path.as_deref())?;
+    let seq = COMPARE_WT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+
+    let mut guards: Vec<TempWorktreeGuard> = Vec::with_capacity(params.git_refs.len());
+    let mut entries: Vec<MatrixExecEntry> = Vec::with_capacity(params.git_refs.len());
+
+    for (idx, rev) in params.git_refs.iter().enumerate() {
+        let sha = git::resolve_rev(&root, rev)?;
+        let wt = std::env::temp_dir().join(format!("oa-cmp-mat-{pid}-{seq}-{idx}"));
+        git::ensure_shadow_worktree(&root, &wt, &sha)?;
+        guards.push(TempWorktreeGuard {
+            root: root.clone(),
+            worktree: wt.clone(),
+        });
+        copy_extra_files(&root, &wt, &params.copy_files)?;
+        let label = format!("{rev} ({})", guard::hash_prefix(&sha, 8));
+        if let Some(ref build_cmd) = params.build_cmd {
+            let out = runner::run_command_with_env(build_cmd, &wt, None, false, &params.env_vars)?;
+            if out.exit_code != 0 {
+                return Err(format!(
+                    "build failed for {label} (exit {}): {}",
+                    out.exit_code,
+                    snippet_output(&out.stderr, 300)
+                ));
+            }
+        }
+        entries.push(MatrixExecEntry {
+            dir: wt,
+            exec: params.bench_cmd.clone(),
+            label,
+        });
+    }
+
+    let result = run_interleaved_matrix(
+        &entries,
+        Some(params.bench_cmd),
+        &params.env_vars,
+        params.metric,
+        params.max_rss_regression,
+        params.max_wall_regression,
+        params.pairs,
+        params.warmup,
+        params.min_speedup,
+        params.alpha,
+        params.pin_core,
+        params.check_output,
+    );
+    drop(guards);
+    result
+}
+
+/// Formats a multi-candidate `oa compare` matrix result as GitHub-flavored Markdown.
+pub fn render_matrix_markdown(res: &CompareMatrixResult) -> String {
+    render_matrix_markdown_with_footer(res, true)
+}
+
+/// Formats a multi-candidate `oa compare` matrix result as Markdown with an optional attribution footer.
+pub fn render_matrix_markdown_with_footer(
+    res: &CompareMatrixResult,
+    include_footer: bool,
+) -> String {
+    let unit = res.metric.unit();
+    let has_rss = res.candidates.iter().any(|c| c.peak_rss_kb.is_some());
+    let mut out = String::new();
+    out.push_str(&format!(
+        "### oa compare matrix (`{:?}`, {} candidates)\n\n",
+        res.metric,
+        res.candidates.len()
+    ));
+    if let Some(ref bcmd) = res.bench_cmd {
+        out.push_str(&format!(
+            "Command: {}\n\n",
+            format_md_code_span(bcmd, false)
+        ));
+    }
+    if has_rss {
+        out.push_str(&format!(
+            "| Rank | Candidate | Median ({unit}) | p95 / MAD ({unit}) | vs Baseline | 95% CI | p-value | Peak RSS | Output | Verdict |\n\
+             | ---: | --- | ---: | ---: | ---: | --- | ---: | ---: | --- | --- |\n"
+        ));
+    } else {
+        out.push_str(&format!(
+            "| Rank | Candidate | Median ({unit}) | p95 / MAD ({unit}) | vs Baseline | 95% CI | p-value | Output | Verdict |\n\
+             | ---: | --- | ---: | ---: | ---: | --- | ---: | --- | --- |\n"
+        ));
+    }
+
+    for c in &res.candidates {
+        let label = escape_md_table_cell(&c.label);
+        let ratio_cell = if c.is_baseline {
+            "baseline (1.00x)".to_string()
+        } else {
+            format!("**{:.2}x**", c.speedup_vs_baseline)
+        };
+        let ci_cell = if c.is_baseline {
+            "-".to_string()
+        } else {
+            format!("[{:.2}x, {:.2}x]", c.ci95_low, c.ci95_high)
+        };
+        let p_cell = if c.is_baseline {
+            "-".to_string()
+        } else {
+            format!("{:.4}", c.mann_whitney_p)
+        };
+        let output_cell = if c.is_baseline {
+            format!("`{}`", guard::hash_prefix(&c.stdout_sha256, 12))
+        } else if c.matches_baseline_output {
+            "identical".to_string()
+        } else {
+            format!("differs (`{}`)", guard::hash_prefix(&c.stdout_sha256, 12))
+        };
+        let verdict_cell = if c.is_baseline {
+            "Baseline".to_string()
+        } else {
+            format!("{:?}", c.verdict)
+        };
+        if has_rss {
+            let rss_cell = match (c.peak_rss_kb, c.rss_delta_pct, c.is_baseline) {
+                (Some(kb), _, true) => format!("{kb} KiB"),
+                (Some(kb), Some(pct), false) => format!("{kb} KiB ({pct:+.1}%)"),
+                (Some(kb), None, false) => format!("{kb} KiB"),
+                _ => "-".to_string(),
+            };
+            out.push_str(&format!(
+                "| #{} | {} | {:.2} | {:.2} / {:.2} | {} | {} | {} | {} | {} | {} |\n",
+                c.rank,
+                label,
+                c.summary.median_ms,
+                c.summary.p95_ms,
+                c.summary.mad_ms,
+                ratio_cell,
+                ci_cell,
+                p_cell,
+                rss_cell,
+                output_cell,
+                verdict_cell
+            ));
+        } else {
+            out.push_str(&format!(
+                "| #{} | {} | {:.2} | {:.2} / {:.2} | {} | {} | {} | {} | {} |\n",
+                c.rank,
+                label,
+                c.summary.median_ms,
+                c.summary.p95_ms,
+                c.summary.mad_ms,
+                ratio_cell,
+                ci_cell,
+                p_cell,
+                output_cell,
+                verdict_cell
+            ));
+        }
+    }
+
+    out.push_str(&format!(
+        "\nFastest: {} | n={} balanced round-robin rounds | Baseline SHA-256: `{}`\n",
+        format_md_code_span(&res.fastest_label, false),
+        res.rounds,
+        guard::hash_prefix(&res.baseline_stdout_sha256, 16)
+    ));
+    if include_footer {
+        out.push_str(
+            "\n<sub>Measured with <a href=\"https://github.com/alexander-src/oa\">oa</a> \
+             (round-robin interleaved matrix, Mann-Whitney U, SHA-256 output check).</sub>\n",
+        );
+    }
+    out
+}
+
+/// Formats raw round-robin samples from a multi-candidate matrix comparison as RFC 4180 CSV.
+pub fn render_matrix_csv(res: &CompareMatrixResult) -> String {
+    let unit = res.metric.unit();
+    let count = res.candidates.len();
+    let mut out = String::from("round,order");
+    for idx in 0..count {
+        out.push_str(&format!(",cand_{idx}_{unit}"));
+    }
+    out.push('\n');
+    for s in &res.round_samples {
+        let order_str: Vec<String> = s.order.iter().map(|i| i.to_string()).collect();
+        out.push_str(&format!("{},{}", s.round, order_str.join("-")));
+        for v in &s.values {
+            out.push_str(&format!(",{v:.4}"));
+        }
+        out.push('\n');
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffReport {
     pub repo_root: String,
@@ -3059,5 +3783,306 @@ mod tests {
 
         let _ = fs::remove_file(&counter_path);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn matrix_round_order_rotates_evenly_across_positions() {
+        assert!(matrix_round_order(0, 0).is_empty());
+        assert_eq!(matrix_round_order(1, 5), vec![0]);
+
+        assert_eq!(matrix_round_order(3, 0), vec![0, 1, 2]);
+        assert_eq!(matrix_round_order(3, 1), vec![1, 2, 0]);
+        assert_eq!(matrix_round_order(3, 2), vec![2, 0, 1]);
+        assert_eq!(matrix_round_order(3, 3), vec![0, 1, 2]);
+
+        // Across a full cycle of k rounds, every candidate appears in every slot exactly once.
+        let k = 4;
+        let mut counts = vec![vec![0usize; k]; k];
+        for r in 0..k {
+            let ord = matrix_round_order(k, r);
+            assert_eq!(ord.len(), k);
+            for (slot, &cand) in ord.iter().enumerate() {
+                counts[cand][slot] += 1;
+            }
+        }
+        for row in counts {
+            assert_eq!(row, vec![1, 1, 1, 1]);
+        }
+    }
+
+    #[test]
+    fn rank_matrix_candidates_orders_wall_rss_and_pareto_deterministically() {
+        let mk = |index: usize,
+                  label: &str,
+                  is_baseline: bool,
+                  verdict: BenchVerdict,
+                  median: f64,
+                  speedup: f64,
+                  wall: f64,
+                  rss: Option<u64>| MatrixCandidateResult {
+            index,
+            rank: 0,
+            label: label.to_string(),
+            is_baseline,
+            verdict,
+            reason: None,
+            summary: stats::summarize(&[median, median, median]),
+            vs_baseline: None,
+            secondary_vs_baseline: None,
+            speedup_vs_baseline: speedup,
+            ci95_low: speedup,
+            ci95_high: speedup,
+            mann_whitney_p: 0.01,
+            median_wall_ms: wall,
+            peak_rss_kb: rss,
+            rss_delta_pct: None,
+            stdout_sha256: "aaaa".to_string(),
+            matches_baseline_output: true,
+        };
+
+        // Wall ranking: lowest median first; NaN goes last.
+        let mut wall_cands = vec![
+            mk(
+                0,
+                "base",
+                true,
+                BenchVerdict::Noise,
+                100.0,
+                1.0,
+                100.0,
+                None,
+            ),
+            mk(
+                1,
+                "slow",
+                false,
+                BenchVerdict::Slower,
+                160.0,
+                0.625,
+                160.0,
+                None,
+            ),
+            mk(
+                2,
+                "fast",
+                false,
+                BenchVerdict::Faster,
+                35.0,
+                2.86,
+                35.0,
+                None,
+            ),
+            mk(
+                3,
+                "nan_cand",
+                false,
+                BenchVerdict::Noise,
+                f64::NAN,
+                1.0,
+                f64::NAN,
+                None,
+            ),
+        ];
+        wall_cands[3].summary.median_ms = f64::NAN;
+        rank_matrix_candidates(&mut wall_cands, MetricTarget::Wall);
+        let labels: Vec<&str> = wall_cands.iter().map(|c| c.label.as_str()).collect();
+        let ranks: Vec<usize> = wall_cands.iter().map(|c| c.rank).collect();
+        assert_eq!(labels, vec!["fast", "base", "slow", "nan_cand"]);
+        assert_eq!(ranks, vec![1, 2, 3, 4]);
+
+        // RSS ranking: lowest KiB median first.
+        let mut rss_cands = vec![
+            mk(
+                0,
+                "base",
+                true,
+                BenchVerdict::Noise,
+                8192.0,
+                1.0,
+                50.0,
+                Some(8192),
+            ),
+            mk(
+                1,
+                "bloated",
+                false,
+                BenchVerdict::Slower,
+                12288.0,
+                0.67,
+                40.0,
+                Some(12288),
+            ),
+            mk(
+                2,
+                "lean",
+                false,
+                BenchVerdict::Faster,
+                4096.0,
+                2.0,
+                52.0,
+                Some(4096),
+            ),
+        ];
+        rank_matrix_candidates(&mut rss_cands, MetricTarget::Rss);
+        let rss_labels: Vec<&str> = rss_cands.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(rss_labels, vec!["lean", "base", "bloated"]);
+
+        // Pareto ranking: guardrail-violating (Slower) candidate is demoted behind valid candidates.
+        let mut pareto_cands = vec![
+            mk(
+                0,
+                "base",
+                true,
+                BenchVerdict::Noise,
+                100.0,
+                1.0,
+                100.0,
+                Some(8192),
+            ),
+            mk(
+                1,
+                "fast_but_rss_violation",
+                false,
+                BenchVerdict::Slower,
+                30.0,
+                3.33,
+                30.0,
+                Some(32768),
+            ),
+            mk(
+                2,
+                "pareto_win",
+                false,
+                BenchVerdict::Faster,
+                60.0,
+                1.67,
+                60.0,
+                Some(6144),
+            ),
+        ];
+        rank_matrix_candidates(&mut pareto_cands, MetricTarget::Pareto);
+        let pareto_labels: Vec<&str> = pareto_cands.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(
+            pareto_labels,
+            vec!["pareto_win", "base", "fast_but_rss_violation"]
+        );
+    }
+
+    #[test]
+    fn render_matrix_markdown_and_csv_escape_and_format_cleanly() {
+        let res = CompareMatrixResult {
+            bench_cmd: Some("run `bench` | pipe\n# injected".to_string()),
+            metric: MetricTarget::Wall,
+            host: runner::HostInfo {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                cpu_model: "CPU".to_string(),
+                logical_cpus: 4,
+            },
+            baseline_label: "v1 | `base`".to_string(),
+            baseline_stdout_sha256: "abcdef0123456789abcdef0123456789".to_string(),
+            rounds: 3,
+            warmup: 1,
+            all_outputs_identical: false,
+            fastest_label: "v2 | `fast`".to_string(),
+            candidates: vec![
+                MatrixCandidateResult {
+                    index: 1,
+                    rank: 1,
+                    label: "v2 | `fast`".to_string(),
+                    is_baseline: false,
+                    verdict: BenchVerdict::Faster,
+                    reason: None,
+                    summary: stats::summarize(&[40.0, 41.0, 39.0]),
+                    vs_baseline: None,
+                    secondary_vs_baseline: None,
+                    speedup_vs_baseline: 2.5,
+                    ci95_low: 2.4,
+                    ci95_high: 2.6,
+                    mann_whitney_p: 0.002,
+                    median_wall_ms: 40.0,
+                    peak_rss_kb: Some(4096),
+                    rss_delta_pct: Some(-20.0),
+                    stdout_sha256: "abcdef0123456789abcdef0123456789".to_string(),
+                    matches_baseline_output: true,
+                },
+                MatrixCandidateResult {
+                    index: 0,
+                    rank: 2,
+                    label: "v1 | `base`".to_string(),
+                    is_baseline: true,
+                    verdict: BenchVerdict::Noise,
+                    reason: None,
+                    summary: stats::summarize(&[100.0, 101.0, 99.0]),
+                    vs_baseline: None,
+                    secondary_vs_baseline: None,
+                    speedup_vs_baseline: 1.0,
+                    ci95_low: 1.0,
+                    ci95_high: 1.0,
+                    mann_whitney_p: 1.0,
+                    median_wall_ms: 100.0,
+                    peak_rss_kb: Some(5120),
+                    rss_delta_pct: Some(0.0),
+                    stdout_sha256: "abcdef0123456789abcdef0123456789".to_string(),
+                    matches_baseline_output: true,
+                },
+                MatrixCandidateResult {
+                    index: 2,
+                    rank: 3,
+                    label: "v3_bad_out".to_string(),
+                    is_baseline: false,
+                    verdict: BenchVerdict::Slower,
+                    reason: None,
+                    summary: stats::summarize(&[120.0, 121.0, 119.0]),
+                    vs_baseline: None,
+                    secondary_vs_baseline: None,
+                    speedup_vs_baseline: 0.83,
+                    ci95_low: 0.80,
+                    ci95_high: 0.86,
+                    mann_whitney_p: 0.004,
+                    median_wall_ms: 120.0,
+                    peak_rss_kb: None,
+                    rss_delta_pct: None,
+                    stdout_sha256: "9999".to_string(),
+                    matches_baseline_output: false,
+                },
+            ],
+            round_samples: vec![
+                MatrixRoundSample {
+                    round: 1,
+                    order: vec![0, 1, 2],
+                    values: vec![100.0, 40.0, 120.0],
+                },
+                MatrixRoundSample {
+                    round: 2,
+                    order: vec![1, 2, 0],
+                    values: vec![101.0, 41.0, 121.0],
+                },
+                MatrixRoundSample {
+                    round: 3,
+                    order: vec![2, 0, 1],
+                    values: vec![99.0, 39.0, 119.0],
+                },
+            ],
+            warnings: Vec::new(),
+        };
+
+        let md = render_matrix_markdown(&res);
+        assert!(md.contains("oa compare matrix"));
+        assert!(md.contains("v2 \\| \\`fast\\`"));
+        assert!(md.contains("differs (`9999`)"));
+        assert!(!md.contains("\n# injected"));
+        assert!(md.contains("Measured with"));
+
+        let md_no_footer = render_matrix_markdown_with_footer(&res, false);
+        assert!(!md_no_footer.contains("Measured with"));
+
+        let csv = render_matrix_csv(&res);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "round,order,cand_0_ms,cand_1_ms,cand_2_ms");
+        assert!(lines[1].starts_with("1,0-1-2,"));
+        assert!(lines[2].starts_with("2,1-2-0,"));
+        assert!(lines[3].starts_with("3,2-0-1,"));
     }
 }

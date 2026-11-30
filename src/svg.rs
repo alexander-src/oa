@@ -1,6 +1,7 @@
 use crate::heaptrack::HeapDiff;
 use crate::profiler::ProfileDiff;
-use crate::session::{CompareResult, MetricTarget};
+use crate::session::{CompareMatrixResult, CompareResult, MetricTarget};
+use crate::stats::BenchVerdict;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SvgTheme {
@@ -816,6 +817,302 @@ pub fn render_compare_svg(res: &CompareResult, theme: SvgTheme) -> String {
     render_bar_chart_svg(&data, &chrome, theme)
 }
 
+/// Renders a self-contained dark or light SVG bar chart for a multi-candidate `oa compare` matrix.
+pub fn render_matrix_svg(res: &CompareMatrixResult, theme: SvgTheme) -> String {
+    let (
+        bg,
+        border,
+        divider,
+        text_primary,
+        text_secondary,
+        text_muted,
+        track_bg,
+        bar_base,
+        bar_good,
+        bar_neutral,
+        bar_regress,
+        pill_bg,
+    ) = match theme {
+        SvgTheme::Dark => (
+            "#0d1117",
+            "#30363d",
+            "#21262d",
+            "#e6edf3",
+            "#8b949e",
+            "#6e7681",
+            "#161b22",
+            "#30363d",
+            if res.metric == MetricTarget::Rss {
+                "#58a6ff"
+            } else {
+                "#3fb950"
+            },
+            "#8b949e",
+            "#f85149",
+            "#161b22",
+        ),
+        SvgTheme::Light => (
+            "#ffffff",
+            "#d0d7de",
+            "#eaeef2",
+            "#1f2328",
+            "#57606a",
+            "#6e7781",
+            "#f6f8fa",
+            "#d8dee4",
+            if res.metric == MetricTarget::Rss {
+                "#0969da"
+            } else {
+                "#1a7f37"
+            },
+            "#57606a",
+            "#cf222e",
+            "#f6f8fa",
+        ),
+    };
+
+    let width = 820usize;
+    let bar_x = 246usize;
+    let bar_max_w = 340.0f64;
+    let row_h = 46usize;
+    let shown: Vec<_> = res.candidates.iter().take(16).collect();
+    let max_val = shown
+        .iter()
+        .map(|c| sanitize_non_negative(c.summary.median_ms))
+        .fold(0.0f64, f64::max);
+
+    let header_h = 74usize;
+    let footer_h = 50usize;
+    let height = header_h + shown.len().max(1) * row_h + footer_h;
+
+    let metric_label = match res.metric {
+        MetricTarget::Wall => "wall latency",
+        MetricTarget::Rss => "peak RSS",
+        MetricTarget::Pareto => "pareto (wall + RSS)",
+    };
+    let headline = res
+        .bench_cmd
+        .as_deref()
+        .map(|b| format!("oa compare matrix: {}", truncate_chars(b, 34)))
+        .unwrap_or_else(|| format!("oa compare matrix ({metric_label})"));
+    let subtitle = format!(
+        "Balanced round-robin ({} candidates, n={} rounds) | shorter bar is better",
+        res.candidates.len(),
+        res.rounds
+    );
+
+    let top_gain = shown
+        .first()
+        .map(|c| sanitize_ratio(c.speedup_vs_baseline))
+        .unwrap_or(1.0);
+    let top_trend = classify_gain(top_gain);
+    let pill_text = if res.all_outputs_identical {
+        format!(
+            "#1: {top_gain:.2}x {} | SHA-256 {}",
+            gain_badge_phrase(top_gain, res.metric),
+            truncate_chars(&res.baseline_stdout_sha256, 12)
+        )
+    } else {
+        format!(
+            "#1: {top_gain:.2}x {} | stdout differs",
+            gain_badge_phrase(top_gain, res.metric)
+        )
+    };
+    let pill_color = if !res.all_outputs_identical || top_trend == GainTrend::Regression {
+        bar_regress
+    } else if top_trend == GainTrend::Improvement {
+        bar_good
+    } else {
+        bar_neutral
+    };
+    let pill_stroke = if !res.all_outputs_identical || top_trend == GainTrend::Regression {
+        bar_regress
+    } else {
+        border
+    };
+    let pill_w = (pill_text.chars().count() * 7 + 24).clamp(190, 340);
+    let pill_x = width - 24 - pill_w;
+
+    let mut svg = String::with_capacity(4096);
+    svg.push_str(&format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" role=\"img\" aria-label=\"{}\">\n",
+        xml_escape(&headline)
+    ));
+    svg.push_str("  <style>\n");
+    svg.push_str(&format!(
+        "    .title {{ font: 600 15px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: {text_primary}; }}\n"
+    ));
+    svg.push_str(&format!(
+        "    .sub {{ font: 400 11.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: {text_secondary}; }}\n"
+    ));
+    svg.push_str(&format!(
+        "    .label {{ font: 600 12.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: {text_primary}; }}\n"
+    ));
+    svg.push_str(&format!(
+        "    .meta {{ font: 400 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {text_muted}; }}\n"
+    ));
+    svg.push_str(&format!(
+        "    .val {{ font: 600 12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {text_primary}; }}\n"
+    ));
+    svg.push_str(&format!(
+        "    .gain {{ font: 700 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {bar_good}; }}\n"
+    ));
+    svg.push_str(&format!(
+        "    .neutral {{ font: 700 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {bar_neutral}; }}\n"
+    ));
+    svg.push_str(&format!(
+        "    .regress {{ font: 700 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {bar_regress}; }}\n"
+    ));
+    svg.push_str(&format!(
+        "    .pill {{ font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {pill_color}; }}\n"
+    ));
+    svg.push_str("  </style>\n");
+
+    svg.push_str(&format!(
+        "  <rect x=\"1\" y=\"1\" width=\"{}\" height=\"{}\" rx=\"10\" fill=\"{bg}\" stroke=\"{border}\" stroke-width=\"1.2\"/>\n",
+        width - 2,
+        height - 2
+    ));
+    svg.push_str(&format!(
+        "  <text x=\"24\" y=\"32\" class=\"title\">{}</text>\n",
+        xml_escape(&headline)
+    ));
+    svg.push_str(&format!(
+        "  <text x=\"24\" y=\"50\" class=\"sub\">{}</text>\n",
+        xml_escape(&subtitle)
+    ));
+    svg.push_str(&format!(
+        "  <rect x=\"{pill_x}\" y=\"18\" width=\"{pill_w}\" height=\"26\" rx=\"13\" fill=\"{pill_bg}\" stroke=\"{pill_stroke}\" stroke-width=\"1\"/>\n"
+    ));
+    svg.push_str(&format!(
+        "  <text x=\"{}\" y=\"35\" text-anchor=\"middle\" class=\"pill\">{}</text>\n",
+        pill_x + pill_w / 2,
+        xml_escape(&pill_text)
+    ));
+    svg.push_str(&format!(
+        "  <line x1=\"24\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{divider}\" stroke-width=\"1\"/>\n",
+        header_h - 8,
+        width - 24,
+        header_h - 8
+    ));
+
+    if shown.is_empty() {
+        svg.push_str(&format!(
+            "  <text x=\"24\" y=\"{}\" class=\"sub\">No matrix candidates recorded.</text>\n",
+            header_h + 24
+        ));
+    } else {
+        for (idx, c) in shown.iter().enumerate() {
+            let y = header_h + idx * row_h;
+            let val = sanitize_non_negative(c.summary.median_ms);
+            let gain = sanitize_ratio(c.speedup_vs_baseline);
+            let fill_w = bar_width(val, max_val, bar_max_w, 8.0);
+            let (fill_color, gain_class) = if c.is_baseline {
+                (bar_base, "meta")
+            } else if c.verdict == BenchVerdict::Slower {
+                (bar_regress, "regress")
+            } else {
+                match classify_gain(gain) {
+                    GainTrend::Improvement => (bar_good, "gain"),
+                    GainTrend::Neutral => (bar_neutral, "neutral"),
+                    GainTrend::Regression => (bar_regress, "regress"),
+                }
+            };
+
+            let row_label = format!("#{} {}", c.rank, truncate_chars(&c.label, 24));
+            let row_sub = if c.is_baseline {
+                "baseline".to_string()
+            } else {
+                let ci_lo = sanitize_non_negative(c.ci95_low);
+                let ci_hi = sanitize_non_negative(c.ci95_high);
+                let eq = if c.matches_baseline_output {
+                    ""
+                } else {
+                    " | differs"
+                };
+                format!("95% CI [{ci_lo:.2}x, {ci_hi:.2}x]{eq}")
+            };
+
+            svg.push_str(&format!(
+                "  <text x=\"24\" y=\"{}\" class=\"label\">{}</text>\n",
+                y + 18,
+                xml_escape(&row_label)
+            ));
+            svg.push_str(&format!(
+                "  <text x=\"24\" y=\"{}\" class=\"meta\">{}</text>\n",
+                y + 33,
+                xml_escape(&truncate_chars(&row_sub, 34))
+            ));
+            svg.push_str(&format!(
+                "  <rect x=\"{bar_x}\" y=\"{}\" width=\"{}\" height=\"14\" rx=\"4\" fill=\"{track_bg}\"/>\n",
+                y + 13,
+                bar_max_w as usize
+            ));
+            svg.push_str(&format!(
+                "  <rect x=\"{bar_x}\" y=\"{}\" width=\"{fill_w}\" height=\"14\" rx=\"4\" fill=\"{fill_color}\"/>\n",
+                y + 13
+            ));
+
+            let val_str = format_metric_value(val, res.metric);
+            let gain_str = if c.is_baseline {
+                "1.00x".to_string()
+            } else {
+                format!("{gain:.2}x")
+            };
+            let p_str = if c.is_baseline {
+                "baseline".to_string()
+            } else {
+                format!("p={:.4}", sanitize_prob(c.mann_whitney_p))
+            };
+
+            svg.push_str(&format!(
+                "  <text x=\"656\" y=\"{}\" text-anchor=\"end\" class=\"{gain_class}\">{}</text>\n",
+                y + 24,
+                xml_escape(&gain_str)
+            ));
+            svg.push_str(&format!(
+                "  <text x=\"{}\" y=\"{}\" text-anchor=\"end\" class=\"val\">{}</text>\n",
+                width - 24,
+                y + 18,
+                xml_escape(&val_str)
+            ));
+            svg.push_str(&format!(
+                "  <text x=\"{}\" y=\"{}\" text-anchor=\"end\" class=\"meta\">{}</text>\n",
+                width - 24,
+                y + 33,
+                xml_escape(&p_str)
+            ));
+        }
+    }
+
+    let footer_y = header_h + shown.len().max(1) * row_h + 6;
+    let eq_summary = if res.all_outputs_identical {
+        "all outputs identical"
+    } else {
+        "stdout differs"
+    };
+    let footer_left = format!(
+        "Fastest: {} | {eq_summary}",
+        truncate_chars(&res.fastest_label, 42)
+    );
+    svg.push_str(&format!(
+        "  <line x1=\"24\" y1=\"{footer_y}\" x2=\"{}\" y2=\"{footer_y}\" stroke=\"{divider}\" stroke-width=\"1\"/>\n",
+        width - 24
+    ));
+    svg.push_str(&format!(
+        "  <text x=\"24\" y=\"{}\" class=\"meta\">{}</text>\n",
+        footer_y + 24,
+        xml_escape(&footer_left)
+    ));
+    svg.push_str(&format!(
+        "  <text x=\"{}\" y=\"{}\" text-anchor=\"end\" class=\"meta\">generated by oa compare</text>\n",
+        width - 24,
+        footer_y + 24
+    ));
+    svg.push_str("</svg>\n");
+    svg
+}
+
 #[derive(Debug, Clone)]
 struct DivergingRow {
     label: String,
@@ -1097,7 +1394,9 @@ mod tests {
     use super::*;
     use crate::heaptrack::HeapSiteDelta;
     use crate::profiler::HotspotDelta;
-    use crate::stats::{BenchVerdict, ComparisonStats, SampleSummary};
+    use crate::runner::HostInfo;
+    use crate::session::MatrixCandidateResult;
+    use crate::stats::{ComparisonStats, SampleSummary};
 
     #[test]
     fn renders_profile_diff_svg_with_escaped_labels() {
@@ -1526,5 +1825,104 @@ mod tests {
         assert!(cmp_svg.contains("#ffffff"));
         assert!(!cmp_svg.contains("<script>"));
         assert!(cmp_svg.contains("&lt;script&gt;&amp;&quot;&apos;"));
+    }
+
+    #[test]
+    fn matrix_svg_escapes_xml_guards_nonfinite_and_styles_ranks() {
+        let xss = "<tag>&\"'";
+        let mat = CompareMatrixResult {
+            bench_cmd: Some(format!("bench {xss}")),
+            metric: MetricTarget::Wall,
+            host: HostInfo {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                cpu_model: "CPU".to_string(),
+                logical_cpus: 4,
+            },
+            baseline_label: format!("base {xss}"),
+            baseline_stdout_sha256: "0123456789abcdef".to_string(),
+            rounds: 6,
+            warmup: 1,
+            all_outputs_identical: true,
+            fastest_label: format!("fast {xss}"),
+            candidates: vec![
+                MatrixCandidateResult {
+                    index: 1,
+                    rank: 1,
+                    label: format!("fast {xss}"),
+                    is_baseline: false,
+                    verdict: BenchVerdict::Faster,
+                    reason: None,
+                    summary: make_summary(40.0),
+                    vs_baseline: None,
+                    secondary_vs_baseline: None,
+                    speedup_vs_baseline: 2.5,
+                    ci95_low: 2.3,
+                    ci95_high: 2.7,
+                    mann_whitney_p: 0.001,
+                    median_wall_ms: 40.0,
+                    peak_rss_kb: None,
+                    rss_delta_pct: None,
+                    stdout_sha256: "0123456789abcdef".to_string(),
+                    matches_baseline_output: true,
+                },
+                MatrixCandidateResult {
+                    index: 0,
+                    rank: 2,
+                    label: format!("base {xss}"),
+                    is_baseline: true,
+                    verdict: BenchVerdict::Noise,
+                    reason: None,
+                    summary: make_summary(100.0),
+                    vs_baseline: None,
+                    secondary_vs_baseline: None,
+                    speedup_vs_baseline: 1.0,
+                    ci95_low: 1.0,
+                    ci95_high: 1.0,
+                    mann_whitney_p: 1.0,
+                    median_wall_ms: 100.0,
+                    peak_rss_kb: None,
+                    rss_delta_pct: None,
+                    stdout_sha256: "0123456789abcdef".to_string(),
+                    matches_baseline_output: true,
+                },
+                MatrixCandidateResult {
+                    index: 2,
+                    rank: 3,
+                    label: "slow_nan".to_string(),
+                    is_baseline: false,
+                    verdict: BenchVerdict::Slower,
+                    reason: None,
+                    summary: make_summary(f64::NAN),
+                    vs_baseline: None,
+                    secondary_vs_baseline: None,
+                    speedup_vs_baseline: f64::INFINITY,
+                    ci95_low: f64::NEG_INFINITY,
+                    ci95_high: f64::NAN,
+                    mann_whitney_p: f64::NAN,
+                    median_wall_ms: 150.0,
+                    peak_rss_kb: None,
+                    rss_delta_pct: None,
+                    stdout_sha256: "0123456789abcdef".to_string(),
+                    matches_baseline_output: true,
+                },
+            ],
+            round_samples: Vec::new(),
+            warnings: Vec::new(),
+        };
+
+        let dark = render_matrix_svg(&mat, SvgTheme::Dark);
+        assert!(dark.starts_with("<svg ") && dark.ends_with("</svg>\n"));
+        assert!(dark.contains("#0d1117"));
+        assert!(dark.contains("#3fb950"));
+        assert!(dark.contains("#f85149"));
+        assert!(dark.contains("&lt;tag&gt;&amp;&quot;&apos;"));
+        assert!(!dark.contains("<tag>"));
+        assert!(!dark.contains("NaN") && !dark.contains("inf"));
+
+        let light = render_matrix_svg(&mat, SvgTheme::Light);
+        assert!(light.contains("#ffffff"));
+        assert!(light.contains("#1a7f37"));
+        assert!(light.contains("#cf222e"));
     }
 }
