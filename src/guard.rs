@@ -137,15 +137,29 @@ fn looks_like_protected_file(rel: &str) -> bool {
         return true;
     }
     let name = parts.last().copied().unwrap_or("");
+    let has_benchmark_suffix = name
+        .split_once("_benchmark.")
+        .map(|(_, ext)| !ext.is_empty())
+        .unwrap_or(false);
     name.starts_with("test_")
         || name.ends_with("_test.py")
         || name.ends_with("_test.rs")
         || name.ends_with("_test.go")
+        || name.ends_with("_test.c")
+        || name.ends_with("_test.cc")
+        || name.ends_with("_test.cpp")
+        || name.ends_with("_test.cxx")
         || name.ends_with(".test.js")
         || name.ends_with(".test.ts")
         || name.ends_with(".spec.js")
         || name.ends_with(".spec.ts")
         || name.starts_with("bench_")
+        || name.ends_with("_bench.rs")
+        || name.ends_with("_bench.py")
+        || name.ends_with(".bench.js")
+        || name.ends_with(".bench.ts")
+        || name.ends_with(".bench.mjs")
+        || has_benchmark_suffix
 }
 
 /// Hashes a protected file with CRLF->LF normalization for UTF-8 text files so
@@ -659,5 +673,48 @@ mod tests {
         assert!(!eq.stdout_match);
         assert!(!eq.files_match);
         assert!(eq.details.contains("1234"));
+    }
+
+    #[test]
+    fn looks_like_protected_file_covers_cpp_tests_and_suffix_benchmarks() {
+        for protected in [
+            "parser_test.c",
+            "lexer_test.cc",
+            "hash_test.cpp",
+            "codec_test.cxx",
+            r"src\PARSER_TEST.CPP",
+            "sort_bench.rs",
+            "parse_bench.py",
+            "json.bench.js",
+            "json.bench.ts",
+            "json.bench.mjs",
+            "trie_benchmark.rs",
+            "trie_benchmark.cpp",
+            "trie_benchmark.py",
+            "tests/integration.rs",
+            "benches/hot.rs",
+            "test_core.py",
+            "bench_core.py",
+        ] {
+            assert!(
+                looks_like_protected_file(protected),
+                "expected '{protected}' to be auto-locked"
+            );
+        }
+
+        for unprotected in [
+            "src/lib.rs",
+            "src/parser.c",
+            "src/lexer.cpp",
+            "src/app.py",
+            "src/index.ts",
+            "src/benchmark_notes.md",
+            "README.md",
+        ] {
+            assert!(
+                !looks_like_protected_file(unprotected),
+                "expected '{unprotected}' NOT to be auto-locked"
+            );
+        }
     }
 }
