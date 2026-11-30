@@ -24,6 +24,11 @@ oa \- Optimize Anything: cross-language profiling, equivalence-gated benchmarkin
 .RI [ OPTIONS ]
 .br
 .B oa
+.B snapshot\-info
+.I SNAPSHOT_OR_DIR ...
+.RI [ OPTIONS ]
+.br
+.B oa
 .B trend
 .I SNAPSHOT_OR_DIR ...
 .RI [ OPTIONS ]
@@ -149,8 +154,9 @@ Supports
 .BR \-\-top ,
 .BR \-\-min\-delta ,
 .BR \-\-inclusive ,
-.BR \-\-format " (" text|json|md|markdown|html ),
-.BR \-\-theme " (" dark|light ),
+.BR \-\-format " (" text|json|md|markdown|csv|html ),
+.BR \-\-csv ,
+.BR \-\-theme " (" auto|dark|light ),
 .BR \-o / \-\-out ,
 and
 .BR \-\-json .
@@ -321,6 +327,18 @@ Supports
 .BR \-\-svg ,
 .BR \-\-theme " (" auto|dark|light ),
 .BR \-\-no\-footer ,
+.BR \-o / \-\-out ,
+and
+.BR \-\-json .
+.TP
+.B snapshot\-info \fISNAPSHOT_OR_DIR\fR ... [OPTIONS]
+Inspect metadata, sample distributions (median, p95, IQR, CV%), Peak RSS, output SHA-256 hashes, host CPU details, and ISO-8601 timestamps across 1 or more saved benchmark snapshot JSON files (or directories of
+.B \&.json
+snapshots) offline without executing any commands.
+Supports
+.BR \-\-sort " (" none|time|name ),
+.BR \-\-format " (" text|json|md|markdown|csv ),
+.BR \-\-csv ,
 .BR \-o / \-\-out ,
 and
 .BR \-\-json .
@@ -633,6 +651,7 @@ Save a portable baseline snapshot on main, gate a candidate against it, and plot
 .PP
 .nf
 oa compare \-\-save\-snapshot snapshots/v1.json \-\-label v1.0 \-\- "python3 bench.py"
+oa snapshot\-info snapshots/v1.json \-\-format md
 oa compare \-\-baseline\-snapshot snapshots/v1.json \-\-check\-output \-\-fail\-on\-regression \-\- "python3 bench.py"
 oa snapshot\-diff snapshots/v1.json snapshots/v2.json \-\-fail\-on\-regression \-\-format junit \-\-out diff.junit.xml
 oa trend snapshots/ \-\-sort time \-\-threshold 5 \-\-fail\-on\-regression \-\-format html \-\-out trend.html
@@ -765,6 +784,7 @@ mod tests {
             "oa_profile_diff",
             "oa_suite",
             "snapshot\\-diff",
+            "snapshot\\-info",
             "\\-\\-max\\-regression\\-pct",
             "profile\\-diff",
             "\\-\\-min\\-delta",

@@ -13,8 +13,8 @@ use crate::html::{
 };
 use crate::junit::{render_compare_junit, render_suite_junit, render_trend_junit};
 use crate::profile_diff::{
-    render_profile_diff_markdown, render_profile_diff_text, run_profile_diff, ProfileDiffFormat,
-    ProfileDiffParams,
+    render_profile_diff_csv, render_profile_diff_markdown, render_profile_diff_text,
+    run_profile_diff, ProfileDiffFormat, ProfileDiffParams,
 };
 use crate::session::{
     checkpoint_session, clean_session, compare_commands_with_snapshot, compare_git_matrix,
@@ -429,8 +429,8 @@ fn tool_schemas() -> Value {
                     "top": { "type": "integer", "description": "Maximum number of hotspots to return (default 20)." },
                     "min_delta": { "type": "number", "description": "Minimum absolute percentage-point delta to display (default 0.5)." },
                     "inclusive": { "type": "boolean", "description": "Compare inclusive/cumulative share instead of self share (default false)." },
-                    "format": { "type": "string", "enum": ["json", "text", "md", "html"], "description": "Output format (default json)." },
-                    "theme": { "type": "string", "enum": ["dark", "light"], "description": "HTML color theme when format is 'html' (default dark)." }
+                    "format": { "type": "string", "enum": ["json", "text", "md", "csv", "html"], "description": "Output format (default json)." },
+                    "theme": { "type": "string", "enum": ["auto", "dark", "light"], "description": "HTML color theme when format is 'html' (default dark)." }
                 },
                 "required": ["base", "cand"]
             }
@@ -1242,6 +1242,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 }
                 ProfileDiffFormat::Text => Ok(render_profile_diff_text(&rep)),
                 ProfileDiffFormat::Markdown => Ok(render_profile_diff_markdown(&rep)),
+                ProfileDiffFormat::Csv => Ok(render_profile_diff_csv(&rep)),
                 ProfileDiffFormat::Html => Ok(render_profile_diff_html(&rep, theme)),
             }
         }

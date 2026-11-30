@@ -12,8 +12,8 @@ use oa::html::{
 };
 use oa::mcp::serve_rpc;
 use oa::profile_diff::{
-    compare_parsed_profiles, parse_profile_artifact_str, render_profile_diff_markdown,
-    render_profile_diff_text,
+    compare_parsed_profiles, parse_profile_artifact_str, render_profile_diff_csv,
+    render_profile_diff_markdown, render_profile_diff_text,
 };
 use oa::profiler::{
     parse_go_pprof_mem_top, parse_go_pprof_top, parse_macos_sample, parse_pahole_packable,
@@ -40,9 +40,10 @@ use oa::svg::{
     SvgTheme,
 };
 use oa::trend::{
-    compare_snapshots, parse_snapshot_str, render_snapshot_diff_text, render_trend_csv,
-    render_trend_markdown, render_trend_text, BenchmarkSnapshot, TrendPoint, TrendReport,
-    TrendSort, SNAPSHOT_SCHEMA_VERSION,
+    build_snapshot_info_report, compare_snapshots, parse_snapshot_str, render_snapshot_diff_text,
+    render_snapshot_info_csv, render_snapshot_info_markdown, render_snapshot_info_text,
+    render_trend_csv, render_trend_markdown, render_trend_text, BenchmarkSnapshot, TrendPoint,
+    TrendReport, TrendSort, SNAPSHOT_SCHEMA_VERSION,
 };
 
 struct Rng(u64);
@@ -1156,6 +1157,27 @@ fn fuzz_malformed_snapshots_and_trend_renders_over_1500_cases() {
         assert!(diff_html.starts_with("<!DOCTYPE html>") && !diff_html.contains("<script>"));
         assert!(diff_junit.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
         assert!(!diff_junit.contains("<script>"));
+
+        let info_rep = build_snapshot_info_report(
+            vec![(adv_a.clone(), s1), (adv_b.clone(), s2)],
+            if iter % 2 == 0 {
+                TrendSort::Time
+            } else {
+                TrendSort::Name
+            },
+        )
+        .expect("valid build_snapshot_info_report");
+        let info_txt = render_snapshot_info_text(&info_rep);
+        let info_md = render_snapshot_info_markdown(&info_rep);
+        let info_csv = render_snapshot_info_csv(&info_rep);
+        assert!(info_txt.starts_with("oa snapshot-info"));
+        assert!(info_md.starts_with("### oa Snapshot Info"));
+        assert!(info_csv.starts_with("label,path,command,runs,sample_count,"));
+        assert!(
+            !info_csv.contains(",NaN,")
+                && !info_csv.contains(",inf,")
+                && !info_csv.contains(",-inf,")
+        );
     }
 }
 
@@ -1252,11 +1274,16 @@ fn fuzz_profile_diff_and_env_audit_over_1500_cases() {
 
         let txt = render_profile_diff_text(&rep);
         let md = render_profile_diff_markdown(&rep);
+        let csv = render_profile_diff_csv(&rep);
         let svg = render_profile_hotspot_diff_svg(&rep, theme);
         let html = render_profile_diff_html(&rep, theme);
 
         assert!(txt.starts_with("oa profile-diff"));
         assert!(md.starts_with("### oa profile-diff"));
+        assert!(csv.starts_with(
+            "frame,baseline_pct,candidate_pct,delta_pct,baseline_samples,candidate_samples,status\n"
+        ));
+        assert!(!csv.contains(",NaN,") && !csv.contains(",inf,") && !csv.contains(",-inf,"));
         assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>\n"));
         assert!(!svg.contains("<script>"));
         assert!(html.starts_with("<!DOCTYPE html>") && !html.contains("<script>"));

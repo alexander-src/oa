@@ -124,6 +124,73 @@ pub struct SnapshotDiffParams {
     pub check_output: bool,
 }
 
+/// Output format for offline `oa snapshot-info`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SnapshotInfoFormat {
+    #[default]
+    Text,
+    Json,
+    Markdown,
+    Csv,
+}
+
+impl SnapshotInfoFormat {
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "text" | "table" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            "md" | "markdown" => Ok(Self::Markdown),
+            "csv" => Ok(Self::Csv),
+            other => Err(format!(
+                "invalid --format '{other}' for snapshot-info: expected text, json, md, markdown, or csv"
+            )),
+        }
+    }
+}
+
+/// Summarized metadata and distribution statistics for a single saved benchmark snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotInfoEntry {
+    pub source_path: String,
+    pub schema_version: u32,
+    pub label: String,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_sha: Option<String>,
+    pub created_at: String,
+    pub created_at_unix: u64,
+    pub host_os: String,
+    pub host_arch: String,
+    pub cpu_model: String,
+    pub logical_cpus: usize,
+    pub host_summary: String,
+    pub runs: usize,
+    pub sample_count: usize,
+    pub min_ms: f64,
+    pub median_ms: f64,
+    pub mean_ms: f64,
+    pub p95_ms: f64,
+    pub max_ms: f64,
+    pub mad_ms: f64,
+    pub iqr_ms: f64,
+    pub cv_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_rss_kib: Option<u64>,
+    pub peak_rss_sample_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_warnings: Vec<String>,
+}
+
+/// Offline inspection report across 1 or more saved benchmark snapshots (`oa snapshot-info`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotInfoReport {
+    pub schema_version: u32,
+    pub snapshot_count: usize,
+    pub snapshots: Vec<SnapshotInfoEntry>,
+}
+
 /// Ordering policy for `oa trend` snapshots.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1035,15 +1102,15 @@ pub fn render_snapshot_diff_text(res: &CompareResult) -> String {
     out
 }
 
-/// Loads snapshot files from a list of file and/or directory paths.
-pub fn load_snapshots_from_inputs(
+fn load_snapshots_from_inputs_min(
     inputs: &[String],
+    min_count: usize,
+    cmd_label: &str,
 ) -> Result<Vec<(String, BenchmarkSnapshot)>, String> {
     if inputs.is_empty() {
-        return Err(
-            "trend requires at least 2 snapshot JSON files (or a directory of .json snapshots)"
-                .to_string(),
-        );
+        return Err(format!(
+            "{cmd_label} requires at least {min_count} snapshot JSON file(s) (or a directory of .json snapshots)"
+        ));
     }
     let mut resolved_files: Vec<PathBuf> = Vec::new();
     for raw in inputs {
@@ -1079,9 +1146,9 @@ pub fn load_snapshots_from_inputs(
         }
     }
 
-    if resolved_files.len() < 2 {
+    if resolved_files.len() < min_count {
         return Err(format!(
-            "oa trend requires at least 2 snapshot files (found {})",
+            "{cmd_label} requires at least {min_count} snapshot file(s) (found {})",
             resolved_files.len()
         ));
     }
@@ -1092,6 +1159,239 @@ pub fn load_snapshots_from_inputs(
         loaded.push((file.to_string_lossy().to_string(), snap));
     }
     Ok(loaded)
+}
+
+/// Loads snapshot files from a list of file and/or directory paths (requiring at least 2 for `oa trend`).
+pub fn load_snapshots_from_inputs(
+    inputs: &[String],
+) -> Result<Vec<(String, BenchmarkSnapshot)>, String> {
+    load_snapshots_from_inputs_min(inputs, 2, "oa trend")
+}
+
+/// Loads 1 or more saved snapshot files (or directories of `.json` snapshots) for `oa snapshot-info`.
+pub fn load_snapshots_for_info(
+    inputs: &[String],
+) -> Result<Vec<(String, BenchmarkSnapshot)>, String> {
+    load_snapshots_from_inputs_min(inputs, 1, "oa snapshot-info")
+}
+
+fn clean_info_f64(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+/// Builds a `SnapshotInfoReport` from already-loaded `(source_path, BenchmarkSnapshot)` entries.
+pub fn build_snapshot_info_report(
+    mut loaded: Vec<(String, BenchmarkSnapshot)>,
+    sort: TrendSort,
+) -> Result<SnapshotInfoReport, String> {
+    if loaded.is_empty() {
+        return Err("oa snapshot-info requires at least 1 snapshot".to_string());
+    }
+    match sort {
+        TrendSort::Time => {
+            loaded.sort_by(|(pa, a), (pb, b)| {
+                a.created_at_unix
+                    .cmp(&b.created_at_unix)
+                    .then_with(|| a.label.cmp(&b.label))
+                    .then_with(|| pa.cmp(pb))
+            });
+        }
+        TrendSort::Name => {
+            loaded.sort_by(|(pa, a), (pb, b)| {
+                a.label
+                    .cmp(&b.label)
+                    .then_with(|| a.created_at_unix.cmp(&b.created_at_unix))
+                    .then_with(|| pa.cmp(pb))
+            });
+        }
+        TrendSort::None => {}
+    }
+
+    let mut snapshots = Vec::with_capacity(loaded.len());
+    for (source_path, snap) in loaded {
+        let s = &snap.wall_summary;
+        let sample_count = snap.wall_ms.len();
+        snapshots.push(SnapshotInfoEntry {
+            source_path,
+            schema_version: snap.schema_version,
+            label: snap.label,
+            command: snap.command,
+            git_sha: snap.git_sha,
+            created_at: snap.created_at,
+            created_at_unix: snap.created_at_unix,
+            host_summary: host_summary_str(&snap.host),
+            host_os: snap.host.os,
+            host_arch: snap.host.arch,
+            cpu_model: snap.host.cpu_model,
+            logical_cpus: snap.host.logical_cpus,
+            runs: sample_count,
+            sample_count,
+            min_ms: clean_info_f64(s.min_ms),
+            median_ms: clean_info_f64(s.median_ms),
+            mean_ms: clean_info_f64(s.mean_ms),
+            p95_ms: clean_info_f64(s.p95_ms),
+            max_ms: clean_info_f64(s.max_ms),
+            mad_ms: clean_info_f64(s.mad_ms),
+            iqr_ms: clean_info_f64(s.iqr_ms),
+            cv_pct: clean_info_f64(s.cv_pct),
+            peak_rss_kib: snap.peak_rss_median_kib,
+            peak_rss_sample_count: snap.peak_rss_kib.len(),
+            stdout_sha256: snap.stdout_sha256,
+            env_warnings: snap.env_warnings,
+        });
+    }
+
+    Ok(SnapshotInfoReport {
+        schema_version: SNAPSHOT_SCHEMA_VERSION,
+        snapshot_count: snapshots.len(),
+        snapshots,
+    })
+}
+
+/// Loads and inspects 1 or more saved benchmark snapshot JSON files or directories offline (`oa snapshot-info`).
+pub fn inspect_snapshots(inputs: &[String], sort: TrendSort) -> Result<SnapshotInfoReport, String> {
+    let loaded = load_snapshots_for_info(inputs)?;
+    build_snapshot_info_report(loaded, sort)
+}
+
+/// Renders a human-readable text report for `oa snapshot-info`.
+pub fn render_snapshot_info_text(rep: &SnapshotInfoReport) -> String {
+    let mut out = String::with_capacity(256 + rep.snapshots.len() * 240);
+    let plural = if rep.snapshot_count == 1 {
+        "snapshot"
+    } else {
+        "snapshots"
+    };
+    let _ = writeln!(out, "oa snapshot-info ({} {plural})", rep.snapshot_count);
+    for (idx, s) in rep.snapshots.iter().enumerate() {
+        if rep.snapshot_count > 1 {
+            let _ = writeln!(out, "\n[{}] {}", idx + 1, s.label);
+        }
+        let _ = writeln!(out, "Label   : {}", s.label);
+        let _ = writeln!(out, "Path    : {}", s.source_path);
+        let _ = writeln!(out, "Command : {}", s.command);
+        let _ = writeln!(
+            out,
+            "Wall    : {:.2} ms median (p95 {:.2} ms, IQR {:.2} ms, CV {:.2}%, n={})",
+            clean_info_f64(s.median_ms),
+            clean_info_f64(s.p95_ms),
+            clean_info_f64(s.iqr_ms),
+            clean_info_f64(s.cv_pct),
+            s.sample_count
+        );
+        if let Some(kb) = s.peak_rss_kib {
+            let _ = writeln!(
+                out,
+                "PeakRSS : {kb} KiB median (n={})",
+                s.peak_rss_sample_count
+            );
+        } else {
+            let _ = writeln!(out, "PeakRSS : n/a");
+        }
+        if let Some(ref sha) = s.stdout_sha256 {
+            let _ = writeln!(out, "SHA-256 : {}..", hash_prefix(sha, 16));
+        } else {
+            let _ = writeln!(out, "SHA-256 : n/a");
+        }
+        if let Some(ref git_sha) = s.git_sha {
+            let _ = writeln!(out, "GitSHA  : {git_sha}");
+        }
+        let _ = writeln!(out, "Host    : {}", s.host_summary);
+        let _ = writeln!(out, "Created : {}", s.created_at);
+        for w in &s.env_warnings {
+            let _ = writeln!(out, "EnvWarn : {w}");
+        }
+    }
+    out
+}
+
+/// Renders a GitHub-flavored Markdown summary table for `oa snapshot-info --format md`.
+pub fn render_snapshot_info_markdown(rep: &SnapshotInfoReport) -> String {
+    let mut out = String::with_capacity(256 + rep.snapshots.len() * 180);
+    let _ = writeln!(
+        out,
+        "### oa Snapshot Info ({} snapshot{})\n",
+        rep.snapshot_count,
+        if rep.snapshot_count == 1 { "" } else { "s" }
+    );
+    let _ = writeln!(
+        out,
+        "| Label | Path | Command | Runs | Median (ms) | p95 (ms) | IQR (ms) | CV % | Peak RSS | SHA-256 | Host | Created |"
+    );
+    let _ = writeln!(
+        out,
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |"
+    );
+    for s in &rep.snapshots {
+        let rss = s
+            .peak_rss_kib
+            .map(|kb| format!("{kb} KiB"))
+            .unwrap_or_else(|| "n/a".to_string());
+        let sha = s
+            .stdout_sha256
+            .as_deref()
+            .map(|h| format_md_code_span(&format!("{}..", hash_prefix(h, 12)), false))
+            .unwrap_or_else(|| "n/a".to_string());
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} | {} | {:.2} | {:.2} | {:.2} | {:.2}% | {} | {} | {} | {} |",
+            format_md_code_span(&s.label, true),
+            format_md_code_span(&s.source_path, true),
+            format_md_code_span(&s.command, true),
+            s.sample_count,
+            clean_info_f64(s.median_ms),
+            clean_info_f64(s.p95_ms),
+            clean_info_f64(s.iqr_ms),
+            clean_info_f64(s.cv_pct),
+            rss,
+            sha,
+            escape_md_table_cell(&s.host_summary),
+            escape_md_table_cell(&s.created_at),
+        );
+    }
+    out
+}
+
+/// Renders a strict RFC 4180 CSV report for `oa snapshot-info --format csv` and `--csv <FILE>`.
+pub fn render_snapshot_info_csv(rep: &SnapshotInfoReport) -> String {
+    let mut out = String::with_capacity(256 + rep.snapshots.len() * 200);
+    out.push_str(
+        "label,path,command,runs,sample_count,min_ms,median_ms,mean_ms,p95_ms,max_ms,mad_ms,iqr_ms,cv_pct,peak_rss_kib,stdout_sha256,git_sha,host,cpu_model,logical_cpus,created_at\n",
+    );
+    for s in &rep.snapshots {
+        let rss = s.peak_rss_kib.map(|kb| kb.to_string()).unwrap_or_default();
+        let sha = s.stdout_sha256.as_deref().unwrap_or("");
+        let git_sha = s.git_sha.as_deref().unwrap_or("");
+        let _ = writeln!(
+            out,
+            "{},{},{},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.2},{},{},{},{},{},{},{}",
+            escape_csv_field(&s.label),
+            escape_csv_field(&s.source_path),
+            escape_csv_field(&s.command),
+            s.runs,
+            s.sample_count,
+            clean_info_f64(s.min_ms),
+            clean_info_f64(s.median_ms),
+            clean_info_f64(s.mean_ms),
+            clean_info_f64(s.p95_ms),
+            clean_info_f64(s.max_ms),
+            clean_info_f64(s.mad_ms),
+            clean_info_f64(s.iqr_ms),
+            clean_info_f64(s.cv_pct),
+            rss,
+            escape_csv_field(sha),
+            escape_csv_field(git_sha),
+            escape_csv_field(&s.host_summary),
+            escape_csv_field(&s.cpu_model),
+            s.logical_cpus,
+            escape_csv_field(&s.created_at),
+        );
+    }
+    out
 }
 
 fn safe_delta_pct(reference: f64, candidate: f64) -> f64 {
@@ -2248,5 +2548,53 @@ mod tests {
             assert!(SnapshotDiffFormat::parse_str(ok_fmt).is_ok());
         }
         assert!(SnapshotDiffFormat::parse_str("pdf").is_err());
+    }
+
+    #[test]
+    fn snapshot_info_renders_text_markdown_csv_and_sorts_cleanly() {
+        let s1 = make_snap(
+            "v1, \"alpha\"",
+            2000,
+            vec![20.0, 20.4, 19.6, 20.1, 19.9],
+            vec![8192, 8200, 8184, 8192, 8192],
+            Some(&"a".repeat(64)),
+        );
+        let s2 = make_snap(
+            "v0-early",
+            1000,
+            vec![10.0, 10.2, 9.8, 10.1, 9.9],
+            vec![],
+            None,
+        );
+        let rep = build_snapshot_info_report(
+            vec![("b.json".to_string(), s1), ("a.json".to_string(), s2)],
+            TrendSort::Time,
+        )
+        .expect("build snapshot info");
+        assert_eq!(rep.snapshot_count, 2);
+        assert_eq!(rep.snapshots[0].label, "v0-early");
+        assert_eq!(rep.snapshots[1].label, "v1, \"alpha\"");
+        assert_eq!(rep.snapshots[1].runs, 5);
+        assert_eq!(rep.snapshots[1].peak_rss_kib, Some(8192));
+
+        let txt = render_snapshot_info_text(&rep);
+        assert!(txt.contains("oa snapshot-info (2 snapshots)"));
+        assert!(txt.contains("PeakRSS : 8192 KiB median (n=5)"));
+        assert!(txt.contains("SHA-256 : aaaaaaaaaaaaaaaa.."));
+
+        let md = render_snapshot_info_markdown(&rep);
+        assert!(md.starts_with("### oa Snapshot Info (2 snapshots)"));
+        assert!(md.contains("| Label | Path | Command | Runs |"));
+
+        let csv = render_snapshot_info_csv(&rep);
+        assert!(csv.starts_with("label,path,command,runs,sample_count,min_ms,median_ms,"));
+        assert!(csv.contains("\"v1, \"\"alpha\"\"\",b.json,"));
+        assert!(csv.contains(&"a".repeat(64)));
+
+        assert!(build_snapshot_info_report(Vec::new(), TrendSort::None).is_err());
+        for ok_fmt in ["text", "json", "md", "markdown", "csv"] {
+            assert!(SnapshotInfoFormat::parse_str(ok_fmt).is_ok());
+        }
+        assert!(SnapshotInfoFormat::parse_str("xml").is_err());
     }
 }

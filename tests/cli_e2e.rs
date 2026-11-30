@@ -2720,3 +2720,260 @@ fn cli_snapshot_diff_all_formats_guardrails_and_suite_csv() {
     assert_eq!(rows[1][2], "true");
     assert_eq!(rows[1][21], "core;csv");
 }
+
+#[test]
+fn cli_snapshot_info_and_profile_diff_csv_all_formats_and_errors() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let py = python_bin();
+    let tmp = TempDir::new("snapshot_info_and_pdiff_csv");
+    let snaps = tmp.path.join("snaps");
+    fs::create_dir_all(&snaps).unwrap();
+
+    let write_snap = |file: &str,
+                      label: &str,
+                      ts: u64,
+                      wall: Vec<f64>,
+                      rss: Vec<u64>,
+                      sha: Option<&str>| {
+        let sum = oa::stats::summarize(&wall);
+        let rss_sum = if rss.is_empty() {
+            serde_json::Value::Null
+        } else {
+            let rf: Vec<f64> = rss.iter().map(|&v| v as f64).collect();
+            serde_json::to_value(oa::stats::summarize(&rf)).unwrap()
+        };
+        let rss_med = if rss.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(rss[0])
+        };
+        let snap = serde_json::json!({
+            "schema_version": 1,
+            "created_at": oa::trend::format_unix_iso8601(ts),
+            "created_at_unix": ts,
+            "label": label,
+            "command": "bench --iters 100",
+            "git_sha": format!("abc000{ts:08x}"),
+            "host": { "os": "linux", "arch": "x86_64", "cpu_model": "Ryzen 9", "logical_cpus": 16 },
+            "wall_ms": wall,
+            "peak_rss_kib": rss,
+            "wall_summary": sum,
+            "peak_rss_summary": rss_sum,
+            "peak_rss_median_kib": rss_med,
+            "stdout_sha256": sha
+        });
+        let p = snaps.join(file);
+        fs::write(&p, serde_json::to_string_pretty(&snap).unwrap()).unwrap();
+        p
+    };
+
+    let full_sha = "f".repeat(64);
+    let snap_b = write_snap(
+        "02_second.json",
+        "v2, \"beta\"",
+        1_700_000_200,
+        vec![25.0, 25.4, 24.6, 25.1, 24.9],
+        vec![12_288, 12_300, 12_276, 12_288, 12_288],
+        Some(&full_sha),
+    );
+    let snap_a = write_snap(
+        "01_first.json",
+        "v1-alpha",
+        1_700_000_100,
+        vec![15.0, 15.2, 14.8, 15.1, 14.9],
+        vec![],
+        None,
+    );
+    // Non-JSON file in directory must be ignored cleanly
+    fs::write(snaps.join("notes.txt"), "ignore me\n").unwrap();
+
+    // 1. Single-file `oa snapshot-info` in text mode (truncated SHA-256)
+    let txt_out = run_oa(&["snapshot-info", &snap_b.to_string_lossy()]);
+    assert!(
+        txt_out.status.success(),
+        "snapshot-info text failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&txt_out.stdout),
+        String::from_utf8_lossy(&txt_out.stderr)
+    );
+    let txt = String::from_utf8_lossy(&txt_out.stdout);
+    assert!(txt.contains("oa snapshot-info (1 snapshot)"));
+    assert!(txt.contains("Label   : v2, \"beta\""));
+    assert!(txt.contains("PeakRSS : 12288 KiB median (n=5)"));
+    assert!(txt.contains("SHA-256 : ffffffffffffffff.."));
+    assert!(!txt.contains(&full_sha));
+
+    // 2. Directory `oa snapshot-info` in JSON + --csv sidecar + --sort=time
+    let out_dir = tmp.path.join("out");
+    let info_csv_sidecar = out_dir.join("info.csv");
+    let json_out = run_oa(&[
+        "snapshot-info",
+        &snaps.to_string_lossy(),
+        "--sort=time",
+        "--json",
+        &format!("--csv={}", info_csv_sidecar.display()),
+    ]);
+    assert!(
+        json_out.status.success(),
+        "snapshot-info dir --json failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&json_out.stdout),
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let info_json: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("valid snapshot-info JSON");
+    assert_eq!(info_json["snapshot_count"], 2);
+    assert_eq!(info_json["snapshots"][0]["label"], "v1-alpha");
+    assert_eq!(info_json["snapshots"][1]["label"], "v2, \"beta\"");
+    assert_eq!(info_json["snapshots"][1]["runs"], 5);
+    assert_eq!(info_json["snapshots"][1]["peak_rss_kib"], 12_288);
+    assert_eq!(info_json["snapshots"][1]["stdout_sha256"], full_sha);
+
+    // 3. Markdown output to -o FILE
+    let md_file = out_dir.join("info.md");
+    let md_out = run_oa(&[
+        "snapshot-info",
+        &snap_a.to_string_lossy(),
+        &snap_b.to_string_lossy(),
+        "--format=md",
+        "-o",
+        &md_file.to_string_lossy(),
+    ]);
+    assert!(
+        md_out.status.success(),
+        "snapshot-info --format=md failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&md_out.stdout),
+        String::from_utf8_lossy(&md_out.stderr)
+    );
+    let md = fs::read_to_string(&md_file).expect("read info.md");
+    assert!(md.starts_with("### oa Snapshot Info (2 snapshots)"));
+    assert!(md.contains("| Label | Path | Command | Runs |"));
+
+    // 4. Primary `--format=csv` matches sidecar and parses cleanly via Python csv.reader
+    let csv_out = run_oa(&[
+        "snapshot-info",
+        &snaps.to_string_lossy(),
+        "--sort=time",
+        "--format=csv",
+    ]);
+    assert!(
+        csv_out.status.success(),
+        "snapshot-info --format=csv failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&csv_out.stdout),
+        String::from_utf8_lossy(&csv_out.stderr)
+    );
+    let csv_stdout = String::from_utf8_lossy(&csv_out.stdout);
+    assert_eq!(
+        fs::read_to_string(&info_csv_sidecar).expect("read sidecar info.csv"),
+        csv_stdout
+    );
+
+    let parse_csv_with_py = |raw: &str| -> Vec<Vec<String>> {
+        let mut child = Command::new(&py)
+            .args([
+                "-c",
+                "import csv, json, sys; print(json.dumps(list(csv.reader(sys.stdin))))",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn python csv.reader");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(raw.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "python csv.reader failed:\nstderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let info_rows = parse_csv_with_py(&csv_stdout);
+    assert_eq!(info_rows.len(), 3);
+    assert_eq!(info_rows[0].len(), info_rows[1].len());
+    assert_eq!(info_rows[0].len(), info_rows[2].len());
+    assert_eq!(info_rows[0][0], "label");
+    assert_eq!(info_rows[1][0], "v1-alpha");
+    assert_eq!(info_rows[2][0], "v2, \"beta\"");
+    assert_eq!(info_rows[2][13], "12288");
+    assert_eq!(info_rows[2][14], full_sha);
+
+    // 5. Error guards for `oa snapshot-info` (missing args, empty dir, malformed snapshot)
+    let empty_args = run_oa(&["snapshot-info"]);
+    assert_eq!(empty_args.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&empty_args.stderr).contains("requires at least 1"));
+
+    let empty_dir = tmp.path.join("empty_snaps");
+    fs::create_dir_all(&empty_dir).unwrap();
+    let empty_dir_out = run_oa(&["snapshot-info", &empty_dir.to_string_lossy()]);
+    assert_eq!(empty_dir_out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&empty_dir_out.stderr).contains("requires at least 1"));
+
+    let bad_snap = tmp.path.join("bad.json");
+    fs::write(&bad_snap, r#"{"schema_version":1,"wall_ms":[]}"#).unwrap();
+    let bad_out = run_oa(&["snapshot-info", &bad_snap.to_string_lossy()]);
+    assert_eq!(bad_out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad_out.stderr).contains("failed to load snapshot"));
+
+    // 6. `oa profile-diff --format=csv` and `--csv <FILE>` sidecar with hostile frame names
+    let pf_a = tmp.path.join("pf_a.folded");
+    let pf_b = tmp.path.join("pf_b.folded");
+    fs::write(&pf_a, "main;parse, \"quoted\" 20\nmain;old_hot 80\n").unwrap();
+    fs::write(
+        &pf_b,
+        "main;parse, \"quoted\" 70\nmain;old_hot 20\nmain;new_fn 10\n",
+    )
+    .unwrap();
+
+    let pd_csv_sidecar = out_dir.join("pdiff.csv");
+    let pd_out = run_oa(&[
+        "profile-diff",
+        &pf_a.to_string_lossy(),
+        &pf_b.to_string_lossy(),
+        "--format=csv",
+        &format!("--csv={}", pd_csv_sidecar.display()),
+    ]);
+    assert!(
+        pd_out.status.success(),
+        "oa profile-diff --format=csv failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&pd_out.stdout),
+        String::from_utf8_lossy(&pd_out.stderr)
+    );
+    let pd_csv_stdout = String::from_utf8_lossy(&pd_out.stdout);
+    assert_eq!(
+        fs::read_to_string(&pd_csv_sidecar).expect("read sidecar pdiff.csv"),
+        pd_csv_stdout
+    );
+
+    let pd_rows = parse_csv_with_py(&pd_csv_stdout);
+    assert_eq!(
+        pd_rows[0],
+        vec![
+            "frame",
+            "baseline_pct",
+            "candidate_pct",
+            "delta_pct",
+            "baseline_samples",
+            "candidate_samples",
+            "status"
+        ]
+    );
+    assert_eq!(pd_rows.len(), 4);
+    assert_eq!(pd_rows[1][0], "old_hot");
+    assert_eq!(pd_rows[1][6], "improved");
+    assert_eq!(pd_rows[2][0], "parse, \"quoted\"");
+    assert_eq!(pd_rows[2][1], "20.00");
+    assert_eq!(pd_rows[2][2], "70.00");
+    assert_eq!(pd_rows[2][3], "50.00");
+    assert_eq!(pd_rows[2][4], "20");
+    assert_eq!(pd_rows[2][5], "70");
+    assert_eq!(pd_rows[2][6], "regressed");
+    assert_eq!(pd_rows[3][0], "new_fn");
+    assert_eq!(pd_rows[3][6], "added");
+}
