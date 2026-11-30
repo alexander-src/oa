@@ -1,0 +1,802 @@
+/// Target shell for CLI completion script generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+impl Shell {
+    /// Parses a shell name (`bash`, `zsh`, or `fish`, case-insensitive).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bash" => Ok(Self::Bash),
+            "zsh" => Ok(Self::Zsh),
+            "fish" => Ok(Self::Fish),
+            other => Err(format!(
+                "unsupported shell '{other}': expected bash, zsh, or fish"
+            )),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bash => "bash",
+            Self::Zsh => "zsh",
+            Self::Fish => "fish",
+        }
+    }
+}
+
+/// Generates a self-contained shell completion script for `oa`.
+pub fn generate_completions(shell: Shell) -> String {
+    match shell {
+        Shell::Bash => BASH_COMPLETIONS.to_string(),
+        Shell::Zsh => ZSH_COMPLETIONS.to_string(),
+        Shell::Fish => FISH_COMPLETIONS.to_string(),
+    }
+}
+
+const BASH_COMPLETIONS: &str = r#"# Bash completion for oa (Optimize Anything)
+# Load with: eval "$(oa completions bash)"
+
+_oa_completions() {
+    local cur prev cmd flag val
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev=""
+    if [ "${COMP_CWORD}" -gt 0 ]; then
+        prev="${COMP_WORDS[COMP_CWORD-1]}"
+    fi
+
+    local subcommands="init discover benchgen run profile evaluate bench checkpoint verify status ledger report diff clean compare demo doctor setup completions mcp help"
+
+    if [ "${COMP_CWORD}" -eq 1 ]; then
+        COMPREPLY=( $(compgen -W "${subcommands} --help --version" -- "${cur}") )
+        return 0
+    fi
+
+    cmd="${COMP_WORDS[1]}"
+
+    # Support --flag=value completions cleanly.
+    if [[ "${cur}" == --*=* ]]; then
+        flag="${cur%%=*}"
+        val="${cur#*=}"
+        local choices=""
+        case "${flag}" in
+            --metric) choices="wall rss pareto" ;;
+            --mode) choices="auto python node go perf sample native heaptrack" ;;
+            --theme) choices="dark light" ;;
+            --against) choices="best baseline" ;;
+            --diff-from) choices="baseline best" ;;
+            --format)
+                case "${cmd}" in
+                    report) choices="md markdown json svg" ;;
+                    diff) choices="patch json stat" ;;
+                esac
+                ;;
+            --agent)
+                case "${cmd}" in
+                    setup) choices="all claude antigravity cursor gemini codex" ;;
+                    run) choices="claude codex gemini opencode cmd" ;;
+                esac
+                ;;
+            --path)
+                COMPREPLY=( $(compgen -d -P "${flag}=" -- "${val}") )
+                return 0
+                ;;
+            --out|--patch|--svg|--diff-svg|--csv|--output-file|--lock|--copy)
+                COMPREPLY=( $(compgen -f -P "${flag}=" -- "${val}") )
+                return 0
+                ;;
+        esac
+        if [ -n "${choices}" ]; then
+            COMPREPLY=( $(compgen -W "${choices}" -P "${flag}=" -- "${val}") )
+            return 0
+        fi
+    fi
+
+    # Space-separated flag value completions.
+    case "${prev}" in
+        --metric)
+            COMPREPLY=( $(compgen -W "wall rss pareto" -- "${cur}") )
+            return 0
+            ;;
+        --mode)
+            COMPREPLY=( $(compgen -W "auto python node go perf sample native heaptrack" -- "${cur}") )
+            return 0
+            ;;
+        --theme)
+            COMPREPLY=( $(compgen -W "dark light" -- "${cur}") )
+            return 0
+            ;;
+        --against)
+            COMPREPLY=( $(compgen -W "best baseline" -- "${cur}") )
+            return 0
+            ;;
+        --diff-from)
+            COMPREPLY=( $(compgen -W "baseline best" -- "${cur}") )
+            return 0
+            ;;
+        --format)
+            case "${cmd}" in
+                report) COMPREPLY=( $(compgen -W "md markdown json svg" -- "${cur}") ) ;;
+                diff) COMPREPLY=( $(compgen -W "patch json stat" -- "${cur}") ) ;;
+            esac
+            return 0
+            ;;
+        --agent)
+            case "${cmd}" in
+                setup) COMPREPLY=( $(compgen -W "all claude antigravity cursor gemini codex" -- "${cur}") ) ;;
+                run) COMPREPLY=( $(compgen -W "claude codex gemini opencode cmd" -- "${cur}") ) ;;
+            esac
+            return 0
+            ;;
+        --path)
+            COMPREPLY=( $(compgen -d -- "${cur}") )
+            return 0
+            ;;
+        --out|--patch|--svg|--diff-svg|--csv|--output-file|--lock|--copy)
+            COMPREPLY=( $(compgen -f -- "${cur}") )
+            return 0
+            ;;
+    esac
+
+    case "${cmd}" in
+        init)
+            COMPREPLY=( $(compgen -W "--bench --test --build --profile-cmd --metric --max-rss-regression --max-wall-regression --output-file --lock --no-auto-lock --ignore-line --oracle --min-speedup --alpha --warmup --pairs --pin-core --allow-dirty --path --json --help" -- "${cur}") )
+            ;;
+        profile)
+            COMPREPLY=( $(compgen -W "--cmd --mode --heap-track --top --diff-from --svg --theme --skip-build --path --json --help" -- "${cur}") )
+            ;;
+        evaluate|bench)
+            COMPREPLY=( $(compgen -W "--against --metric --max-rss-regression --max-wall-regression --pairs --warmup --min-speedup --alpha --path --json --help" -- "${cur}") )
+            ;;
+        checkpoint)
+            COMPREPLY=( $(compgen -W "--keep --revert --hypothesis --dead-end --force --path --json --help" -- "${cur}") )
+            ;;
+        ledger)
+            COMPREPLY=( $(compgen -W "--path --json --help" -- "${cur}") )
+            ;;
+        report)
+            COMPREPLY=( $(compgen -W "--format --theme --svg --out --path --help" -- "${cur}") )
+            ;;
+        diff)
+            COMPREPLY=( $(compgen -W "--format --out --patch --stat --path --json --help" -- "${cur}") )
+            ;;
+        clean)
+            COMPREPLY=( $(compgen -W "--refs --path --json --help" -- "${cur}") )
+            ;;
+        discover)
+            COMPREPLY=( $(compgen -W "--path --json --help" -- "${cur}") )
+            ;;
+        benchgen)
+            COMPREPLY=( $(compgen -W "--target-ms --out --force --skip-verify --path --json --help" -- "${cur}") )
+            ;;
+        run)
+            COMPREPLY=( $(compgen -W "--agent --agent-cmd --bench --test --build --profile-cmd --heap-track --metric --max-rss-regression --max-wall-regression --max-iters --max-stale --pairs --warmup --min-speedup --alpha --pin-core --allow-dirty --dry-run --path --json --help" -- "${cur}") )
+            ;;
+        verify)
+            COMPREPLY=( $(compgen -W "--metric --max-rss-regression --max-wall-regression --pairs --warmup --min-speedup --alpha --path --json --help" -- "${cur}") )
+            ;;
+        status)
+            COMPREPLY=( $(compgen -W "--path --json --help" -- "${cur}") )
+            ;;
+        compare)
+            COMPREPLY=( $(compgen -W "-a --a --cmd-a -b --b --cmd-b --git --bench --build --copy --env --metric --max-rss-regression --max-wall-regression --pairs --warmup --min-speedup --alpha --pin-core --check-output --heap-track --fail-on-regression --markdown --md --no-footer --svg --diff-svg --theme --csv --path --json --help" -- "${cur}") )
+            ;;
+        demo)
+            COMPREPLY=( $(compgen -W "--json --help" -- "${cur}") )
+            ;;
+        doctor)
+            COMPREPLY=( $(compgen -W "--json --help" -- "${cur}") )
+            ;;
+        setup)
+            COMPREPLY=( $(compgen -W "--agent --dry-run --json --yes --help" -- "${cur}") )
+            ;;
+        completions)
+            COMPREPLY=( $(compgen -W "bash zsh fish --out --help" -- "${cur}") )
+            ;;
+        mcp)
+            COMPREPLY=( $(compgen -W "--help" -- "${cur}") )
+            ;;
+        help)
+            COMPREPLY=( $(compgen -W "${subcommands}" -- "${cur}") )
+            ;;
+    esac
+}
+
+complete -F _oa_completions oa
+"#;
+
+const ZSH_COMPLETIONS: &str = r#"#compdef oa
+# Zsh completion for oa (Optimize Anything)
+# Load with: source <(oa completions zsh)
+
+_oa() {
+    local -a commands
+    commands=(
+        'init:Initialize an optimization session'
+        'discover:Scan repo for languages, build/test commands, and benchmark candidates'
+        'benchgen:Synthesize and verify a deterministic benchmark harness'
+        'run:Autonomous profile -> edit -> evaluate -> keep/revert loop'
+        'profile:Profile current code and classify bottleneck'
+        'evaluate:Run Cheat Guard, tests, equivalence check, and interleaved A/B benchmark'
+        'bench:Alias for evaluate'
+        'checkpoint:Keep a verified optimization or revert to best'
+        'verify:Fresh end-to-end verification of HEAD vs baseline'
+        'status:Inspect live session health, locks, and cumulative gain'
+        'ledger:Inspect experiment ledger, Pareto frontier, and dead ends'
+        'report:Generate Markdown, JSON, or dark/light SVG chart report'
+        'diff:Export unified patch between baseline and best'
+        'clean:Remove .oa/ shadow worktrees and session state'
+        'compare:Standalone interleaved A/B comparison of two commands or git revisions'
+        'demo:Run a self-contained live demo'
+        'doctor:Inspect local profilers, RSS support, and agent configs'
+        'setup:Register oa MCP server and SKILL.md for supported coding agents'
+        'completions:Generate bash, zsh, or fish shell completions'
+        'mcp:Run the stdio JSON-RPC 2.0 MCP server'
+        'help:Print top-level or subcommand help'
+    )
+
+    if (( CURRENT == 2 )); then
+        _describe -t commands 'oa command' commands
+        return
+    fi
+
+    local cmd="${words[2]}"
+    shift words
+    (( CURRENT-- ))
+
+    case "${cmd}" in
+        init)
+            _arguments \
+                '--bench=[Benchmark command to optimize]:command:' \
+                '--test=[Test suite command]:command:' \
+                '--build=[Build command]:command:' \
+                '--profile-cmd=[Profiler command]:command:' \
+                '--metric=[Primary metric]:metric:(wall rss pareto)' \
+                '--max-rss-regression=[Max RSS ratio vs reference]:ratio:' \
+                '--max-wall-regression=[Max wall ratio vs reference]:ratio:' \
+                '*--output-file=[Output file to SHA-256 check]:file:_files' \
+                '*--lock=[Extra Cheat Guard locked file]:file:_files' \
+                '--no-auto-lock[Disable automatic locking of tracked test/bench files]' \
+                '*--ignore-line=[Ignore lines containing substring]:substring:' \
+                '--oracle=[External equivalence oracle command]:command:' \
+                '--min-speedup=[Minimum 95% CI lower bound]:ratio:' \
+                '--alpha=[Mann-Whitney U alpha threshold]:alpha:' \
+                '--warmup=[Warmup runs/pairs]:count:' \
+                '--pairs=[Interleaved A/B pairs]:count:' \
+                '--pin-core=[Pin benchmark runs to Linux CPU core]:core:' \
+                '--allow-dirty[Allow starting on a dirty working tree]' \
+                '--path=[Target repository directory]:directory:_directories' \
+                '--json[Emit raw JSON output]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        profile)
+            _arguments \
+                '--cmd=[Standalone command to profile]:command:' \
+                '--mode=[Profiler backend]:mode:(auto python node go perf sample native heaptrack)' \
+                '--heap-track[Attach Linux native LD_PRELOAD peak-live heap interposer]' \
+                '--top=[Max hotspots]:count:' \
+                '--diff-from=[Compare hotspot self-time against reference]:ref:(baseline best)' \
+                '--svg=[Write diverging hotspot diff SVG]:file:_files' \
+                '--theme=[SVG color theme]:theme:(dark light)' \
+                '--skip-build[Skip build_cmd before profiling]' \
+                '--path=[Target repository directory]:directory:_directories' \
+                '--json[Emit raw JSON output]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        evaluate|bench)
+            _arguments \
+                '--against=[Reference worktree]:ref:(best baseline)' \
+                '--metric=[Override metric]:metric:(wall rss pareto)' \
+                '--max-rss-regression=[Max RSS ratio vs reference]:ratio:' \
+                '--max-wall-regression=[Max wall ratio vs reference]:ratio:' \
+                '--pairs=[Interleaved A/B pairs]:count:' \
+                '--warmup=[Warmup pairs]:count:' \
+                '--min-speedup=[Minimum 95% CI lower bound]:ratio:' \
+                '--alpha=[Mann-Whitney U alpha threshold]:alpha:' \
+                '--path=[Target repository directory]:directory:_directories' \
+                '--json[Emit raw JSON output]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        checkpoint)
+            _arguments \
+                '--keep[Keep verified working tree as refs/oa/best]' \
+                '--revert[Revert working tree to refs/oa/best]' \
+                '--hypothesis=[Short description of change]:text:' \
+                '--dead-end=[Reason reverted experiment failed]:text:' \
+                '--force[Override non-KEEP_RECOMMENDED verdict]' \
+                '--path=[Target repository directory]:directory:_directories' \
+                '--json[Emit raw JSON output]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        ledger|status|discover)
+            _arguments \
+                '--path=[Target repository directory]:directory:_directories' \
+                '--json[Emit raw JSON output]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        report)
+            _arguments \
+                '--format=[Output format]:format:(md markdown json svg)' \
+                '--theme=[SVG color theme]:theme:(dark light)' \
+                '--svg=[Write SVG report to file]:file:_files' \
+                '--out=[Write report to file]:file:_files' \
+                '--path=[Target repository directory]:directory:_directories' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        diff)
+            _arguments \
+                '--format=[Output format]:format:(patch json stat)' \
+                '--out=[Write patch to file]:file:_files' \
+                '--patch=[Write patch to file]:file:_files' \
+                '--stat[Emit diffstat only]' \
+                '--path=[Target repository directory]:directory:_directories' \
+                '--json[Emit raw JSON output]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        clean)
+            _arguments \
+                '--refs[Also delete refs/oa/* git references]' \
+                '--path=[Target repository directory]:directory:_directories' \
+                '--json[Emit raw JSON output]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        benchgen)
+            _arguments \
+                '--target-ms=[Target workload duration in ms]:ms:' \
+                '--out=[Relative output path for generated harness]:file:_files' \
+                '--force[Generate even if a benchmark already exists]' \
+                '--skip-verify[Skip 3-run SHA-256 determinism verification]' \
+                '--path=[Target repository directory]:directory:_directories' \
+                '--json[Emit raw JSON output]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        run)
+            _arguments \
+                '--agent=[Agent CLI adapter]:agent:(claude codex gemini opencode cmd)' \
+                '--agent-cmd=[Custom agent command]:command:' \
+                '--bench=[Benchmark command]:command:' \
+                '--test=[Test suite command]:command:' \
+                '--build=[Build command]:command:' \
+                '--profile-cmd=[Profiler command]:command:' \
+                '--heap-track[Attach Linux native LD_PRELOAD heap tracker]' \
+                '--metric=[Objective metric]:metric:(wall rss pareto)' \
+                '--max-rss-regression=[Max RSS ratio vs reference]:ratio:' \
+                '--max-wall-regression=[Max wall ratio vs reference]:ratio:' \
+                '--max-iters=[Maximum iterations]:count:' \
+                '--max-stale=[Stop after N consecutive non-kept iterations]:count:' \
+                '--pairs=[Interleaved A/B pairs]:count:' \
+                '--warmup=[Warmup pairs]:count:' \
+                '--min-speedup=[Minimum 95% CI lower bound]:ratio:' \
+                '--alpha=[Mann-Whitney U alpha threshold]:alpha:' \
+                '--pin-core=[Pin benchmark runs to Linux CPU core]:core:' \
+                '--allow-dirty[Allow starting on a dirty working tree]' \
+                '--dry-run[Write iteration 1 prompt without invoking agent]' \
+                '--path=[Target repository directory]:directory:_directories' \
+                '--json[Emit raw JSON output]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        verify)
+            _arguments \
+                '--metric=[Override metric]:metric:(wall rss pareto)' \
+                '--max-rss-regression=[Max RSS ratio vs reference]:ratio:' \
+                '--max-wall-regression=[Max wall ratio vs reference]:ratio:' \
+                '--pairs=[Interleaved A/B pairs]:count:' \
+                '--warmup=[Warmup pairs]:count:' \
+                '--min-speedup=[Minimum 95% CI lower bound]:ratio:' \
+                '--alpha=[Mann-Whitney U alpha threshold]:alpha:' \
+                '--path=[Target repository directory]:directory:_directories' \
+                '--json[Emit raw JSON output]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        compare)
+            _arguments \
+                '(-a --a --cmd-a)'{-a,--a,--cmd-a}'=[Command A]:command:' \
+                '(-b --b --cmd-b)'{-b,--b,--cmd-b}'=[Command B]:command:' \
+                '--git=[Compare git revision or range]:rev:' \
+                '--bench=[Benchmark command for --git]:command:' \
+                '--build=[Build command per worktree]:command:' \
+                '*--copy=[Copy untracked file into detached worktrees]:file:_files' \
+                '*--env=[Set environment variable KEY=VAL]:env:' \
+                '--metric=[Metric to compare]:metric:(wall rss pareto)' \
+                '--max-rss-regression=[Max RSS ratio vs reference]:ratio:' \
+                '--max-wall-regression=[Max wall ratio vs reference]:ratio:' \
+                '--pairs=[Interleaved A/B pairs]:count:' \
+                '--warmup=[Warmup pairs]:count:' \
+                '--min-speedup=[Minimum 95% CI lower bound]:ratio:' \
+                '--alpha=[Mann-Whitney U alpha threshold]:alpha:' \
+                '--pin-core=[Pin runs to Linux CPU core]:core:' \
+                '--check-output[Fail if stdout SHA-256 differs]' \
+                '--heap-track[Capture Linux native peak-live heap diff]' \
+                '--fail-on-regression[Exit code 2 if verdict is Slower]' \
+                '(--markdown --md)'{--markdown,--md}'[Emit GitHub Markdown comparison table]' \
+                '--no-footer[Omit attribution footer from Markdown]' \
+                '--svg=[Write comparison SVG chart]:file:_files' \
+                '--diff-svg=[Write diverging heap diff SVG]:file:_files' \
+                '--theme=[SVG color theme]:theme:(dark light)' \
+                '--csv=[Write raw pair samples as CSV]:file:_files' \
+                '--path=[Working directory or git repo path]:directory:_directories' \
+                '--json[Emit raw JSON output]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        demo|doctor)
+            _arguments \
+                '--json[Emit raw JSON output]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        setup)
+            _arguments \
+                '--agent=[Target coding agent]:agent:(all claude antigravity cursor gemini codex)' \
+                '--dry-run[Preview changes without writing files]' \
+                '--json[Emit raw JSON output]' \
+                '--yes[Accept defaults non-interactively]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        completions)
+            _arguments \
+                '1:shell:(bash zsh fish)' \
+                '--out=[Write completion script to file]:file:_files' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        mcp)
+            _arguments '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        help)
+            _describe -t commands 'oa command' commands
+            ;;
+    esac
+}
+
+if [ "${funcstack[1]}" = "_oa" ]; then
+    _oa "$@"
+else
+    compdef _oa oa
+fi
+"#;
+
+const FISH_COMPLETIONS: &str = r#"# Fish completion for oa (Optimize Anything)
+# Load with: oa completions fish | source
+
+set -l oa_subcommands init discover benchgen run profile evaluate bench checkpoint verify status ledger report diff clean compare demo doctor setup completions mcp help
+
+complete -c oa -f
+
+# Top-level subcommands
+complete -c oa -n "__fish_use_subcommand" -a init -d "Initialize an optimization session"
+complete -c oa -n "__fish_use_subcommand" -a discover -d "Scan repo for languages, build/test commands, and benchmarks"
+complete -c oa -n "__fish_use_subcommand" -a benchgen -d "Synthesize and verify a deterministic benchmark harness"
+complete -c oa -n "__fish_use_subcommand" -a run -d "Autonomous profile -> edit -> evaluate -> keep/revert loop"
+complete -c oa -n "__fish_use_subcommand" -a profile -d "Profile current code and classify bottleneck"
+complete -c oa -n "__fish_use_subcommand" -a evaluate -d "Run Cheat Guard, tests, equivalence check, and A/B benchmark"
+complete -c oa -n "__fish_use_subcommand" -a bench -d "Alias for evaluate"
+complete -c oa -n "__fish_use_subcommand" -a checkpoint -d "Keep verified optimization or revert to best"
+complete -c oa -n "__fish_use_subcommand" -a verify -d "Fresh end-to-end verification of HEAD vs baseline"
+complete -c oa -n "__fish_use_subcommand" -a status -d "Inspect live session health, locks, and cumulative gain"
+complete -c oa -n "__fish_use_subcommand" -a ledger -d "Inspect experiment ledger, Pareto frontier, and dead ends"
+complete -c oa -n "__fish_use_subcommand" -a report -d "Generate Markdown, JSON, or dark/light SVG chart report"
+complete -c oa -n "__fish_use_subcommand" -a diff -d "Export unified patch between baseline and best"
+complete -c oa -n "__fish_use_subcommand" -a clean -d "Remove .oa/ shadow worktrees and session state"
+complete -c oa -n "__fish_use_subcommand" -a compare -d "Standalone interleaved A/B comparison of two commands or git revisions"
+complete -c oa -n "__fish_use_subcommand" -a demo -d "Run a self-contained live demo"
+complete -c oa -n "__fish_use_subcommand" -a doctor -d "Inspect local profilers, RSS support, and agent configs"
+complete -c oa -n "__fish_use_subcommand" -a setup -d "Register oa MCP server and SKILL.md for coding agents"
+complete -c oa -n "__fish_use_subcommand" -a completions -d "Generate bash, zsh, or fish shell completions"
+complete -c oa -n "__fish_use_subcommand" -a mcp -d "Run the stdio JSON-RPC 2.0 MCP server"
+complete -c oa -n "__fish_use_subcommand" -a help -d "Print top-level or subcommand help"
+complete -c oa -n "__fish_use_subcommand" -s h -l help -d "Show help"
+complete -c oa -n "__fish_use_subcommand" -s V -l version -d "Show version"
+
+# init
+complete -c oa -n "__fish_seen_subcommand_from init" -l bench -r -d "Benchmark command to optimize"
+complete -c oa -n "__fish_seen_subcommand_from init" -l test -r -d "Test suite command"
+complete -c oa -n "__fish_seen_subcommand_from init" -l build -r -d "Build command"
+complete -c oa -n "__fish_seen_subcommand_from init" -l profile-cmd -r -d "Profiler command"
+complete -c oa -n "__fish_seen_subcommand_from init" -l metric -x -a "wall rss pareto" -d "Primary metric"
+complete -c oa -n "__fish_seen_subcommand_from init" -l max-rss-regression -r -d "Max peak RSS ratio vs reference"
+complete -c oa -n "__fish_seen_subcommand_from init" -l max-wall-regression -r -d "Max wall ratio vs reference"
+complete -c oa -n "__fish_seen_subcommand_from init" -l output-file -r -F -d "Output file for SHA-256 check"
+complete -c oa -n "__fish_seen_subcommand_from init" -l lock -r -F -d "Extra file locked by Cheat Guard"
+complete -c oa -n "__fish_seen_subcommand_from init" -l no-auto-lock -d "Disable automatic test/bench locking"
+complete -c oa -n "__fish_seen_subcommand_from init" -l ignore-line -r -d "Ignore lines containing substring"
+complete -c oa -n "__fish_seen_subcommand_from init" -l oracle -r -d "External equivalence oracle command"
+complete -c oa -n "__fish_seen_subcommand_from init" -l min-speedup -r -d "Minimum 95% CI lower bound"
+complete -c oa -n "__fish_seen_subcommand_from init" -l alpha -r -d "Mann-Whitney U alpha"
+complete -c oa -n "__fish_seen_subcommand_from init" -l warmup -r -d "Warmup runs/pairs"
+complete -c oa -n "__fish_seen_subcommand_from init" -l pairs -r -d "Interleaved A/B pairs"
+complete -c oa -n "__fish_seen_subcommand_from init" -l pin-core -r -d "Pin runs to Linux CPU core"
+complete -c oa -n "__fish_seen_subcommand_from init" -l allow-dirty -d "Allow dirty working tree"
+complete -c oa -n "__fish_seen_subcommand_from init" -l path -r -a "(__fish_complete_directories)" -d "Target repository directory"
+complete -c oa -n "__fish_seen_subcommand_from init" -l json -d "Emit raw JSON output"
+complete -c oa -n "__fish_seen_subcommand_from init" -s h -l help -d "Show help"
+
+# profile
+complete -c oa -n "__fish_seen_subcommand_from profile" -l cmd -r -d "Standalone command to profile"
+complete -c oa -n "__fish_seen_subcommand_from profile" -l mode -x -a "auto python node go perf sample native heaptrack" -d "Profiler backend"
+complete -c oa -n "__fish_seen_subcommand_from profile" -l heap-track -d "Attach Linux native LD_PRELOAD heap interposer"
+complete -c oa -n "__fish_seen_subcommand_from profile" -l top -r -d "Max hotspots"
+complete -c oa -n "__fish_seen_subcommand_from profile" -l diff-from -x -a "baseline best" -d "Compare hotspots against reference"
+complete -c oa -n "__fish_seen_subcommand_from profile" -l svg -r -F -d "Write diverging hotspot diff SVG"
+complete -c oa -n "__fish_seen_subcommand_from profile" -l theme -x -a "dark light" -d "SVG color theme"
+complete -c oa -n "__fish_seen_subcommand_from profile" -l skip-build -d "Skip build_cmd before profiling"
+complete -c oa -n "__fish_seen_subcommand_from profile" -l path -r -a "(__fish_complete_directories)" -d "Target repository directory"
+complete -c oa -n "__fish_seen_subcommand_from profile" -l json -d "Emit raw JSON output"
+complete -c oa -n "__fish_seen_subcommand_from profile" -s h -l help -d "Show help"
+
+# evaluate / bench
+complete -c oa -n "__fish_seen_subcommand_from evaluate bench" -l against -x -a "best baseline" -d "Reference worktree"
+complete -c oa -n "__fish_seen_subcommand_from evaluate bench" -l metric -x -a "wall rss pareto" -d "Override metric"
+complete -c oa -n "__fish_seen_subcommand_from evaluate bench" -l max-rss-regression -r -d "Max peak RSS ratio vs reference"
+complete -c oa -n "__fish_seen_subcommand_from evaluate bench" -l max-wall-regression -r -d "Max wall ratio vs reference"
+complete -c oa -n "__fish_seen_subcommand_from evaluate bench" -l pairs -r -d "Interleaved A/B pairs"
+complete -c oa -n "__fish_seen_subcommand_from evaluate bench" -l warmup -r -d "Warmup pairs"
+complete -c oa -n "__fish_seen_subcommand_from evaluate bench" -l min-speedup -r -d "Minimum 95% CI lower bound"
+complete -c oa -n "__fish_seen_subcommand_from evaluate bench" -l alpha -r -d "Mann-Whitney U alpha"
+complete -c oa -n "__fish_seen_subcommand_from evaluate bench" -l path -r -a "(__fish_complete_directories)" -d "Target repository directory"
+complete -c oa -n "__fish_seen_subcommand_from evaluate bench" -l json -d "Emit raw JSON output"
+complete -c oa -n "__fish_seen_subcommand_from evaluate bench" -s h -l help -d "Show help"
+
+# checkpoint
+complete -c oa -n "__fish_seen_subcommand_from checkpoint" -l keep -d "Keep verified working tree as refs/oa/best"
+complete -c oa -n "__fish_seen_subcommand_from checkpoint" -l revert -d "Revert working tree to refs/oa/best"
+complete -c oa -n "__fish_seen_subcommand_from checkpoint" -l hypothesis -r -d "Short description of change"
+complete -c oa -n "__fish_seen_subcommand_from checkpoint" -l dead-end -r -d "Reason reverted experiment failed"
+complete -c oa -n "__fish_seen_subcommand_from checkpoint" -l force -d "Override non-KEEP_RECOMMENDED verdict"
+complete -c oa -n "__fish_seen_subcommand_from checkpoint" -l path -r -a "(__fish_complete_directories)" -d "Target repository directory"
+complete -c oa -n "__fish_seen_subcommand_from checkpoint" -l json -d "Emit raw JSON output"
+complete -c oa -n "__fish_seen_subcommand_from checkpoint" -s h -l help -d "Show help"
+
+# ledger / status / discover
+complete -c oa -n "__fish_seen_subcommand_from ledger status discover" -l path -r -a "(__fish_complete_directories)" -d "Target repository directory"
+complete -c oa -n "__fish_seen_subcommand_from ledger status discover" -l json -d "Emit raw JSON output"
+complete -c oa -n "__fish_seen_subcommand_from ledger status discover" -s h -l help -d "Show help"
+
+# report
+complete -c oa -n "__fish_seen_subcommand_from report" -l format -x -a "md markdown json svg" -d "Output format"
+complete -c oa -n "__fish_seen_subcommand_from report" -l theme -x -a "dark light" -d "SVG color theme"
+complete -c oa -n "__fish_seen_subcommand_from report" -l svg -r -F -d "Write SVG report to file"
+complete -c oa -n "__fish_seen_subcommand_from report" -l out -r -F -d "Write report to file"
+complete -c oa -n "__fish_seen_subcommand_from report" -l path -r -a "(__fish_complete_directories)" -d "Target repository directory"
+complete -c oa -n "__fish_seen_subcommand_from report" -s h -l help -d "Show help"
+
+# diff
+complete -c oa -n "__fish_seen_subcommand_from diff" -l format -x -a "patch json stat" -d "Output format"
+complete -c oa -n "__fish_seen_subcommand_from diff" -l out -r -F -d "Write patch to file"
+complete -c oa -n "__fish_seen_subcommand_from diff" -l patch -r -F -d "Write patch to file"
+complete -c oa -n "__fish_seen_subcommand_from diff" -l stat -d "Emit diffstat only"
+complete -c oa -n "__fish_seen_subcommand_from diff" -l path -r -a "(__fish_complete_directories)" -d "Target repository directory"
+complete -c oa -n "__fish_seen_subcommand_from diff" -l json -d "Emit raw JSON output"
+complete -c oa -n "__fish_seen_subcommand_from diff" -s h -l help -d "Show help"
+
+# clean
+complete -c oa -n "__fish_seen_subcommand_from clean" -l refs -d "Also delete refs/oa/* git references"
+complete -c oa -n "__fish_seen_subcommand_from clean" -l path -r -a "(__fish_complete_directories)" -d "Target repository directory"
+complete -c oa -n "__fish_seen_subcommand_from clean" -l json -d "Emit raw JSON output"
+complete -c oa -n "__fish_seen_subcommand_from clean" -s h -l help -d "Show help"
+
+# benchgen
+complete -c oa -n "__fish_seen_subcommand_from benchgen" -l target-ms -r -d "Target workload duration in ms"
+complete -c oa -n "__fish_seen_subcommand_from benchgen" -l out -r -F -d "Output path for generated harness"
+complete -c oa -n "__fish_seen_subcommand_from benchgen" -l force -d "Generate even if benchmark exists"
+complete -c oa -n "__fish_seen_subcommand_from benchgen" -l skip-verify -d "Skip 3-run determinism verification"
+complete -c oa -n "__fish_seen_subcommand_from benchgen" -l path -r -a "(__fish_complete_directories)" -d "Target repository directory"
+complete -c oa -n "__fish_seen_subcommand_from benchgen" -l json -d "Emit raw JSON output"
+complete -c oa -n "__fish_seen_subcommand_from benchgen" -s h -l help -d "Show help"
+
+# run
+complete -c oa -n "__fish_seen_subcommand_from run" -l agent -x -a "claude codex gemini opencode cmd" -d "Agent CLI adapter"
+complete -c oa -n "__fish_seen_subcommand_from run" -l agent-cmd -r -d "Custom agent command"
+complete -c oa -n "__fish_seen_subcommand_from run" -l bench -r -d "Benchmark command"
+complete -c oa -n "__fish_seen_subcommand_from run" -l test -r -d "Test suite command"
+complete -c oa -n "__fish_seen_subcommand_from run" -l build -r -d "Build command"
+complete -c oa -n "__fish_seen_subcommand_from run" -l profile-cmd -r -d "Profiler command"
+complete -c oa -n "__fish_seen_subcommand_from run" -l heap-track -d "Attach Linux native LD_PRELOAD heap tracker"
+complete -c oa -n "__fish_seen_subcommand_from run" -l metric -x -a "wall rss pareto" -d "Objective metric"
+complete -c oa -n "__fish_seen_subcommand_from run" -l max-rss-regression -r -d "Max peak RSS ratio vs reference"
+complete -c oa -n "__fish_seen_subcommand_from run" -l max-wall-regression -r -d "Max wall ratio vs reference"
+complete -c oa -n "__fish_seen_subcommand_from run" -l max-iters -r -d "Maximum iterations"
+complete -c oa -n "__fish_seen_subcommand_from run" -l max-stale -r -d "Stop after N consecutive non-kept iterations"
+complete -c oa -n "__fish_seen_subcommand_from run" -l pairs -r -d "Interleaved A/B pairs"
+complete -c oa -n "__fish_seen_subcommand_from run" -l warmup -r -d "Warmup pairs"
+complete -c oa -n "__fish_seen_subcommand_from run" -l min-speedup -r -d "Minimum 95% CI lower bound"
+complete -c oa -n "__fish_seen_subcommand_from run" -l alpha -r -d "Mann-Whitney U alpha"
+complete -c oa -n "__fish_seen_subcommand_from run" -l pin-core -r -d "Pin runs to Linux CPU core"
+complete -c oa -n "__fish_seen_subcommand_from run" -l allow-dirty -d "Allow dirty working tree"
+complete -c oa -n "__fish_seen_subcommand_from run" -l dry-run -d "Write prompt without invoking agent"
+complete -c oa -n "__fish_seen_subcommand_from run" -l path -r -a "(__fish_complete_directories)" -d "Target repository directory"
+complete -c oa -n "__fish_seen_subcommand_from run" -l json -d "Emit raw JSON output"
+complete -c oa -n "__fish_seen_subcommand_from run" -s h -l help -d "Show help"
+
+# verify
+complete -c oa -n "__fish_seen_subcommand_from verify" -l metric -x -a "wall rss pareto" -d "Override metric"
+complete -c oa -n "__fish_seen_subcommand_from verify" -l max-rss-regression -r -d "Max peak RSS ratio vs reference"
+complete -c oa -n "__fish_seen_subcommand_from verify" -l max-wall-regression -r -d "Max wall ratio vs reference"
+complete -c oa -n "__fish_seen_subcommand_from verify" -l pairs -r -d "Interleaved A/B pairs"
+complete -c oa -n "__fish_seen_subcommand_from verify" -l warmup -r -d "Warmup pairs"
+complete -c oa -n "__fish_seen_subcommand_from verify" -l min-speedup -r -d "Minimum 95% CI lower bound"
+complete -c oa -n "__fish_seen_subcommand_from verify" -l alpha -r -d "Mann-Whitney U alpha"
+complete -c oa -n "__fish_seen_subcommand_from verify" -l path -r -a "(__fish_complete_directories)" -d "Target repository directory"
+complete -c oa -n "__fish_seen_subcommand_from verify" -l json -d "Emit raw JSON output"
+complete -c oa -n "__fish_seen_subcommand_from verify" -s h -l help -d "Show help"
+
+# compare
+complete -c oa -n "__fish_seen_subcommand_from compare" -s a -l a -l cmd-a -r -d "Command A"
+complete -c oa -n "__fish_seen_subcommand_from compare" -s b -l b -l cmd-b -r -d "Command B"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l git -r -d "Compare git revision or range"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l bench -r -d "Benchmark command for --git"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l build -r -d "Build command per worktree"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l copy -r -F -d "Copy untracked file into detached worktrees"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l env -r -d "Set environment variable KEY=VAL"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l metric -x -a "wall rss pareto" -d "Metric to compare"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l max-rss-regression -r -d "Max peak RSS ratio vs reference"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l max-wall-regression -r -d "Max wall ratio vs reference"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l pairs -r -d "Interleaved A/B pairs"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l warmup -r -d "Warmup pairs"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l min-speedup -r -d "Minimum 95% CI lower bound"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l alpha -r -d "Mann-Whitney U alpha"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l pin-core -r -d "Pin runs to Linux CPU core"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l check-output -d "Fail if stdout SHA-256 differs"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l heap-track -d "Capture Linux native peak-live heap diff"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l fail-on-regression -d "Exit code 2 if verdict is Slower"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l markdown -l md -d "Emit GitHub Markdown comparison table"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l no-footer -d "Omit attribution footer from Markdown"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l svg -r -F -d "Write comparison SVG chart"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l diff-svg -r -F -d "Write diverging heap diff SVG"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l theme -x -a "dark light" -d "SVG color theme"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l csv -r -F -d "Write raw pair samples as CSV"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l path -r -a "(__fish_complete_directories)" -d "Working directory or git repo path"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l json -d "Emit raw JSON output"
+complete -c oa -n "__fish_seen_subcommand_from compare" -s h -l help -d "Show help"
+
+# demo / doctor
+complete -c oa -n "__fish_seen_subcommand_from demo doctor" -l json -d "Emit raw JSON output"
+complete -c oa -n "__fish_seen_subcommand_from demo doctor" -s h -l help -d "Show help"
+
+# setup
+complete -c oa -n "__fish_seen_subcommand_from setup" -l agent -x -a "all claude antigravity cursor gemini codex" -d "Target coding agent"
+complete -c oa -n "__fish_seen_subcommand_from setup" -l dry-run -d "Preview changes without writing files"
+complete -c oa -n "__fish_seen_subcommand_from setup" -l json -d "Emit raw JSON output"
+complete -c oa -n "__fish_seen_subcommand_from setup" -l yes -d "Accept defaults non-interactively"
+complete -c oa -n "__fish_seen_subcommand_from setup" -s h -l help -d "Show help"
+
+# completions
+complete -c oa -n "__fish_seen_subcommand_from completions" -a "bash zsh fish" -d "Target shell"
+complete -c oa -n "__fish_seen_subcommand_from completions" -l out -r -F -d "Write completion script to file"
+complete -c oa -n "__fish_seen_subcommand_from completions" -s h -l help -d "Show help"
+
+# mcp
+complete -c oa -n "__fish_seen_subcommand_from mcp" -s h -l help -d "Show help"
+
+# help
+complete -c oa -n "__fish_seen_subcommand_from help" -a "$oa_subcommands" -d "Subcommand"
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_parse_accepts_known_shells_and_rejects_unknown() {
+        assert_eq!(Shell::parse("bash").unwrap(), Shell::Bash);
+        assert_eq!(Shell::parse("ZSH").unwrap(), Shell::Zsh);
+        assert_eq!(Shell::parse(" fish ").unwrap(), Shell::Fish);
+        assert_eq!(Shell::Bash.name(), "bash");
+        assert_eq!(Shell::Zsh.name(), "zsh");
+        assert_eq!(Shell::Fish.name(), "fish");
+        assert!(Shell::parse("powershell").is_err());
+        assert!(Shell::parse("").is_err());
+    }
+
+    #[test]
+    fn all_shells_cover_subcommands_flags_and_enums() {
+        let required_subcommands = [
+            "init",
+            "discover",
+            "benchgen",
+            "run",
+            "profile",
+            "evaluate",
+            "bench",
+            "checkpoint",
+            "verify",
+            "status",
+            "ledger",
+            "report",
+            "diff",
+            "clean",
+            "compare",
+            "demo",
+            "doctor",
+            "setup",
+            "completions",
+            "mcp",
+            "help",
+        ];
+        let required_enums = [
+            "wall",
+            "rss",
+            "pareto",
+            "auto",
+            "python",
+            "node",
+            "go",
+            "perf",
+            "sample",
+            "native",
+            "heaptrack",
+            "dark",
+            "light",
+            "claude",
+            "codex",
+            "cursor",
+            "gemini",
+            "antigravity",
+            "all",
+            "bash",
+            "zsh",
+            "fish",
+        ];
+        let required_flags_tail = [
+            "pairs",
+            "warmup",
+            "metric",
+            "mode",
+            "theme",
+            "heap-track",
+            "check-output",
+            "fail-on-regression",
+            "agent",
+            "out",
+            "json",
+        ];
+
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+            let script = generate_completions(shell);
+            assert!(!script.is_empty());
+            for sub in required_subcommands {
+                assert!(
+                    script.contains(sub),
+                    "{} completions missing subcommand '{sub}'",
+                    shell.name()
+                );
+            }
+            for en in required_enums {
+                assert!(
+                    script.contains(en),
+                    "{} completions missing enum value '{en}'",
+                    shell.name()
+                );
+            }
+            for flag in required_flags_tail {
+                assert!(
+                    script.contains(flag),
+                    "{} completions missing flag '{flag}'",
+                    shell.name()
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_completion_script_passes_bash_syntax_check() {
+        if !crate::runner::command_exists("bash") {
+            return;
+        }
+        let script = generate_completions(Shell::Bash);
+        let tmp = std::env::temp_dir().join(format!("oa_comp_check_{}.bash", std::process::id()));
+        std::fs::write(&tmp, &script).expect("write bash completion script");
+        let out = std::process::Command::new("bash")
+            .arg("-n")
+            .arg(&tmp)
+            .output()
+            .expect("run bash -n");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            out.status.success(),
+            "bash -n failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

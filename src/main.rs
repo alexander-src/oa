@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 use oa::autorun::{run_autonomous_loop, AutoRunParams};
 use oa::benchgen::{generate_benchmark, BenchGenParams};
+use oa::completions::{generate_completions, Shell};
 use oa::demo;
 use oa::discover::discover_repo;
 use oa::doctor;
@@ -46,12 +47,13 @@ COMMANDS:
   demo        Run a 4-second self-contained live demo (Cheat Guard, Equivalence Gate, verified speedup)
   doctor      Inspect local profilers (Python, Node, Go, perf, sample), RSS, and agent configs
   setup       Register the oa MCP server and SKILL.md for Claude Code, Antigravity, Cursor, Codex, Gemini CLI
+  completions Generate bash, zsh, or fish shell completions
   mcp         Run the stdio JSON-RPC 2.0 MCP server
 
-Run 'oa <COMMAND> --help' for command-specific options.
+Run 'oa <COMMAND> --help' or 'oa help <COMMAND>' for command-specific options.
 ";
 
-fn print_subcommand_help(cmd: &str) {
+fn print_subcommand_help_if_known(cmd: &str) -> bool {
     match cmd {
         "init" => println!(
             "USAGE:\n  oa init --bench <CMD> [OPTIONS]\n\nOPTIONS:\n  --bench <CMD>                  Benchmark command to optimize (required)\n  --test <CMD>                   Test suite command required before keeping changes\n  --build <CMD>                  Build command run before profiling/evaluating\n  --profile-cmd <CMD>            Optional command for profiling (defaults to --bench)\n  --metric <wall|rss|pareto>     Primary metric: wall (ms, default), rss (KiB), or pareto (joint wall+RSS)\n  --max-rss-regression <RATIO>   Reject if peak RSS exceeds RATIO x reference (e.g. 1.05 = +5%)\n  --max-wall-regression <RATIO>  Reject if wall time exceeds RATIO x reference (e.g. 1.05 = +5%)\n  --output-file <PATH>           Output file path whose SHA-256 must match baseline (repeatable)\n  --lock <PATH>                  Extra file locked by Cheat Guard (repeatable)\n  --no-auto-lock                 Disable automatic locking of tracked test/bench files\n  --ignore-line <SUBSTR>         Ignore lines containing substring during equivalence check (repeatable)\n  --oracle <CMD>                 External oracle command used instead of SHA-256 equivalence\n  --min-speedup <RATIO>          Minimum 95% CI lower bound to accept (default 1.03)\n  --alpha <P>                    Mann-Whitney U alpha threshold (default 0.01)\n  --warmup <N>                   Warmup runs/pairs (default 2)\n  --pairs <N>                    Interleaved A/B pairs (default 10)\n  --pin-core <ID>                Pin benchmark runs to Linux CPU core via taskset\n  --allow-dirty                  Allow starting on a dirty working tree\n  --path <DIR>                   Target repository directory\n  --json                         Emit raw JSON output"
@@ -104,18 +106,56 @@ fn print_subcommand_help(cmd: &str) {
         "setup" => println!(
             "USAGE:\n  oa setup [--agent all|claude|antigravity|cursor|gemini|codex] [--dry-run] [--json]"
         ),
+        "completions" => println!(
+            "USAGE:\n  oa completions <bash|zsh|fish> [--out <FILE>]\n\nGenerates a self-contained shell completion script for bash, zsh, or fish."
+        ),
         "mcp" => println!(
             "USAGE:\n  oa mcp\n\nRuns the stdio JSON-RPC 2.0 MCP server (exposes oa_init, oa_profile, oa_evaluate, oa_checkpoint, oa_ledger, oa_report, oa_status, oa_compare, oa_verify, oa_diff, oa_discover, oa_benchgen)."
         ),
-        _ => print!("{HELP}"),
+        _ => return false,
+    }
+    true
+}
+
+fn print_subcommand_help(cmd: &str) {
+    if !print_subcommand_help_if_known(cmd) {
+        print!("{HELP}");
     }
 }
 
-fn next_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
+fn split_flag_arg(arg: &str) -> (&str, Option<&str>) {
+    let is_flag_with_eq = (arg.starts_with("--") && arg.len() > 2)
+        || (arg.starts_with('-') && arg.len() > 2 && arg.as_bytes().get(2) == Some(&b'='));
+    if is_flag_with_eq {
+        if let Some((flag, val)) = arg.split_once('=') {
+            return (flag, Some(val));
+        }
+    }
+    (arg, None)
+}
+
+fn take_val(
+    args: &[String],
+    idx: &mut usize,
+    inline: Option<&str>,
+    flag: &str,
+) -> Result<String, String> {
+    if let Some(val) = inline {
+        return Ok(val.to_string());
+    }
     *idx += 1;
     args.get(*idx)
         .cloned()
         .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn reject_bool_value(flag: &str, inline: Option<&str>) -> Result<(), String> {
+    if let Some(val) = inline {
+        return Err(format!(
+            "flag {flag} does not accept a value (got '{flag}={val}')"
+        ));
+    }
+    Ok(())
 }
 
 fn run_cli() -> Result<ExitCode, String> {
@@ -127,8 +167,22 @@ fn run_cli() -> Result<ExitCode, String> {
 
     let cmd = args[1].as_str();
     match cmd {
-        "-h" | "--help" | "help" => {
+        "-h" | "--help" => {
             print!("{HELP}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        "help" => {
+            if let Some(sub) = args.get(2) {
+                if sub == "-h" || sub == "--help" {
+                    print!("{HELP}");
+                    return Ok(ExitCode::SUCCESS);
+                }
+                if !print_subcommand_help_if_known(sub) {
+                    return Err(format!("unknown command '{sub}'. Run 'oa --help'."));
+                }
+            } else {
+                print!("{HELP}");
+            }
             return Ok(ExitCode::SUCCESS);
         }
         "-V" | "--version" => {
@@ -139,10 +193,6 @@ fn run_cli() -> Result<ExitCode, String> {
     }
 
     let rest = &args[2..];
-    if rest.iter().any(|a| a == "-h" || a == "--help") {
-        print_subcommand_help(cmd);
-        return Ok(ExitCode::SUCCESS);
-    }
 
     match cmd {
         "init" => {
@@ -169,69 +219,90 @@ fn run_cli() -> Result<ExitCode, String> {
 
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
-                    "--bench" => bench_cmd = Some(next_val(rest, &mut i, "--bench")?),
-                    "--test" => test_cmd = Some(next_val(rest, &mut i, "--test")?),
-                    "--build" => build_cmd = Some(next_val(rest, &mut i, "--build")?),
-                    "--profile-cmd" => profile_cmd = Some(next_val(rest, &mut i, "--profile-cmd")?),
+                let (flag, inline) = split_flag_arg(&rest[i]);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "--bench" => bench_cmd = Some(take_val(rest, &mut i, inline, "--bench")?),
+                    "--test" => test_cmd = Some(take_val(rest, &mut i, inline, "--test")?),
+                    "--build" => build_cmd = Some(take_val(rest, &mut i, inline, "--build")?),
+                    "--profile-cmd" => {
+                        profile_cmd = Some(take_val(rest, &mut i, inline, "--profile-cmd")?)
+                    }
                     "--metric" => {
-                        let v = next_val(rest, &mut i, "--metric")?;
+                        let v = take_val(rest, &mut i, inline, "--metric")?;
                         metric = MetricTarget::parse_str(&v)?;
                     }
                     "--max-rss-regression" => {
-                        let v = next_val(rest, &mut i, "--max-rss-regression")?;
+                        let v = take_val(rest, &mut i, inline, "--max-rss-regression")?;
                         max_rss_regression =
                             Some(v.parse().map_err(|_| {
                                 format!("invalid --max-rss-regression value '{v}'")
                             })?);
                     }
                     "--max-wall-regression" => {
-                        let v = next_val(rest, &mut i, "--max-wall-regression")?;
+                        let v = take_val(rest, &mut i, inline, "--max-wall-regression")?;
                         max_wall_regression =
                             Some(v.parse().map_err(|_| {
                                 format!("invalid --max-wall-regression value '{v}'")
                             })?);
                     }
-                    "--output-file" => output_files.push(next_val(rest, &mut i, "--output-file")?),
-                    "--lock" => lock_files.push(next_val(rest, &mut i, "--lock")?),
-                    "--no-auto-lock" => auto_lock_tests = false,
-                    "--ignore-line" => ignore_lines.push(next_val(rest, &mut i, "--ignore-line")?),
-                    "--oracle" => oracle_cmd = Some(next_val(rest, &mut i, "--oracle")?),
+                    "--output-file" => {
+                        output_files.push(take_val(rest, &mut i, inline, "--output-file")?)
+                    }
+                    "--lock" => lock_files.push(take_val(rest, &mut i, inline, "--lock")?),
+                    "--no-auto-lock" => {
+                        reject_bool_value(flag, inline)?;
+                        auto_lock_tests = false;
+                    }
+                    "--ignore-line" => {
+                        ignore_lines.push(take_val(rest, &mut i, inline, "--ignore-line")?)
+                    }
+                    "--oracle" => oracle_cmd = Some(take_val(rest, &mut i, inline, "--oracle")?),
                     "--min-speedup" => {
-                        let v = next_val(rest, &mut i, "--min-speedup")?;
+                        let v = take_val(rest, &mut i, inline, "--min-speedup")?;
                         min_speedup = v
                             .parse()
                             .map_err(|_| format!("invalid --min-speedup value '{v}'"))?;
                     }
                     "--alpha" => {
-                        let v = next_val(rest, &mut i, "--alpha")?;
+                        let v = take_val(rest, &mut i, inline, "--alpha")?;
                         alpha = v
                             .parse()
                             .map_err(|_| format!("invalid --alpha value '{v}'"))?;
                     }
                     "--warmup" => {
-                        let v = next_val(rest, &mut i, "--warmup")?;
+                        let v = take_val(rest, &mut i, inline, "--warmup")?;
                         warmup = v
                             .parse()
                             .map_err(|_| format!("invalid --warmup value '{v}'"))?;
                     }
                     "--pairs" => {
-                        let v = next_val(rest, &mut i, "--pairs")?;
+                        let v = take_val(rest, &mut i, inline, "--pairs")?;
                         pairs = v
                             .parse()
                             .map_err(|_| format!("invalid --pairs value '{v}'"))?;
                     }
                     "--pin-core" => {
-                        let v = next_val(rest, &mut i, "--pin-core")?;
+                        let v = take_val(rest, &mut i, inline, "--pin-core")?;
                         pin_core = Some(
                             v.parse()
                                 .map_err(|_| format!("invalid --pin-core value '{v}'"))?,
                         );
                     }
-                    "--allow-dirty" => allow_dirty = true,
-                    "--path" => path = Some(next_val(rest, &mut i, "--path")?),
-                    "--json" => as_json = true,
-                    other => return Err(format!("unknown option '{other}' for init")),
+                    "--allow-dirty" => {
+                        reject_bool_value(flag, inline)?;
+                        allow_dirty = true;
+                    }
+                    "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
+                    "--json" => {
+                        reject_bool_value(flag, inline)?;
+                        as_json = true;
+                    }
+                    _ => return Err(format!("unknown option '{}' for init", rest[i])),
                 }
                 i += 1;
             }
@@ -328,26 +399,43 @@ fn run_cli() -> Result<ExitCode, String> {
 
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
-                    "--cmd" => cmd_override = Some(next_val(rest, &mut i, "--cmd")?),
-                    "--mode" => mode = Some(next_val(rest, &mut i, "--mode")?),
+                let (flag, inline) = split_flag_arg(&rest[i]);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "--cmd" => cmd_override = Some(take_val(rest, &mut i, inline, "--cmd")?),
+                    "--mode" => mode = Some(take_val(rest, &mut i, inline, "--mode")?),
                     "--top" => {
-                        let v = next_val(rest, &mut i, "--top")?;
+                        let v = take_val(rest, &mut i, inline, "--top")?;
                         top_k = Some(
                             v.parse()
                                 .map_err(|_| format!("invalid --top value '{v}'"))?,
                         );
                     }
-                    "--diff-from" => diff_from = Some(next_val(rest, &mut i, "--diff-from")?),
-                    "--svg" => svg_path = Some(next_val(rest, &mut i, "--svg")?),
+                    "--diff-from" => {
+                        diff_from = Some(take_val(rest, &mut i, inline, "--diff-from")?)
+                    }
+                    "--svg" => svg_path = Some(take_val(rest, &mut i, inline, "--svg")?),
                     "--theme" => {
-                        let v = next_val(rest, &mut i, "--theme")?;
+                        let v = take_val(rest, &mut i, inline, "--theme")?;
                         theme = SvgTheme::parse_str(&v)?;
                     }
-                    "--skip-build" => skip_build = true,
-                    "--heap-track" => heap_track = true,
-                    "--path" => path = Some(next_val(rest, &mut i, "--path")?),
-                    "--json" => as_json = true,
+                    "--skip-build" => {
+                        reject_bool_value(flag, inline)?;
+                        skip_build = true;
+                    }
+                    "--heap-track" => {
+                        reject_bool_value(flag, inline)?;
+                        heap_track = true;
+                    }
+                    "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
+                    "--json" => {
+                        reject_bool_value(flag, inline)?;
+                        as_json = true;
+                    }
                     "--" => {
                         let tail = rest[i + 1..].join(" ");
                         if !tail.trim().is_empty() {
@@ -356,7 +444,7 @@ fn run_cli() -> Result<ExitCode, String> {
                         break;
                     }
                     other if other.starts_with('-') => {
-                        return Err(format!("unknown option '{other}' for profile"));
+                        return Err(format!("unknown option '{}' for profile", rest[i]));
                     }
                     pos if cmd_override.is_none() => cmd_override = Some(pos.to_string()),
                     other => return Err(format!("unexpected argument '{other}' for profile")),
@@ -479,57 +567,68 @@ fn run_cli() -> Result<ExitCode, String> {
 
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
-                    "--against" => compare_against = Some(next_val(rest, &mut i, "--against")?),
+                let (flag, inline) = split_flag_arg(&rest[i]);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "--against" => {
+                        compare_against = Some(take_val(rest, &mut i, inline, "--against")?)
+                    }
                     "--metric" => {
-                        let v = next_val(rest, &mut i, "--metric")?;
+                        let v = take_val(rest, &mut i, inline, "--metric")?;
                         metric = Some(MetricTarget::parse_str(&v)?);
                     }
                     "--max-rss-regression" => {
-                        let v = next_val(rest, &mut i, "--max-rss-regression")?;
+                        let v = take_val(rest, &mut i, inline, "--max-rss-regression")?;
                         max_rss_regression =
                             Some(v.parse().map_err(|_| {
                                 format!("invalid --max-rss-regression value '{v}'")
                             })?);
                     }
                     "--max-wall-regression" => {
-                        let v = next_val(rest, &mut i, "--max-wall-regression")?;
+                        let v = take_val(rest, &mut i, inline, "--max-wall-regression")?;
                         max_wall_regression =
                             Some(v.parse().map_err(|_| {
                                 format!("invalid --max-wall-regression value '{v}'")
                             })?);
                     }
                     "--pairs" => {
-                        let v = next_val(rest, &mut i, "--pairs")?;
+                        let v = take_val(rest, &mut i, inline, "--pairs")?;
                         pairs = Some(
                             v.parse()
                                 .map_err(|_| format!("invalid --pairs value '{v}'"))?,
                         );
                     }
                     "--warmup" => {
-                        let v = next_val(rest, &mut i, "--warmup")?;
+                        let v = take_val(rest, &mut i, inline, "--warmup")?;
                         warmup = Some(
                             v.parse()
                                 .map_err(|_| format!("invalid --warmup value '{v}'"))?,
                         );
                     }
                     "--min-speedup" => {
-                        let v = next_val(rest, &mut i, "--min-speedup")?;
+                        let v = take_val(rest, &mut i, inline, "--min-speedup")?;
                         min_speedup = Some(
                             v.parse()
                                 .map_err(|_| format!("invalid --min-speedup value '{v}'"))?,
                         );
                     }
                     "--alpha" => {
-                        let v = next_val(rest, &mut i, "--alpha")?;
+                        let v = take_val(rest, &mut i, inline, "--alpha")?;
                         alpha = Some(
                             v.parse()
                                 .map_err(|_| format!("invalid --alpha value '{v}'"))?,
                         );
                     }
-                    "--path" => path = Some(next_val(rest, &mut i, "--path")?),
-                    "--json" => as_json = true,
-                    other => return Err(format!("unknown option '{other}' for evaluate")),
+                    "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
+                    "--json" => {
+                        reject_bool_value(flag, inline)?;
+                        as_json = true;
+                    }
+                    _ => return Err(format!("unknown option '{}' for evaluate", rest[i])),
                 }
                 i += 1;
             }
@@ -619,15 +718,35 @@ fn run_cli() -> Result<ExitCode, String> {
 
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
-                    "--keep" => action = Some(CheckpointAction::Keep),
-                    "--revert" => action = Some(CheckpointAction::Revert),
-                    "--hypothesis" => hypothesis = Some(next_val(rest, &mut i, "--hypothesis")?),
-                    "--dead-end" => dead_end = Some(next_val(rest, &mut i, "--dead-end")?),
-                    "--force" => force = true,
-                    "--path" => path = Some(next_val(rest, &mut i, "--path")?),
-                    "--json" => as_json = true,
-                    other => return Err(format!("unknown option '{other}' for checkpoint")),
+                let (flag, inline) = split_flag_arg(&rest[i]);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "--keep" => {
+                        reject_bool_value(flag, inline)?;
+                        action = Some(CheckpointAction::Keep);
+                    }
+                    "--revert" => {
+                        reject_bool_value(flag, inline)?;
+                        action = Some(CheckpointAction::Revert);
+                    }
+                    "--hypothesis" => {
+                        hypothesis = Some(take_val(rest, &mut i, inline, "--hypothesis")?)
+                    }
+                    "--dead-end" => dead_end = Some(take_val(rest, &mut i, inline, "--dead-end")?),
+                    "--force" => {
+                        reject_bool_value(flag, inline)?;
+                        force = true;
+                    }
+                    "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
+                    "--json" => {
+                        reject_bool_value(flag, inline)?;
+                        as_json = true;
+                    }
+                    _ => return Err(format!("unknown option '{}' for checkpoint", rest[i])),
                 }
                 i += 1;
             }
@@ -660,10 +779,19 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut as_json = false;
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
-                    "--path" => path = Some(next_val(rest, &mut i, "--path")?),
-                    "--json" => as_json = true,
-                    other => return Err(format!("unknown option '{other}' for ledger")),
+                let (flag, inline) = split_flag_arg(&rest[i]);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
+                    "--json" => {
+                        reject_bool_value(flag, inline)?;
+                        as_json = true;
+                    }
+                    _ => return Err(format!("unknown option '{}' for ledger", rest[i])),
                 }
                 i += 1;
             }
@@ -699,19 +827,25 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut path = None;
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
-                    "--format" => format = next_val(rest, &mut i, "--format")?,
+                let (flag, inline) = split_flag_arg(&rest[i]);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "--format" => format = take_val(rest, &mut i, inline, "--format")?,
                     "--theme" => {
-                        let v = next_val(rest, &mut i, "--theme")?;
+                        let v = take_val(rest, &mut i, inline, "--theme")?;
                         theme = SvgTheme::parse_str(&v)?;
                     }
                     "--svg" => {
                         format = "svg".to_string();
-                        out_path = Some(next_val(rest, &mut i, "--svg")?);
+                        out_path = Some(take_val(rest, &mut i, inline, "--svg")?);
                     }
-                    "--out" => out_path = Some(next_val(rest, &mut i, "--out")?),
-                    "--path" => path = Some(next_val(rest, &mut i, "--path")?),
-                    other => return Err(format!("unknown option '{other}' for report")),
+                    "--out" => out_path = Some(take_val(rest, &mut i, inline, "--out")?),
+                    "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
+                    _ => return Err(format!("unknown option '{}' for report", rest[i])),
                 }
                 i += 1;
             }
@@ -747,13 +881,25 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut format = None;
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
-                    "--out" | "--patch" => out_path = Some(next_val(rest, &mut i, "--out")?),
-                    "--stat" => stat_only = true,
-                    "--path" => path = Some(next_val(rest, &mut i, "--path")?),
-                    "--json" => as_json = true,
-                    "--format" => format = Some(next_val(rest, &mut i, "--format")?),
-                    other => return Err(format!("unknown option '{other}' for diff")),
+                let (flag, inline) = split_flag_arg(&rest[i]);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "--out" | "--patch" => out_path = Some(take_val(rest, &mut i, inline, flag)?),
+                    "--stat" => {
+                        reject_bool_value(flag, inline)?;
+                        stat_only = true;
+                    }
+                    "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
+                    "--json" => {
+                        reject_bool_value(flag, inline)?;
+                        as_json = true;
+                    }
+                    "--format" => format = Some(take_val(rest, &mut i, inline, "--format")?),
+                    _ => return Err(format!("unknown option '{}' for diff", rest[i])),
                 }
                 i += 1;
             }
@@ -812,11 +958,23 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut as_json = false;
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
-                    "--refs" => delete_refs = true,
-                    "--path" => path = Some(next_val(rest, &mut i, "--path")?),
-                    "--json" => as_json = true,
-                    other => return Err(format!("unknown option '{other}' for clean")),
+                let (flag, inline) = split_flag_arg(&rest[i]);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "--refs" => {
+                        reject_bool_value(flag, inline)?;
+                        delete_refs = true;
+                    }
+                    "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
+                    "--json" => {
+                        reject_bool_value(flag, inline)?;
+                        as_json = true;
+                    }
+                    _ => return Err(format!("unknown option '{}' for clean", rest[i])),
                 }
                 i += 1;
             }
@@ -863,56 +1021,65 @@ fn run_cli() -> Result<ExitCode, String> {
 
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
+                let (flag, inline) = split_flag_arg(&rest[i]);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
                     "--metric" => {
-                        let v = next_val(rest, &mut i, "--metric")?;
+                        let v = take_val(rest, &mut i, inline, "--metric")?;
                         metric = Some(MetricTarget::parse_str(&v)?);
                     }
                     "--max-rss-regression" => {
-                        let v = next_val(rest, &mut i, "--max-rss-regression")?;
+                        let v = take_val(rest, &mut i, inline, "--max-rss-regression")?;
                         max_rss_regression =
                             Some(v.parse().map_err(|_| {
                                 format!("invalid --max-rss-regression value '{v}'")
                             })?);
                     }
                     "--max-wall-regression" => {
-                        let v = next_val(rest, &mut i, "--max-wall-regression")?;
+                        let v = take_val(rest, &mut i, inline, "--max-wall-regression")?;
                         max_wall_regression =
                             Some(v.parse().map_err(|_| {
                                 format!("invalid --max-wall-regression value '{v}'")
                             })?);
                     }
                     "--pairs" => {
-                        let v = next_val(rest, &mut i, "--pairs")?;
+                        let v = take_val(rest, &mut i, inline, "--pairs")?;
                         pairs = Some(
                             v.parse()
                                 .map_err(|_| format!("invalid --pairs value '{v}'"))?,
                         );
                     }
                     "--warmup" => {
-                        let v = next_val(rest, &mut i, "--warmup")?;
+                        let v = take_val(rest, &mut i, inline, "--warmup")?;
                         warmup = Some(
                             v.parse()
                                 .map_err(|_| format!("invalid --warmup value '{v}'"))?,
                         );
                     }
                     "--min-speedup" => {
-                        let v = next_val(rest, &mut i, "--min-speedup")?;
+                        let v = take_val(rest, &mut i, inline, "--min-speedup")?;
                         min_speedup = Some(
                             v.parse()
                                 .map_err(|_| format!("invalid --min-speedup value '{v}'"))?,
                         );
                     }
                     "--alpha" => {
-                        let v = next_val(rest, &mut i, "--alpha")?;
+                        let v = take_val(rest, &mut i, inline, "--alpha")?;
                         alpha = Some(
                             v.parse()
                                 .map_err(|_| format!("invalid --alpha value '{v}'"))?,
                         );
                     }
-                    "--path" => path = Some(next_val(rest, &mut i, "--path")?),
-                    "--json" => as_json = true,
-                    other => return Err(format!("unknown option '{other}' for verify")),
+                    "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
+                    "--json" => {
+                        reject_bool_value(flag, inline)?;
+                        as_json = true;
+                    }
+                    _ => return Err(format!("unknown option '{}' for verify", rest[i])),
                 }
                 i += 1;
             }
@@ -950,10 +1117,19 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut as_json = false;
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
-                    "--path" => path = Some(next_val(rest, &mut i, "--path")?),
-                    "--json" => as_json = true,
-                    other => return Err(format!("unknown option '{other}' for status")),
+                let (flag, inline) = split_flag_arg(&rest[i]);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
+                    "--json" => {
+                        reject_bool_value(flag, inline)?;
+                        as_json = true;
+                    }
+                    _ => return Err(format!("unknown option '{}' for status", rest[i])),
                 }
                 i += 1;
             }
@@ -1040,86 +1216,116 @@ fn run_cli() -> Result<ExitCode, String> {
 
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
+                let (flag, inline) = split_flag_arg(&rest[i]);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "--" => {
+                        positional.extend(rest[i + 1..].iter().cloned());
+                        break;
+                    }
                     "-a" | "--a" | "--cmd-a" => {
-                        cmd_a_flag = Some(next_val(rest, &mut i, "--cmd-a")?)
+                        cmd_a_flag = Some(take_val(rest, &mut i, inline, "--cmd-a")?)
                     }
                     "-b" | "--b" | "--cmd-b" => {
-                        cmd_b_flag = Some(next_val(rest, &mut i, "--cmd-b")?)
+                        cmd_b_flag = Some(take_val(rest, &mut i, inline, "--cmd-b")?)
                     }
-                    "--git" => git_spec = Some(next_val(rest, &mut i, "--git")?),
-                    "--bench" => bench_cmd = Some(next_val(rest, &mut i, "--bench")?),
-                    "--build" => build_cmd = Some(next_val(rest, &mut i, "--build")?),
-                    "--copy" => copy_files.push(next_val(rest, &mut i, "--copy")?),
+                    "--git" => git_spec = Some(take_val(rest, &mut i, inline, "--git")?),
+                    "--bench" => bench_cmd = Some(take_val(rest, &mut i, inline, "--bench")?),
+                    "--build" => build_cmd = Some(take_val(rest, &mut i, inline, "--build")?),
+                    "--copy" => copy_files.push(take_val(rest, &mut i, inline, "--copy")?),
                     "--env" => {
-                        let v = next_val(rest, &mut i, "--env")?;
+                        let v = take_val(rest, &mut i, inline, "--env")?;
                         env_vars.push(parse_env_pair(&v)?);
                     }
                     "--metric" => {
-                        let v = next_val(rest, &mut i, "--metric")?;
+                        let v = take_val(rest, &mut i, inline, "--metric")?;
                         metric = MetricTarget::parse_str(&v)?;
                     }
                     "--max-rss-regression" => {
-                        let v = next_val(rest, &mut i, "--max-rss-regression")?;
+                        let v = take_val(rest, &mut i, inline, "--max-rss-regression")?;
                         max_rss_regression =
                             Some(v.parse().map_err(|_| {
                                 format!("invalid --max-rss-regression value '{v}'")
                             })?);
                     }
                     "--max-wall-regression" => {
-                        let v = next_val(rest, &mut i, "--max-wall-regression")?;
+                        let v = take_val(rest, &mut i, inline, "--max-wall-regression")?;
                         max_wall_regression =
                             Some(v.parse().map_err(|_| {
                                 format!("invalid --max-wall-regression value '{v}'")
                             })?);
                     }
                     "--pairs" => {
-                        let v = next_val(rest, &mut i, "--pairs")?;
+                        let v = take_val(rest, &mut i, inline, "--pairs")?;
                         pairs = v
                             .parse()
                             .map_err(|_| format!("invalid --pairs value '{v}'"))?;
                     }
                     "--warmup" => {
-                        let v = next_val(rest, &mut i, "--warmup")?;
+                        let v = take_val(rest, &mut i, inline, "--warmup")?;
                         warmup = v
                             .parse()
                             .map_err(|_| format!("invalid --warmup value '{v}'"))?;
                     }
                     "--min-speedup" => {
-                        let v = next_val(rest, &mut i, "--min-speedup")?;
+                        let v = take_val(rest, &mut i, inline, "--min-speedup")?;
                         min_speedup = v
                             .parse()
                             .map_err(|_| format!("invalid --min-speedup value '{v}'"))?;
                     }
                     "--alpha" => {
-                        let v = next_val(rest, &mut i, "--alpha")?;
+                        let v = take_val(rest, &mut i, inline, "--alpha")?;
                         alpha = v
                             .parse()
                             .map_err(|_| format!("invalid --alpha value '{v}'"))?;
                     }
                     "--pin-core" => {
-                        let v = next_val(rest, &mut i, "--pin-core")?;
+                        let v = take_val(rest, &mut i, inline, "--pin-core")?;
                         pin_core = Some(
                             v.parse()
                                 .map_err(|_| format!("invalid --pin-core value '{v}'"))?,
                         );
                     }
-                    "--check-output" => check_output = true,
-                    "--heap-track" => heap_track = true,
-                    "--fail-on-regression" => fail_on_regression = true,
-                    "--markdown" | "--md" => as_markdown = true,
-                    "--no-footer" => no_footer = true,
-                    "--svg" => svg_path = Some(next_val(rest, &mut i, "--svg")?),
-                    "--diff-svg" => diff_svg_path = Some(next_val(rest, &mut i, "--diff-svg")?),
+                    "--check-output" => {
+                        reject_bool_value(flag, inline)?;
+                        check_output = true;
+                    }
+                    "--heap-track" => {
+                        reject_bool_value(flag, inline)?;
+                        heap_track = true;
+                    }
+                    "--fail-on-regression" => {
+                        reject_bool_value(flag, inline)?;
+                        fail_on_regression = true;
+                    }
+                    "--markdown" | "--md" => {
+                        reject_bool_value(flag, inline)?;
+                        as_markdown = true;
+                    }
+                    "--no-footer" => {
+                        reject_bool_value(flag, inline)?;
+                        no_footer = true;
+                    }
+                    "--svg" => svg_path = Some(take_val(rest, &mut i, inline, "--svg")?),
+                    "--diff-svg" => {
+                        diff_svg_path = Some(take_val(rest, &mut i, inline, "--diff-svg")?)
+                    }
                     "--theme" => {
-                        let v = next_val(rest, &mut i, "--theme")?;
+                        let v = take_val(rest, &mut i, inline, "--theme")?;
                         theme = SvgTheme::parse_str(&v)?;
                     }
-                    "--csv" => csv_path = Some(next_val(rest, &mut i, "--csv")?),
-                    "--path" => path = Some(next_val(rest, &mut i, "--path")?),
-                    "--json" => as_json = true,
+                    "--csv" => csv_path = Some(take_val(rest, &mut i, inline, "--csv")?),
+                    "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
+                    "--json" => {
+                        reject_bool_value(flag, inline)?;
+                        as_json = true;
+                    }
                     other if other.starts_with('-') => {
-                        return Err(format!("unknown option '{other}' for compare"));
+                        return Err(format!("unknown option '{}' for compare", rest[i]));
                     }
                     pos => positional.push(pos.to_string()),
                 }
@@ -1322,10 +1528,19 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut as_json = false;
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
-                    "--path" => path = Some(next_val(rest, &mut i, "--path")?),
-                    "--json" => as_json = true,
-                    other => return Err(format!("unknown option '{other}' for discover")),
+                let (flag, inline) = split_flag_arg(&rest[i]);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
+                    "--json" => {
+                        reject_bool_value(flag, inline)?;
+                        as_json = true;
+                    }
+                    _ => return Err(format!("unknown option '{}' for discover", rest[i])),
                 }
                 i += 1;
             }
@@ -1373,20 +1588,35 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut as_json = false;
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
+                let (flag, inline) = split_flag_arg(&rest[i]);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
                     "--target-ms" => {
-                        let v = next_val(rest, &mut i, "--target-ms")?;
+                        let v = take_val(rest, &mut i, inline, "--target-ms")?;
                         target_ms = Some(
                             v.parse()
                                 .map_err(|_| format!("invalid --target-ms value '{v}'"))?,
                         );
                     }
-                    "--out" => out_path = Some(next_val(rest, &mut i, "--out")?),
-                    "--force" => force = true,
-                    "--skip-verify" => skip_verify = true,
-                    "--path" => path = Some(next_val(rest, &mut i, "--path")?),
-                    "--json" => as_json = true,
-                    other => return Err(format!("unknown option '{other}' for benchgen")),
+                    "--out" => out_path = Some(take_val(rest, &mut i, inline, "--out")?),
+                    "--force" => {
+                        reject_bool_value(flag, inline)?;
+                        force = true;
+                    }
+                    "--skip-verify" => {
+                        reject_bool_value(flag, inline)?;
+                        skip_verify = true;
+                    }
+                    "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
+                    "--json" => {
+                        reject_bool_value(flag, inline)?;
+                        as_json = true;
+                    }
+                    _ => return Err(format!("unknown option '{}' for benchgen", rest[i])),
                 }
                 i += 1;
             }
@@ -1463,80 +1693,102 @@ fn run_cli() -> Result<ExitCode, String> {
 
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
-                    "--agent" => agent = next_val(rest, &mut i, "--agent")?,
-                    "--agent-cmd" => agent_cmd = Some(next_val(rest, &mut i, "--agent-cmd")?),
-                    "--bench" => bench_cmd = Some(next_val(rest, &mut i, "--bench")?),
-                    "--test" => test_cmd = Some(next_val(rest, &mut i, "--test")?),
-                    "--build" => build_cmd = Some(next_val(rest, &mut i, "--build")?),
-                    "--profile-cmd" => profile_cmd = Some(next_val(rest, &mut i, "--profile-cmd")?),
+                let (flag, inline) = split_flag_arg(&rest[i]);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "--agent" => agent = take_val(rest, &mut i, inline, "--agent")?,
+                    "--agent-cmd" => {
+                        agent_cmd = Some(take_val(rest, &mut i, inline, "--agent-cmd")?)
+                    }
+                    "--bench" => bench_cmd = Some(take_val(rest, &mut i, inline, "--bench")?),
+                    "--test" => test_cmd = Some(take_val(rest, &mut i, inline, "--test")?),
+                    "--build" => build_cmd = Some(take_val(rest, &mut i, inline, "--build")?),
+                    "--profile-cmd" => {
+                        profile_cmd = Some(take_val(rest, &mut i, inline, "--profile-cmd")?)
+                    }
                     "--metric" => {
-                        let v = next_val(rest, &mut i, "--metric")?;
+                        let v = take_val(rest, &mut i, inline, "--metric")?;
                         metric = MetricTarget::parse_str(&v)?;
                     }
                     "--max-rss-regression" => {
-                        let v = next_val(rest, &mut i, "--max-rss-regression")?;
+                        let v = take_val(rest, &mut i, inline, "--max-rss-regression")?;
                         max_rss_regression =
                             Some(v.parse().map_err(|_| {
                                 format!("invalid --max-rss-regression value '{v}'")
                             })?);
                     }
                     "--max-wall-regression" => {
-                        let v = next_val(rest, &mut i, "--max-wall-regression")?;
+                        let v = take_val(rest, &mut i, inline, "--max-wall-regression")?;
                         max_wall_regression =
                             Some(v.parse().map_err(|_| {
                                 format!("invalid --max-wall-regression value '{v}'")
                             })?);
                     }
                     "--max-iters" => {
-                        let v = next_val(rest, &mut i, "--max-iters")?;
+                        let v = take_val(rest, &mut i, inline, "--max-iters")?;
                         max_iters = v
                             .parse()
                             .map_err(|_| format!("invalid --max-iters value '{v}'"))?;
                     }
                     "--max-stale" => {
-                        let v = next_val(rest, &mut i, "--max-stale")?;
+                        let v = take_val(rest, &mut i, inline, "--max-stale")?;
                         max_stale = v
                             .parse()
                             .map_err(|_| format!("invalid --max-stale value '{v}'"))?;
                     }
                     "--pairs" => {
-                        let v = next_val(rest, &mut i, "--pairs")?;
+                        let v = take_val(rest, &mut i, inline, "--pairs")?;
                         pairs = v
                             .parse()
                             .map_err(|_| format!("invalid --pairs value '{v}'"))?;
                     }
                     "--warmup" => {
-                        let v = next_val(rest, &mut i, "--warmup")?;
+                        let v = take_val(rest, &mut i, inline, "--warmup")?;
                         warmup = v
                             .parse()
                             .map_err(|_| format!("invalid --warmup value '{v}'"))?;
                     }
                     "--min-speedup" => {
-                        let v = next_val(rest, &mut i, "--min-speedup")?;
+                        let v = take_val(rest, &mut i, inline, "--min-speedup")?;
                         min_speedup = v
                             .parse()
                             .map_err(|_| format!("invalid --min-speedup value '{v}'"))?;
                     }
                     "--alpha" => {
-                        let v = next_val(rest, &mut i, "--alpha")?;
+                        let v = take_val(rest, &mut i, inline, "--alpha")?;
                         alpha = v
                             .parse()
                             .map_err(|_| format!("invalid --alpha value '{v}'"))?;
                     }
                     "--pin-core" => {
-                        let v = next_val(rest, &mut i, "--pin-core")?;
+                        let v = take_val(rest, &mut i, inline, "--pin-core")?;
                         pin_core = Some(
                             v.parse()
                                 .map_err(|_| format!("invalid --pin-core value '{v}'"))?,
                         );
                     }
-                    "--allow-dirty" => allow_dirty = true,
-                    "--dry-run" => dry_run = true,
-                    "--heap-track" => heap_track = true,
-                    "--path" => path = Some(next_val(rest, &mut i, "--path")?),
-                    "--json" => as_json = true,
-                    other => return Err(format!("unknown option '{other}' for run")),
+                    "--allow-dirty" => {
+                        reject_bool_value(flag, inline)?;
+                        allow_dirty = true;
+                    }
+                    "--dry-run" => {
+                        reject_bool_value(flag, inline)?;
+                        dry_run = true;
+                    }
+                    "--heap-track" => {
+                        reject_bool_value(flag, inline)?;
+                        heap_track = true;
+                    }
+                    "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
+                    "--json" => {
+                        reject_bool_value(flag, inline)?;
+                        as_json = true;
+                    }
+                    _ => return Err(format!("unknown option '{}' for run", rest[i])),
                 }
                 i += 1;
             }
@@ -1594,9 +1846,18 @@ fn run_cli() -> Result<ExitCode, String> {
         "demo" => {
             let mut as_json = false;
             for arg in rest {
-                match arg.as_str() {
-                    "--json" => as_json = true,
-                    other => return Err(format!("unknown option '{other}' for demo")),
+                let (flag, inline) = split_flag_arg(arg);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "--json" => {
+                        reject_bool_value(flag, inline)?;
+                        as_json = true;
+                    }
+                    _ => return Err(format!("unknown option '{arg}' for demo")),
                 }
             }
             let res = demo::run_demo(as_json)?;
@@ -1611,9 +1872,18 @@ fn run_cli() -> Result<ExitCode, String> {
         "doctor" => {
             let mut as_json = false;
             for arg in rest {
-                match arg.as_str() {
-                    "--json" => as_json = true,
-                    other => return Err(format!("unknown option '{other}' for doctor")),
+                let (flag, inline) = split_flag_arg(arg);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "--json" => {
+                        reject_bool_value(flag, inline)?;
+                        as_json = true;
+                    }
+                    _ => return Err(format!("unknown option '{arg}' for doctor")),
                 }
             }
             let rep = doctor::run_doctor();
@@ -1650,12 +1920,26 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut as_json = false;
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
-                    "--agent" => agent = next_val(rest, &mut i, "--agent")?,
-                    "--dry-run" => dry_run = true,
-                    "--json" => as_json = true,
-                    "--yes" => {}
-                    other => return Err(format!("unknown option '{other}' for setup")),
+                let (flag, inline) = split_flag_arg(&rest[i]);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "--agent" => agent = take_val(rest, &mut i, inline, "--agent")?,
+                    "--dry-run" => {
+                        reject_bool_value(flag, inline)?;
+                        dry_run = true;
+                    }
+                    "--json" => {
+                        reject_bool_value(flag, inline)?;
+                        as_json = true;
+                    }
+                    "--yes" => {
+                        reject_bool_value(flag, inline)?;
+                    }
+                    _ => return Err(format!("unknown option '{}' for setup", rest[i])),
                 }
                 i += 1;
             }
@@ -1684,7 +1968,57 @@ fn run_cli() -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        "completions" => {
+            let mut shell: Option<Shell> = None;
+            let mut out_path: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag_arg(&rest[i]);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "--out" => out_path = Some(take_val(rest, &mut i, inline, "--out")?),
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown option '{}' for completions", rest[i]));
+                    }
+                    pos if shell.is_none() => {
+                        shell = Some(Shell::parse(pos)?);
+                    }
+                    other => {
+                        return Err(format!("unexpected argument '{other}' for completions"));
+                    }
+                }
+                i += 1;
+            }
+            let shell = shell.ok_or_else(|| {
+                "completions requires a shell name: oa completions <bash|zsh|fish> [--out <FILE>]"
+                    .to_string()
+            })?;
+            let script = generate_completions(shell);
+            if let Some(file) = out_path {
+                fs::write(&file, &script)
+                    .map_err(|e| format!("failed to write completions to '{file}': {e}"))?;
+                println!("Wrote {} completions to {file}", shell.name());
+            } else {
+                print!("{script}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         "mcp" => {
+            if let Some(arg) = rest.first() {
+                let (flag, inline) = split_flag_arg(arg);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    _ => return Err(format!("unknown option '{arg}' for mcp")),
+                }
+            }
             mcp::run_stdio_server()?;
             Ok(ExitCode::SUCCESS)
         }
@@ -1699,5 +2033,47 @@ fn main() -> ExitCode {
             eprintln!("error: {msg}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flag_helpers_split_equals_and_reject_bool_values() {
+        assert_eq!(split_flag_arg("--pairs=5"), ("--pairs", Some("5")));
+        assert_eq!(
+            split_flag_arg("--env=FOO=bar=baz"),
+            ("--env", Some("FOO=bar=baz"))
+        );
+        assert_eq!(split_flag_arg("-a=echo hi"), ("-a", Some("echo hi")));
+        assert_eq!(split_flag_arg("--"), ("--", None));
+        assert_eq!(split_flag_arg("FOO=1 echo hi"), ("FOO=1 echo hi", None));
+        assert_eq!(split_flag_arg("--json"), ("--json", None));
+
+        assert!(reject_bool_value("--json", None).is_ok());
+        let err = reject_bool_value("--json", Some("true")).unwrap_err();
+        assert!(err.contains("does not accept a value"));
+
+        let args = vec![
+            "--pairs=5".to_string(),
+            "--ignore-line".to_string(),
+            "--help".to_string(),
+        ];
+        let mut idx = 0;
+        let (f0, v0) = split_flag_arg(&args[idx]);
+        assert_eq!(f0, "--pairs");
+        assert_eq!(take_val(&args, &mut idx, v0, "--pairs").unwrap(), "5");
+        assert_eq!(idx, 0);
+
+        idx = 1;
+        let (f1, v1) = split_flag_arg(&args[idx]);
+        assert_eq!(f1, "--ignore-line");
+        assert_eq!(
+            take_val(&args, &mut idx, v1, "--ignore-line").unwrap(),
+            "--help"
+        );
+        assert_eq!(idx, 2);
     }
 }
