@@ -8,7 +8,8 @@ use crate::bisect::{bisect_regression, BisectParams};
 use crate::discover::discover_repo;
 use crate::doctor::run_doctor;
 use crate::guard::EquivalencePolicy;
-use crate::html::{render_profile_diff_html, render_suite_html};
+use crate::html::{render_profile_diff_html, render_suite_html, render_trend_html};
+use crate::junit::{render_suite_junit, render_trend_junit};
 use crate::profile_diff::{
     render_profile_diff_markdown, render_profile_diff_text, run_profile_diff, ProfileDiffFormat,
     ProfileDiffParams,
@@ -27,8 +28,9 @@ use crate::suite::{
 };
 use crate::svg::SvgTheme;
 use crate::trend::{
-    capture_snapshot, compare_against_snapshot, run_trend, save_snapshot, CaptureSnapshotParams,
-    CompareSnapshotParams, TrendParams, TrendSort,
+    capture_snapshot, compare_against_snapshot, render_trend_csv, render_trend_markdown,
+    render_trend_sarif, render_trend_text, run_trend, save_snapshot, CaptureSnapshotParams,
+    CompareSnapshotParams, TrendFormat, TrendParams, TrendSort,
 };
 
 /// Maximum allowed `Content-Length` payload size (16 MiB) to prevent OOM on corrupt framing.
@@ -373,7 +375,7 @@ fn tool_schemas() -> Value {
         }),
         json!({
             "name": "oa_trend",
-            "description": "Analyze longitudinal wall-time and Peak RSS trends across 2+ saved benchmark snapshot JSON files or snapshot directories, returning baseline-relative and step-to-step deltas, Mann-Whitney U p-values, and regression flags.",
+            "description": "Analyze longitudinal wall-time and Peak RSS trends across 2+ saved benchmark snapshot JSON files or snapshot directories, returning baseline-relative and step-to-step deltas, Mann-Whitney U p-values, regression flags, and optional CSV/HTML/SARIF/JUnit output.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -381,7 +383,9 @@ fn tool_schemas() -> Value {
                     "sort": { "type": "string", "enum": ["time", "name", "none"], "description": "Snapshot ordering: time (default), name, or none (input order)." },
                     "metric": { "type": "string", "enum": ["wall", "rss", "pareto"], "description": "Metric tracked for regressions: wall (default), rss, or pareto." },
                     "threshold": { "type": "number", "description": "Regression threshold in percent (default 5.0)." },
-                    "alpha": { "type": "number", "description": "Mann-Whitney U two-sided alpha threshold (default 0.05)." }
+                    "alpha": { "type": "number", "description": "Mann-Whitney U two-sided alpha threshold (default 0.05)." },
+                    "format": { "type": "string", "enum": ["json", "text", "md", "csv", "html", "sarif", "junit"], "description": "Output format (default json)." },
+                    "theme": { "type": "string", "enum": ["dark", "light"], "description": "HTML color theme when format is 'html' (default dark)." }
                 },
                 "required": ["paths"]
             }
@@ -1032,6 +1036,14 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 .and_then(|v| v.as_f64())
                 .unwrap_or(5.0);
             let alpha = args.get("alpha").and_then(|v| v.as_f64()).unwrap_or(0.05);
+            let format = match str_arg(args, "format") {
+                Some(f) => TrendFormat::parse_str(&f)?,
+                None => TrendFormat::Json,
+            };
+            let theme = match str_arg(args, "theme") {
+                Some(t) => SvgTheme::parse_str(&t)?,
+                None => SvgTheme::Dark,
+            };
 
             let res = run_trend(TrendParams {
                 inputs: paths,
@@ -1040,7 +1052,15 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 threshold_pct,
                 alpha,
             })?;
-            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+            match format {
+                TrendFormat::Json => serde_json::to_string_pretty(&res).map_err(|e| e.to_string()),
+                TrendFormat::Text => Ok(render_trend_text(&res)),
+                TrendFormat::Markdown => Ok(render_trend_markdown(&res)),
+                TrendFormat::Csv => Ok(render_trend_csv(&res)),
+                TrendFormat::Html => Ok(render_trend_html(&res, theme)),
+                TrendFormat::Sarif => Ok(render_trend_sarif(&res)),
+                TrendFormat::Junit => Ok(render_trend_junit(&res)),
+            }
         }
         "oa_profile_diff" => {
             let base_path = str_arg(args, "base")
@@ -1131,7 +1151,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 SuiteFormat::Markdown => Ok(render_suite_markdown(&rep)),
                 SuiteFormat::Html => Ok(render_suite_html(&rep, theme)),
                 SuiteFormat::Sarif => Ok(render_suite_sarif(&rep)),
-                SuiteFormat::Junit => Ok(crate::junit::render_suite_junit(&rep)),
+                SuiteFormat::Junit => Ok(render_suite_junit(&rep)),
             }
         }
         "oa_verify" => {

@@ -111,6 +111,7 @@ pub enum TrendFormat {
     Markdown,
     Csv,
     Html,
+    Sarif,
     Junit,
 }
 
@@ -122,9 +123,10 @@ impl TrendFormat {
             "md" | "markdown" => Ok(Self::Markdown),
             "csv" => Ok(Self::Csv),
             "html" => Ok(Self::Html),
+            "sarif" => Ok(Self::Sarif),
             "junit" => Ok(Self::Junit),
             other => Err(format!(
-                "invalid --format '{other}' for trend: expected text, json, md, markdown, csv, html, or junit"
+                "invalid --format '{other}' for trend: expected text, json, md, markdown, csv, html, sarif, or junit"
             )),
         }
     }
@@ -1238,6 +1240,15 @@ pub fn render_trend_markdown(rep: &TrendReport) -> String {
     md
 }
 
+#[inline]
+fn sanitize_trend_f64(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        fallback
+    }
+}
+
 /// Renders a longitudinal trend report as RFC 4180 CSV.
 pub fn render_trend_csv(rep: &TrendReport) -> String {
     let mut out = String::with_capacity(256 + rep.points.len() * 180);
@@ -1267,14 +1278,14 @@ pub fn render_trend_csv(rep: &TrendReport) -> String {
             escape_csv_field(&p.label),
             escape_csv_field(&p.created_at),
             escape_csv_field(sha),
-            p.wall_median_ms,
-            p.wall_iqr_ms,
-            p.wall_delta_vs_base_pct,
-            p.wall_delta_vs_prev_pct,
-            p.speedup_vs_base,
-            p.speedup_vs_prev,
-            p.p_vs_base,
-            p.p_vs_prev,
+            sanitize_trend_f64(p.wall_median_ms, 0.0),
+            sanitize_trend_f64(p.wall_iqr_ms, 0.0),
+            sanitize_trend_f64(p.wall_delta_vs_base_pct, 0.0),
+            sanitize_trend_f64(p.wall_delta_vs_prev_pct, 0.0),
+            sanitize_trend_f64(p.speedup_vs_base, 1.0),
+            sanitize_trend_f64(p.speedup_vs_prev, 1.0),
+            sanitize_trend_f64(p.p_vs_base, 1.0),
+            sanitize_trend_f64(p.p_vs_prev, 1.0),
             p.verdict_vs_base,
             p.verdict_vs_prev,
             rss_kb,
@@ -1285,6 +1296,207 @@ pub fn render_trend_csv(rep: &TrendReport) -> String {
         );
     }
     out
+}
+
+fn trend_sarif_rules_json() -> serde_json::Value {
+    serde_json::json!([
+        {
+            "id": "OA001",
+            "name": "WallTimeRegression",
+            "shortDescription": {
+                "text": "Statistically significant wall-time performance regression"
+            },
+            "defaultConfiguration": { "level": "error" },
+            "properties": { "tags": ["performance", "regression", "trend"] }
+        },
+        {
+            "id": "OA002",
+            "name": "PeakRssRegression",
+            "shortDescription": {
+                "text": "Peak RSS memory regression exceeded threshold"
+            },
+            "defaultConfiguration": { "level": "error" },
+            "properties": { "tags": ["performance", "memory", "regression", "trend"] }
+        },
+        {
+            "id": "OA003",
+            "name": "EquivalenceMismatch",
+            "shortDescription": {
+                "text": "Snapshot stdout SHA-256 diverged from baseline snapshot"
+            },
+            "defaultConfiguration": { "level": "warning" },
+            "properties": { "tags": ["correctness", "equivalence", "trend"] }
+        }
+    ])
+}
+
+/// Renders a longitudinal trend report as SARIF 2.1.0 JSON (`oa trend --format sarif` / `--sarif <FILE>`).
+pub fn render_trend_sarif(rep: &TrendReport) -> String {
+    let mut results = Vec::new();
+    let threshold_pct = sanitize_trend_f64(rep.threshold_pct, 0.0);
+    let alpha = sanitize_trend_f64(rep.alpha, 0.05);
+
+    for p in &rep.points {
+        if p.index <= 1 {
+            continue;
+        }
+        let uri = if p.source_path.trim().is_empty() {
+            "."
+        } else {
+            p.source_path.as_str()
+        };
+
+        if p.regressed {
+            let wall_reasons: Vec<&str> = p
+                .regression_reasons
+                .iter()
+                .map(String::as_str)
+                .filter(|r| r.to_ascii_lowercase().starts_with("wall"))
+                .collect();
+            let rss_reasons: Vec<&str> = p
+                .regression_reasons
+                .iter()
+                .map(String::as_str)
+                .filter(|r| r.to_ascii_lowercase().contains("rss"))
+                .collect();
+
+            let emit_wall = !wall_reasons.is_empty()
+                || (rss_reasons.is_empty() && rep.metric != MetricTarget::Rss);
+            let emit_rss = !rss_reasons.is_empty()
+                || (wall_reasons.is_empty() && rep.metric == MetricTarget::Rss);
+
+            if emit_wall {
+                let detail = if wall_reasons.is_empty() {
+                    format!(
+                        "wall {:+.1}% vs previous, {:+.1}% vs baseline '{}'",
+                        sanitize_trend_f64(p.wall_delta_vs_prev_pct, 0.0),
+                        sanitize_trend_f64(p.wall_delta_vs_base_pct, 0.0),
+                        rep.baseline_label
+                    )
+                } else {
+                    wall_reasons.join("; ")
+                };
+                results.push(serde_json::json!({
+                    "ruleId": "OA001",
+                    "level": "error",
+                    "message": {
+                        "text": format!(
+                            "Trend snapshot #{} ('{}') wall-time regression: {}",
+                            p.index, p.label, detail
+                        )
+                    },
+                    "locations": [
+                        {
+                            "physicalLocation": {
+                                "artifactLocation": { "uri": uri }
+                            }
+                        }
+                    ],
+                    "properties": {
+                        "index": p.index,
+                        "label": p.label,
+                        "baseline_label": rep.baseline_label,
+                        "git_sha": p.git_sha,
+                        "wall_median_ms": sanitize_trend_f64(p.wall_median_ms, 0.0),
+                        "wall_delta_vs_prev_pct": sanitize_trend_f64(p.wall_delta_vs_prev_pct, 0.0),
+                        "wall_delta_vs_base_pct": sanitize_trend_f64(p.wall_delta_vs_base_pct, 0.0),
+                        "speedup_vs_prev": sanitize_trend_f64(p.speedup_vs_prev, 1.0),
+                        "speedup_vs_base": sanitize_trend_f64(p.speedup_vs_base, 1.0),
+                        "p_vs_prev": sanitize_trend_f64(p.p_vs_prev, 1.0),
+                        "p_vs_base": sanitize_trend_f64(p.p_vs_base, 1.0),
+                        "threshold_pct": threshold_pct,
+                        "alpha": alpha
+                    }
+                }));
+            }
+
+            if emit_rss {
+                let detail = if rss_reasons.is_empty() {
+                    format!(
+                        "peak RSS {:+.1}% vs previous, {:+.1}% vs baseline '{}'",
+                        sanitize_trend_f64(p.rss_delta_vs_prev_pct.unwrap_or(0.0), 0.0),
+                        sanitize_trend_f64(p.rss_delta_vs_base_pct.unwrap_or(0.0), 0.0),
+                        rep.baseline_label
+                    )
+                } else {
+                    rss_reasons.join("; ")
+                };
+                results.push(serde_json::json!({
+                    "ruleId": "OA002",
+                    "level": "error",
+                    "message": {
+                        "text": format!(
+                            "Trend snapshot #{} ('{}') peak RSS regression: {}",
+                            p.index, p.label, detail
+                        )
+                    },
+                    "locations": [
+                        {
+                            "physicalLocation": {
+                                "artifactLocation": { "uri": uri }
+                            }
+                        }
+                    ],
+                    "properties": {
+                        "index": p.index,
+                        "label": p.label,
+                        "baseline_label": rep.baseline_label,
+                        "git_sha": p.git_sha,
+                        "peak_rss_median_kib": p.peak_rss_median_kib,
+                        "rss_delta_vs_prev_pct": p.rss_delta_vs_prev_pct.map(|v| sanitize_trend_f64(v, 0.0)),
+                        "rss_delta_vs_base_pct": p.rss_delta_vs_base_pct.map(|v| sanitize_trend_f64(v, 0.0)),
+                        "threshold_pct": threshold_pct,
+                        "alpha": alpha
+                    }
+                }));
+            }
+        }
+
+        if p.output_matches_baseline == Some(false) {
+            results.push(serde_json::json!({
+                "ruleId": "OA003",
+                "level": "warning",
+                "message": {
+                    "text": format!(
+                        "Trend snapshot #{} ('{}') stdout SHA-256 differs from baseline '{}'",
+                        p.index, p.label, rep.baseline_label
+                    )
+                },
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": { "uri": uri }
+                        }
+                    }
+                ],
+                "properties": {
+                    "index": p.index,
+                    "label": p.label,
+                    "baseline_label": rep.baseline_label,
+                    "git_sha": p.git_sha
+                }
+            }));
+        }
+    }
+
+    let doc = serde_json::json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "oa",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "informationUri": "https://github.com/alexander-src/oa",
+                        "rules": trend_sarif_rules_json()
+                    }
+                },
+                "results": results
+            }
+        ]
+    });
+    serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string()) + "\n"
 }
 
 #[cfg(test)]
@@ -1506,5 +1718,79 @@ mod tests {
             0.05,
         )
         .is_err());
+    }
+
+    #[test]
+    fn trend_csv_escapes_rfc4180_and_sarif_emits_oa001_oa002_oa003() {
+        let s1 = make_snap(
+            "v1, \"base\"",
+            1000,
+            vec![50.0, 50.1, 49.9, 50.2, 49.8, 50.0],
+            vec![10_000, 10_010, 9_990, 10_005, 9_995, 10_000],
+            Some("sha_base"),
+        );
+        let s2 = make_snap(
+            "v2, \"regressed\"",
+            2000,
+            vec![75.0, 75.2, 74.8, 75.1, 74.9, 75.0],
+            vec![13_500, 13_520, 13_480, 13_510, 13_490, 13_500],
+            Some("sha_diff"),
+        );
+        let rep = analyze_trend_snapshots(
+            vec![
+                ("snaps/a,1.json".to_string(), s1.clone()),
+                ("snaps/b,\"2\".json".to_string(), s2),
+            ],
+            TrendSort::Time,
+            MetricTarget::Pareto,
+            5.0,
+            0.05,
+        )
+        .expect("pareto regressed trend");
+
+        let csv = render_trend_csv(&rep);
+        assert!(csv.contains("\"v1, \"\"base\"\"\""));
+        assert!(csv.contains("\"v2, \"\"regressed\"\"\""));
+        assert!(csv.contains("\"snaps/a,1.json\""));
+        assert!(csv.contains("\"snaps/b,\"\"2\"\".json\""));
+
+        let sarif_raw = render_trend_sarif(&rep);
+        let sarif: serde_json::Value = serde_json::from_str(&sarif_raw).expect("valid trend SARIF");
+        assert_eq!(sarif["version"], "2.1.0");
+        let rules: Vec<&str> = sarif["runs"][0]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["ruleId"].as_str())
+            .collect();
+        assert!(rules.contains(&"OA001"), "expected OA001 in {rules:?}");
+        assert!(rules.contains(&"OA002"), "expected OA002 in {rules:?}");
+        assert!(rules.contains(&"OA003"), "expected OA003 in {rules:?}");
+
+        // Clean non-regressed series emits empty SARIF results array.
+        let s_clean = make_snap(
+            "v2-clean",
+            2000,
+            vec![49.8, 50.0, 50.1, 49.9, 50.0, 49.9],
+            vec![10_000, 10_000, 10_005, 9_995, 10_000, 10_000],
+            Some("sha_base"),
+        );
+        let clean_rep = analyze_trend_snapshots(
+            vec![
+                ("clean1.json".to_string(), s1),
+                ("clean2.json".to_string(), s_clean),
+            ],
+            TrendSort::Time,
+            MetricTarget::Pareto,
+            5.0,
+            0.05,
+        )
+        .expect("clean pareto trend");
+        let clean_sarif: serde_json::Value =
+            serde_json::from_str(&render_trend_sarif(&clean_rep)).expect("valid clean SARIF");
+        assert_eq!(
+            clean_sarif["runs"][0]["results"].as_array().unwrap().len(),
+            0
+        );
     }
 }

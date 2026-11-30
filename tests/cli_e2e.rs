@@ -2215,3 +2215,171 @@ print(json.dumps({
     assert_eq!(tamper_doc["failures"], 1);
     assert_eq!(tamper_doc["suites"][0]["cases"][0]["failure_type"], "OA004");
 }
+
+#[test]
+fn cli_trend_csv_sarif_sidecars_and_profile_diff_multichunk_parity() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let py = python_bin();
+    let tmp = TempDir::new("trend_sarif_pdiff");
+    let snaps = tmp.path.join("snaps");
+    fs::create_dir_all(&snaps).unwrap();
+
+    let write_snap =
+        |file: &str, label: &str, ts: u64, wall: Vec<f64>, rss: Vec<u64>, sha: &str| {
+            let sum = oa::stats::summarize(&wall);
+            let rss_f64: Vec<f64> = rss.iter().map(|&v| v as f64).collect();
+            let rss_sum = oa::stats::summarize(&rss_f64);
+            let snap = serde_json::json!({
+                "schema_version": 1,
+                "created_at": oa::trend::format_unix_iso8601(ts),
+                "created_at_unix": ts,
+                "label": label,
+                "command": "bench",
+                "git_sha": format!("0000{ts:08x}"),
+                "host": { "os": "linux", "arch": "x86_64", "cpu_model": "CI", "logical_cpus": 4 },
+                "wall_ms": wall,
+                "peak_rss_kib": rss,
+                "wall_summary": sum,
+                "peak_rss_summary": rss_sum,
+                "peak_rss_median_kib": rss[0],
+                "stdout_sha256": sha
+            });
+            fs::write(
+                snaps.join(file),
+                serde_json::to_string_pretty(&snap).unwrap(),
+            )
+            .unwrap();
+        };
+
+    // Hostile RFC 4180 labels containing commas and double quotes, plus wall+RSS regression + SHA change.
+    write_snap(
+        "01.json",
+        "v1, \"baseline\"",
+        1_700_000_000,
+        vec![20.0, 20.1, 19.9, 20.0, 20.2, 19.8],
+        vec![10_000, 10_010, 9_990, 10_005, 9_995, 10_000],
+        &"a".repeat(64),
+    );
+    write_snap(
+        "02.json",
+        "v2, \"regressed\"",
+        1_700_000_100,
+        vec![35.0, 35.2, 34.8, 35.1, 34.9, 35.0],
+        vec![14_000, 14_020, 13_980, 14_010, 13_990, 14_000],
+        &"b".repeat(64),
+    );
+
+    // 1. `oa trend --format=sarif` + combined sidecars (`--csv`, `--html`, `--sarif`, `--junit`)
+    let side_csv = tmp.path.join("out").join("trend.csv");
+    let side_html = tmp.path.join("out").join("trend.html");
+    let side_sarif = tmp.path.join("out").join("trend.sarif");
+    let side_junit = tmp.path.join("out").join("trend.xml");
+    let trend_out = run_oa(&[
+        "trend",
+        &snaps.to_string_lossy(),
+        "--metric=pareto",
+        "--threshold=5",
+        "--fail-on-regression",
+        "--format=sarif",
+        &format!("--csv={}", side_csv.display()),
+        &format!("--html={}", side_html.display()),
+        &format!("--sarif={}", side_sarif.display()),
+        &format!("--junit={}", side_junit.display()),
+    ]);
+    assert_eq!(
+        trend_out.status.code(),
+        Some(2),
+        "regressed pareto trend must exit 2;\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&trend_out.stdout),
+        String::from_utf8_lossy(&trend_out.stderr)
+    );
+
+    let sarif_stdout: serde_json::Value =
+        serde_json::from_slice(&trend_out.stdout).expect("valid SARIF JSON on stdout");
+    assert_eq!(sarif_stdout["version"], "2.1.0");
+    let rules: Vec<&str> = sarif_stdout["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["ruleId"].as_str())
+        .collect();
+    assert!(rules.contains(&"OA001"), "expected OA001 in {rules:?}");
+    assert!(rules.contains(&"OA002"), "expected OA002 in {rules:?}");
+    assert!(rules.contains(&"OA003"), "expected OA003 in {rules:?}");
+    assert_eq!(
+        fs::read_to_string(&side_sarif).expect("read sidecar sarif"),
+        String::from_utf8_lossy(&trend_out.stdout)
+    );
+    assert!(fs::read_to_string(&side_html)
+        .expect("read sidecar html")
+        .starts_with("<!DOCTYPE html>"));
+    assert!(fs::read_to_string(&side_junit)
+        .expect("read sidecar junit")
+        .starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+
+    // Strictly validate RFC 4180 CSV round-trip via Python's stdlib csv.reader.
+    let csv_raw = fs::read_to_string(&side_csv).expect("read sidecar csv");
+    let mut py_csv = Command::new(&py)
+        .args([
+            "-c",
+            "import csv, json, sys; rows = list(csv.reader(sys.stdin)); print(json.dumps(rows))",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn python csv.reader");
+    py_csv
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(csv_raw.as_bytes())
+        .unwrap();
+    let py_csv_out = py_csv.wait_with_output().unwrap();
+    assert!(
+        py_csv_out.status.success(),
+        "python csv.reader failed:\nstderr={}",
+        String::from_utf8_lossy(&py_csv_out.stderr)
+    );
+    let csv_rows: Vec<Vec<String>> = serde_json::from_slice(&py_csv_out.stdout).unwrap();
+    assert_eq!(csv_rows.len(), 3);
+    assert_eq!(csv_rows[0].len(), csv_rows[1].len());
+    assert_eq!(csv_rows[0].len(), csv_rows[2].len());
+    assert_eq!(csv_rows[1][1], "v1, \"baseline\"");
+    assert_eq!(csv_rows[2][1], "v2, \"regressed\"");
+    assert_eq!(csv_rows[2][17], "true");
+
+    // 2. Multi-chunk folded stack `oa profile-diff` CLI test (BOM + CRLF + >64 KiB + recursion)
+    let mut b_folded = String::from("\u{feff}# base\r\n");
+    let mut c_folded = String::from("\u{feff}# cand\n");
+    for i in 0..1600usize {
+        let leaf = format!("pkg::hot_{}", i % 20);
+        let cnt_a = 10usize;
+        let cnt_b = if i % 20 == 0 { 40 } else { 10 };
+        b_folded.push_str(&format!("main;exec;loop;loop;{leaf} {cnt_a}\r\n"));
+        c_folded.push_str(&format!("main;exec;loop;loop;{leaf} {cnt_b}\n"));
+    }
+    let f_a = tmp.path.join("big_a.folded");
+    let f_b = tmp.path.join("big_b.folded");
+    fs::write(&f_a, &b_folded).unwrap();
+    fs::write(&f_b, &c_folded).unwrap();
+
+    let pd_out = run_oa(&[
+        "profile-diff",
+        &f_a.to_string_lossy(),
+        &f_b.to_string_lossy(),
+        "--format=json",
+    ]);
+    assert!(
+        pd_out.status.success(),
+        "profile-diff multichunk failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&pd_out.stdout),
+        String::from_utf8_lossy(&pd_out.stderr)
+    );
+    let pd_json: serde_json::Value =
+        serde_json::from_slice(&pd_out.stdout).expect("valid profile-diff JSON");
+    assert_eq!(pd_json["entries"][0]["function"], "pkg::hot_0");
+    assert_eq!(pd_json["entries"][0]["status"], "regressed");
+}

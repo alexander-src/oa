@@ -49,8 +49,8 @@ use oa::svg::{
 };
 use oa::trend::{
     capture_snapshot, compare_against_snapshot, render_trend_csv, render_trend_markdown,
-    render_trend_text, run_trend, save_snapshot, CaptureSnapshotParams, CompareSnapshotParams,
-    TrendFormat, TrendParams, TrendSort,
+    render_trend_sarif, render_trend_text, run_trend, save_snapshot, CaptureSnapshotParams,
+    CompareSnapshotParams, TrendFormat, TrendParams, TrendSort,
 };
 
 const HELP: &str = "\
@@ -139,7 +139,7 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
             "USAGE:\n  oa suite [CONFIG] [OPTIONS]\n  oa suite --init [PATH] [--force]\n\nRuns a declarative multi-benchmark suite defined in CONFIG (defaults to oa.toml).\nExits 0 when all gates pass or 2 when any benchmark fails regression, budget, or output-equivalence checks.\n\nOPTIONS:\n  --init                                    Write a documented starter oa.toml (refuses to overwrite without --force)\n  --force                                   Overwrite an existing config file when used with --init\n  --config <FILE>                           Path to oa.toml suite config (alternative to positional CONFIG)\n  --filter <NAME_OR_GLOB>                   Run only benchmarks matching name or glob (repeatable)\n  --tag <TAG>                               Run only benchmarks with TAG (repeatable)\n  --dry-run                                 Validate oa.toml and print execution plan without running commands\n  --fail-fast                               Stop after the first failing benchmark\n  --save-snapshots <DIR>                    Save each candidate snapshot to <DIR>/<name>.json for oa trend\n  --format <text|json|md|html|sarif|junit>  Output format (default text; md/markdown accepted)\n  --html <FILE>                             Also write a self-contained dark/light HTML dashboard to FILE\n  --sarif <FILE>                            Also write a SARIF 2.1.0 report to FILE\n  --junit <FILE>                            Also write a JUnit XML report to FILE\n  --theme <dark|light>                      Color theme for HTML output (default dark)\n  -o, --out <FILE>                          Write suite report to FILE instead of stdout\n  --json                                    Shorthand for --format json"
         ),
         "trend" => println!(
-            "USAGE:\n  oa trend <SNAPSHOT_OR_DIR...> [OPTIONS]\n\nOPTIONS:\n  --sort <time|name|none>                 Snapshot ordering: time (default), name, or none (CLI order)\n  --metric <wall|rss|pareto>              Metric tracked for regressions: wall (default), rss, or pareto\n  --threshold <PCT>                       Regression threshold in percent (default 5.0)\n  --alpha <P>                             Mann-Whitney U two-sided alpha threshold (default 0.05)\n  --fail-on-regression                    Exit non-zero (code 2) if any snapshot regresses past threshold\n  --format <text|json|md|csv|html|junit>  Output format (default text; md/markdown accepted)\n  --junit <FILE>                          Also write a JUnit XML report to FILE\n  --theme <dark|light>                    Color theme for --format html (default dark)\n  -o, --out <FILE>                        Write trend report to FILE instead of stdout\n  --json                                  Shorthand for --format json"
+            "USAGE:\n  oa trend <SNAPSHOT_OR_DIR...> [OPTIONS]\n\nOPTIONS:\n  --sort <time|name|none>                       Snapshot ordering: time (default), name, or none (CLI order)\n  --metric <wall|rss|pareto>                    Metric tracked for regressions: wall (default), rss, or pareto\n  --threshold <PCT>                             Regression threshold in percent (default 5.0)\n  --alpha <P>                                   Mann-Whitney U two-sided alpha threshold (default 0.05)\n  --fail-on-regression                          Exit non-zero (code 2) if any snapshot regresses past threshold\n  --format <text|json|md|csv|html|sarif|junit>  Output format (default text; md/markdown accepted)\n  --csv <FILE>                                  Also write RFC 4180 CSV report to FILE\n  --html <FILE>                                 Also write a self-contained dark/light HTML report to FILE\n  --sarif <FILE>                                Also write a SARIF 2.1.0 report to FILE\n  --junit <FILE>                                Also write a JUnit XML report to FILE\n  --theme <dark|light>                          Color theme for HTML output (default dark)\n  -o, --out <FILE>                              Write trend report to FILE instead of stdout\n  --json                                        Shorthand for --format json"
         ),
         "bisect" => println!(
             "USAGE:\n  oa bisect --good <REF> --bad <REF> --bench <CMD> [OPTIONS]\n\nOPTIONS:\n  --good <REF>               Known-good ancestor git revision (required)\n  --bad <REF>                Known-bad descendant git revision (required)\n  --bench <CMD>              Benchmark command executed per candidate commit (required)\n  --build <CMD>              Optional build command executed once per checked-out commit\n  --runs <N>                 Interleaved good-vs-commit runs per step (default 7, min 4)\n  --warmup <N>               Interleaved warmup pairs per step (default 1)\n  --threshold <PCT>          Wall-time regression threshold in percent (default 5.0)\n  --alpha <P>                Mann-Whitney U two-sided alpha threshold (default 0.05)\n  --max-rss-regression <PCT> Flag peak RSS regressions exceeding PCT percent\n  --check-output             Flag stdout SHA-256 divergence from --good as a regression\n  --pin-core <ID>            Pin runs to Linux CPU core via taskset\n  --copy <PATH>              Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>            Set environment variable for build and benchmark runs (repeatable)\n  --markdown <FILE>          Write a Markdown bisection report to FILE\n  --html <FILE>              Write a self-contained dark/light HTML bisection report to FILE\n  --theme <dark|light>       Color theme for --html (default dark)\n  --path <DIR>               Git repository directory\n  --json                     Emit raw JSON output"
@@ -2256,6 +2256,9 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut format = TrendFormat::Text;
             let mut theme = SvgTheme::Dark;
             let mut out_path = None;
+            let mut csv_out_path = None;
+            let mut html_out_path = None;
+            let mut sarif_out_path = None;
             let mut junit_out_path = None;
             let mut fail_on_regression = false;
 
@@ -2296,6 +2299,15 @@ fn run_cli() -> Result<ExitCode, String> {
                         let v = take_val(rest, &mut i, inline, "--format")?;
                         format = TrendFormat::parse_str(&v)?;
                     }
+                    "--csv" => {
+                        csv_out_path = Some(take_val(rest, &mut i, inline, "--csv")?);
+                    }
+                    "--html" => {
+                        html_out_path = Some(take_val(rest, &mut i, inline, "--html")?);
+                    }
+                    "--sarif" => {
+                        sarif_out_path = Some(take_val(rest, &mut i, inline, "--sarif")?);
+                    }
                     "--junit" => {
                         junit_out_path = Some(take_val(rest, &mut i, inline, "--junit")?);
                     }
@@ -2328,6 +2340,15 @@ fn run_cli() -> Result<ExitCode, String> {
                 alpha,
             })?;
 
+            if let Some(ref file) = csv_out_path {
+                write_output_file(file, &render_trend_csv(&rep), "trend CSV report")?;
+            }
+            if let Some(ref file) = html_out_path {
+                write_output_file(file, &render_trend_html(&rep, theme), "trend HTML report")?;
+            }
+            if let Some(ref file) = sarif_out_path {
+                write_output_file(file, &render_trend_sarif(&rep), "trend SARIF report")?;
+            }
             if let Some(ref file) = junit_out_path {
                 write_output_file(file, &render_trend_junit(&rep), "trend JUnit XML report")?;
             }
@@ -2341,6 +2362,7 @@ fn run_cli() -> Result<ExitCode, String> {
                 TrendFormat::Markdown => render_trend_markdown(&rep),
                 TrendFormat::Csv => render_trend_csv(&rep),
                 TrendFormat::Html => render_trend_html(&rep, theme),
+                TrendFormat::Sarif => render_trend_sarif(&rep),
                 TrendFormat::Junit => render_trend_junit(&rep),
             };
 
