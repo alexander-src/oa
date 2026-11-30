@@ -7,6 +7,7 @@ use oa::guard::{EquivalencePolicy, OutputSnapshot, TamperViolation};
 use oa::heaptrack::{parse_addr2line_line, parse_heaptrack_tsv};
 use oa::html::{
     escape_html, render_bisect_html, render_compare_html, render_matrix_html, render_session_html,
+    render_trend_html,
 };
 use oa::mcp::serve_rpc;
 use oa::profiler::{
@@ -25,8 +26,12 @@ use oa::stats::{
     ComparisonStats, SampleSummary,
 };
 use oa::svg::{
-    render_bisect_svg, render_compare_svg, render_matrix_svg, render_session_svg, SvgChartData,
-    SvgStep, SvgTheme,
+    render_bisect_svg, render_compare_svg, render_matrix_svg, render_session_svg,
+    render_trend_sparkline_svg, SvgChartData, SvgStep, SvgTheme,
+};
+use oa::trend::{
+    parse_snapshot_str, render_trend_csv, render_trend_markdown, render_trend_text, TrendPoint,
+    TrendReport, TrendSort, SNAPSHOT_SCHEMA_VERSION,
 };
 
 struct Rng(u64);
@@ -912,5 +917,169 @@ fn fuzz_bisect_binary_search_invariants_over_1000_random_ranges() {
             let unique: BTreeSet<usize> = visited.iter().copied().collect();
             assert_eq!(unique.len(), visited.len(), "iter {iter}: duplicate evals");
         }
+    }
+}
+
+#[test]
+fn fuzz_malformed_snapshots_and_trend_renders_over_1500_cases() {
+    let mut rng = Rng::new(0x5A95_0700_BEEF_1234);
+
+    // 1. 1,500 malformed, mutated, truncated, and adversarial snapshot payloads must never panic.
+    let templates = [
+        "",
+        "{}",
+        "null",
+        "[]",
+        "{\"schema_version\":0,\"wall_ms\":[1.0]}",
+        "{\"schema_version\":999,\"wall_ms\":[1.0]}",
+        "{\"schema_version\":1,\"created_at\":\"\",\"created_at_unix\":0,\"label\":\"\",\"command\":\"\",\"host\":{\"os\":\"linux\",\"arch\":\"x86_64\",\"cpu_model\":\"x\",\"logical_cpus\":1},\"wall_ms\":[],\"wall_summary\":{\"count\":0,\"min_ms\":0,\"median_ms\":0,\"mean_ms\":0,\"p95_ms\":0,\"max_ms\":0,\"mad_ms\":0,\"iqr_ms\":0,\"cv_pct\":0}}",
+        "{\"schema_version\":1,\"created_at\":\"2026-01-01T00:00:00Z\",\"created_at_unix\":1,\"label\":\"a\",\"command\":\"b\",\"host\":{\"os\":\"linux\",\"arch\":\"x86_64\",\"cpu_model\":\"x\",\"logical_cpus\":1},\"wall_ms\":[-5.0,1.0],\"wall_summary\":{\"count\":2,\"min_ms\":0,\"median_ms\":0,\"mean_ms\":0,\"p95_ms\":0,\"max_ms\":0,\"mad_ms\":0,\"iqr_ms\":0,\"cv_pct\":0}}",
+        "{\"schema_version\":1,\"created_at\":\"2026-01-01T00:00:00Z\",\"created_at_unix\":1,\"label\":\"ok\",\"command\":\"echo\",\"host\":{\"os\":\"linux\",\"arch\":\"x86_64\",\"cpu_model\":\"x\",\"logical_cpus\":1},\"wall_ms\":[10.0,11.0,9.5],\"wall_summary\":{\"count\":3,\"min_ms\":9.5,\"median_ms\":10.0,\"mean_ms\":10.1,\"p95_ms\":11.0,\"max_ms\":11.0,\"mad_ms\":0.5,\"iqr_ms\":0.75,\"cv_pct\":5.0}}",
+    ];
+
+    for iter in 0..1500usize {
+        let base = templates[iter % templates.len()];
+        let payload = match iter % 6 {
+            0 => base.to_string(),
+            1 => {
+                // Random truncation at a valid char boundary
+                let chars: Vec<char> = base.chars().collect();
+                let cut = if chars.is_empty() {
+                    0
+                } else {
+                    rng.next_usize(chars.len() + 1)
+                };
+                chars[..cut].iter().collect()
+            }
+            2 => gen_adversarial_string(&mut rng, 4),
+            3 => format!(
+                "{{\"schema_version\":{},\"created_at\":{:?},\"created_at_unix\":{},\"label\":{:?},\"command\":{:?},\"host\":{{\"os\":\"linux\",\"arch\":\"x86_64\",\"cpu_model\":\"cpu\",\"logical_cpus\":4}},\"wall_ms\":[{},{}],\"wall_summary\":{{\"count\":0,\"min_ms\":0,\"median_ms\":0,\"mean_ms\":0,\"p95_ms\":0,\"max_ms\":0,\"mad_ms\":0,\"iqr_ms\":0,\"cv_pct\":0}}}}",
+                rng.next_usize(4),
+                gen_adversarial_string(&mut rng, 1),
+                rng.next_u64() % 2_000_000_000,
+                gen_adversarial_string(&mut rng, 1),
+                gen_adversarial_string(&mut rng, 1),
+                if iter % 12 == 3 { -1.0 } else { (rng.next_usize(500) as f64) * 0.25 },
+                (rng.next_usize(500) as f64) * 0.25,
+            ),
+            4 => format!("{base}{}", gen_adversarial_string(&mut rng, 2)),
+            _ => base.replace('1', &rng.next_usize(1000).to_string()),
+        };
+
+        if let Ok(snap) = parse_snapshot_str(&payload, Some("fallback")) {
+            assert_eq!(snap.schema_version, SNAPSHOT_SCHEMA_VERSION);
+            assert!(!snap.wall_ms.is_empty());
+            assert!(snap.wall_ms.iter().all(|v| v.is_finite() && *v >= 0.0));
+            assert!(snap.wall_summary.median_ms.is_finite());
+            assert!(!snap.label.trim().is_empty());
+        }
+    }
+
+    // 2. 100 adversarial TrendReport renders across HTML, SVG sparkline, Markdown, CSV, and text.
+    for iter in 0..100usize {
+        let adv_a = gen_adversarial_string(&mut rng, 2);
+        let adv_b = gen_adversarial_string(&mut rng, 2);
+        let f1 = gen_adversarial_float(&mut rng);
+        let f2 = gen_adversarial_float(&mut rng);
+        let theme = if iter % 2 == 0 {
+            SvgTheme::Dark
+        } else {
+            SvgTheme::Light
+        };
+        let rep = TrendReport {
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
+            sort: TrendSort::Time,
+            metric: MetricTarget::Pareto,
+            threshold_pct: f1,
+            alpha: f2,
+            snapshot_count: 2,
+            baseline_label: adv_a.clone(),
+            latest_label: adv_b.clone(),
+            latest_vs_baseline_wall_pct: f1,
+            latest_vs_baseline_rss_pct: Some(f2),
+            regression_count: usize::from(iter % 2 == 0),
+            regressed: iter % 2 == 0,
+            points: vec![
+                TrendPoint {
+                    index: 1,
+                    source_path: adv_a.clone(),
+                    label: adv_a.clone(),
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                    created_at_unix: 100,
+                    command: adv_a.clone(),
+                    git_sha: Some(adv_a.clone()),
+                    host_summary: adv_b.clone(),
+                    sample_count: 5,
+                    wall_median_ms: f1,
+                    wall_p95_ms: f2,
+                    wall_iqr_ms: f1,
+                    wall_delta_vs_base_pct: 0.0,
+                    wall_delta_vs_prev_pct: 0.0,
+                    speedup_vs_base: 1.0,
+                    speedup_vs_prev: 1.0,
+                    ci95_low_vs_base: 1.0,
+                    ci95_high_vs_base: 1.0,
+                    p_vs_base: 1.0,
+                    verdict_vs_base: BenchVerdict::Noise,
+                    ci95_low_vs_prev: 1.0,
+                    ci95_high_vs_prev: 1.0,
+                    p_vs_prev: 1.0,
+                    verdict_vs_prev: BenchVerdict::Noise,
+                    peak_rss_median_kib: Some(4096),
+                    rss_delta_vs_base_pct: Some(0.0),
+                    rss_delta_vs_prev_pct: Some(0.0),
+                    output_matches_baseline: Some(true),
+                    regressed: false,
+                    regression_reasons: Vec::new(),
+                },
+                TrendPoint {
+                    index: 2,
+                    source_path: adv_b.clone(),
+                    label: adv_b.clone(),
+                    created_at: "2026-01-02T00:00:00Z".to_string(),
+                    created_at_unix: 200,
+                    command: adv_b.clone(),
+                    git_sha: None,
+                    host_summary: adv_a.clone(),
+                    sample_count: 5,
+                    wall_median_ms: f2,
+                    wall_p95_ms: f1,
+                    wall_iqr_ms: f2,
+                    wall_delta_vs_base_pct: f1,
+                    wall_delta_vs_prev_pct: f2,
+                    speedup_vs_base: f1,
+                    speedup_vs_prev: f2,
+                    ci95_low_vs_base: f1,
+                    ci95_high_vs_base: f2,
+                    p_vs_base: f1,
+                    verdict_vs_base: BenchVerdict::Slower,
+                    ci95_low_vs_prev: f2,
+                    ci95_high_vs_prev: f1,
+                    p_vs_prev: f2,
+                    verdict_vs_prev: BenchVerdict::Slower,
+                    peak_rss_median_kib: Some(8192),
+                    rss_delta_vs_base_pct: Some(f1),
+                    rss_delta_vs_prev_pct: Some(f2),
+                    output_matches_baseline: Some(false),
+                    regressed: iter % 2 == 0,
+                    regression_reasons: vec![adv_b.clone()],
+                },
+            ],
+            warnings: vec![adv_a.clone()],
+        };
+
+        let svg = render_trend_sparkline_svg(&rep, theme);
+        let html = render_trend_html(&rep, theme);
+        let md = render_trend_markdown(&rep);
+        let csv = render_trend_csv(&rep);
+        let txt = render_trend_text(&rep);
+
+        assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>\n"));
+        assert!(!svg.contains("<script>"));
+        assert!(html.starts_with("<!DOCTYPE html>") && !html.contains("<script>"));
+        assert!(!html.contains("NaN ms") && !html.contains("inf ms"));
+        assert!(md.starts_with("# oa Performance Trend Report"));
+        assert!(csv.starts_with("index,label,created_at,"));
+        assert!(txt.starts_with("oa trend:"));
     }
 }

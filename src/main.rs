@@ -13,14 +13,15 @@ use oa::demo;
 use oa::discover::discover_repo;
 use oa::doctor;
 use oa::guard::{hash_prefix, EquivalencePolicy};
-use oa::html::{render_bisect_html, render_compare_html, render_matrix_html};
+use oa::html::{render_bisect_html, render_compare_html, render_matrix_html, render_trend_html};
 use oa::manpage::generate_manpage;
 use oa::mcp;
 use oa::session::{
-    checkpoint_session, clean_session, compare_commands, compare_git_matrix, compare_git_revs,
-    compare_matrix, evaluate_session, export_diff, get_ledger, init_session, parse_env_pair,
-    profile_session, render_compare_csv, render_compare_markdown_with_footer, render_compare_sarif,
-    render_csv_report, render_html_report, render_markdown_report, render_matrix_csv,
+    checkpoint_session, clean_session, compare_commands_with_snapshot, compare_git_matrix,
+    compare_git_revs_with_snapshot, compare_matrix, evaluate_session, export_diff, get_ledger,
+    init_session, parse_env_pair, profile_session, render_compare_csv,
+    render_compare_markdown_with_footer, render_compare_sarif, render_csv_report,
+    render_html_report, render_markdown_report, render_matrix_csv,
     render_matrix_markdown_with_footer, render_matrix_sarif, render_sarif_report,
     render_svg_report, session_status, verify_session, CheckpointAction, CheckpointParams,
     CompareGitMatrixParams, CompareGitParams, CompareMatrixParams, CompareParams, EvalVerdict,
@@ -30,6 +31,11 @@ use oa::setup;
 use oa::stats::BenchVerdict;
 use oa::svg::{
     render_compare_svg, render_heap_diff_svg, render_matrix_svg, render_profile_diff_svg, SvgTheme,
+};
+use oa::trend::{
+    capture_snapshot, compare_against_snapshot, render_trend_csv, render_trend_markdown,
+    render_trend_text, run_trend, save_snapshot, CaptureSnapshotParams, CompareSnapshotParams,
+    TrendFormat, TrendParams, TrendSort,
 };
 
 const HELP: &str = "\
@@ -52,7 +58,8 @@ COMMANDS:
   report      Generate a PR-ready Markdown, JSON, HTML, CSV, SARIF 2.1.0, or dark/light SVG report
   diff        Export the clean unified patch between refs/oa/baseline and refs/oa/best
   clean       Remove .oa/ shadow worktrees and session state (preserves working tree edits)
-  compare     Standalone interleaved A/B or multi-candidate matrix comparison (no session required)
+  compare     Standalone interleaved A/B, snapshot, or multi-candidate matrix comparison
+  trend       Analyze longitudinal performance and RSS trends across saved benchmark snapshots
   bisect      Statistically bisect a git commit range to pinpoint the first regressing commit
   demo        Run a 4-second self-contained live demo (Cheat Guard, Equivalence Gate, verified speedup)
   doctor      Inspect local profilers (Python, Node, Go, perf, sample), RSS, and agent configs
@@ -106,7 +113,10 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
             "USAGE:\n  oa status [--path <DIR>] [--json]"
         ),
         "compare" => println!(
-            "USAGE:\n  oa compare <CMD_A> <CMD_B> [CMD_C ...] [OPTIONS]\n  oa compare --git <REV_A>[..<REV_B>] --bench <CMD> [OPTIONS]\n  oa compare --git-refs <R1,R2,R3,...> --bench <CMD> [OPTIONS]\n\nOPTIONS:\n  --git <REV[..REV2]>        Compare git revision vs working tree (or REV1..REV2 in detached worktrees)\n  --git-refs <R1,R2,...>     Compare 2+ comma-separated git revisions in a balanced round-robin matrix\n  --bench <CMD>              Benchmark command to run in each revision (required with --git / --git-refs)\n  --build <CMD>              Optional build command run once per worktree before timing\n  --copy <PATH>              Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>            Set environment variable for build and benchmark runs (repeatable)\n  --metric <wall|rss|pareto> Metric to compare: wall (ms, default), rss (peak KiB), or pareto\n  --max-rss-regression <R>   Reject if peak RSS exceeds R x reference\n  --max-wall-regression <R>  Reject if wall time exceeds R x reference\n  --pairs <N>                Interleaved A/B pairs or matrix rounds (default 10)\n  --warmup <N>               Warmup pairs or rounds (default 2)\n  --min-speedup <RATIO>      Minimum 95% CI lower bound (default 1.03)\n  --alpha <P>                Mann-Whitney U alpha (default 0.01)\n  --pin-core <ID>            Pin runs to Linux CPU core via taskset\n  --check-output             Fail if stdout SHA-256 differs from baseline\n  --heap-track               Linux: capture native peak-live heap diff across A and B\n  --fail-on-regression       Exit non-zero (code 2) if verdict is Slower\n  --markdown                 Emit a paste-ready GitHub Markdown comparison table\n  --no-footer                Omit the one-line attribution footer from --markdown output\n  --svg <FILE>               Write a dark/light SVG comparison chart to FILE\n  --diff-svg <FILE>          Write a diverging peak-live heap diff SVG to FILE (requires --heap-track)\n  --html <FILE>              Write a self-contained dark/light HTML report to FILE\n  --theme <dark|light>       Color theme for --svg / --diff-svg / --html (default dark)\n  --csv <FILE>               Write raw interleaved samples as CSV to FILE\n  --sarif <FILE>             Write SARIF 2.1.0 regression/equivalence report to FILE\n  --path <DIR>               Working directory or git repository path\n  --json                     Emit raw JSON output"
+            "USAGE:\n  oa compare <CMD_A> <CMD_B> [CMD_C ...] [OPTIONS]\n  oa compare --git <REV_A>[..<REV_B>] --bench <CMD> [OPTIONS]\n  oa compare --git-refs <R1,R2,R3,...> --bench <CMD> [OPTIONS]\n  oa compare --save-snapshot <FILE> [OPTIONS] -- <CMD>\n  oa compare --baseline-snapshot <FILE> [OPTIONS] -- <CMD>\n\nOPTIONS:\n  --git <REV[..REV2]>          Compare git revision vs working tree (or REV1..REV2 in detached worktrees)\n  --git-refs <R1,R2,...>       Compare 2+ comma-separated git revisions in a balanced round-robin matrix\n  --save-snapshot <FILE>       Save baseline (or single-command) benchmark distribution as portable JSON\n  --baseline-snapshot <FILE>   Compare candidate command against a saved baseline JSON snapshot\n  --label <TEXT>               Label recorded in saved snapshot or candidate output\n  --bench <CMD>                Benchmark command to run in each revision or snapshot mode\n  --build <CMD>                Optional build command run once per worktree before timing\n  --copy <PATH>                Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>              Set environment variable for build and benchmark runs (repeatable)\n  --metric <wall|rss|pareto>   Metric to compare: wall (ms, default), rss (peak KiB), or pareto\n  --max-rss-regression <R>     Reject if peak RSS exceeds R x reference\n  --max-wall-regression <R>    Reject if wall time exceeds R x reference\n  --pairs <N>                  Interleaved A/B pairs, snapshot runs, or matrix rounds (default 10)\n  --warmup <N>                 Warmup runs/pairs/rounds (default 2)\n  --min-speedup <RATIO>        Minimum 95% CI lower bound (default 1.03)\n  --alpha <P>                  Mann-Whitney U alpha (default 0.01)\n  --pin-core <ID>              Pin runs to Linux CPU core via taskset\n  --check-output               Fail if stdout SHA-256 differs from baseline or stored snapshot hash\n  --heap-track                 Linux: capture native peak-live heap diff across A and B\n  --fail-on-regression         Exit non-zero (code 2) if verdict is Slower\n  --markdown                   Emit a paste-ready GitHub Markdown comparison table\n  --no-footer                  Omit the one-line attribution footer from --markdown output\n  --svg <FILE>                 Write a dark/light SVG comparison chart to FILE\n  --diff-svg <FILE>            Write a diverging peak-live heap diff SVG to FILE (requires --heap-track)\n  --html <FILE>                Write a self-contained dark/light HTML report to FILE\n  --theme <dark|light>         Color theme for --svg / --diff-svg / --html (default dark)\n  --csv <FILE>                 Write raw samples as CSV to FILE\n  --sarif <FILE>               Write SARIF 2.1.0 regression/equivalence report to FILE\n  --path <DIR>                 Working directory or git repository path\n  --json                       Emit raw JSON output"
+        ),
+        "trend" => println!(
+            "USAGE:\n  oa trend <SNAPSHOT_OR_DIR...> [OPTIONS]\n\nOPTIONS:\n  --sort <time|name|none>              Snapshot ordering: time (default), name, or none (CLI order)\n  --metric <wall|rss|pareto>           Metric tracked for regressions: wall (default), rss, or pareto\n  --threshold <PCT>                    Regression threshold in percent (default 5.0)\n  --alpha <P>                          Mann-Whitney U two-sided alpha threshold (default 0.05)\n  --fail-on-regression                 Exit non-zero (code 2) if any snapshot regresses past threshold\n  --format <text|json|md|csv|html>     Output format (default text; md/markdown accepted)\n  --theme <dark|light>                 Color theme for --format html (default dark)\n  -o, --out <FILE>                     Write trend report to FILE instead of stdout\n  --json                               Shorthand for --format json"
         ),
         "bisect" => println!(
             "USAGE:\n  oa bisect --good <REF> --bad <REF> --bench <CMD> [OPTIONS]\n\nOPTIONS:\n  --good <REF>               Known-good ancestor git revision (required)\n  --bad <REF>                Known-bad descendant git revision (required)\n  --bench <CMD>              Benchmark command executed per candidate commit (required)\n  --build <CMD>              Optional build command executed once per checked-out commit\n  --runs <N>                 Interleaved good-vs-commit runs per step (default 7, min 4)\n  --warmup <N>               Interleaved warmup pairs per step (default 1)\n  --threshold <PCT>          Wall-time regression threshold in percent (default 5.0)\n  --alpha <P>                Mann-Whitney U two-sided alpha threshold (default 0.05)\n  --max-rss-regression <PCT> Flag peak RSS regressions exceeding PCT percent\n  --check-output             Flag stdout SHA-256 divergence from --good as a regression\n  --pin-core <ID>            Pin runs to Linux CPU core via taskset\n  --copy <PATH>              Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>            Set environment variable for build and benchmark runs (repeatable)\n  --markdown <FILE>          Write a Markdown bisection report to FILE\n  --html <FILE>              Write a self-contained dark/light HTML bisection report to FILE\n  --theme <dark|light>       Color theme for --html (default dark)\n  --path <DIR>               Git repository directory\n  --json                     Emit raw JSON output"
@@ -173,6 +183,45 @@ fn reject_bool_value(flag: &str, inline: Option<&str>) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn shell_join_tokens(tokens: &[String]) -> String {
+    if tokens.len() == 1 {
+        return tokens[0].clone();
+    }
+    tokens
+        .iter()
+        .map(|t| {
+            let needs_quote = t.is_empty()
+                || t.bytes().any(|b| {
+                    matches!(
+                        b,
+                        b' ' | b'\t'
+                            | b'"'
+                            | b'\''
+                            | b'$'
+                            | b'\\'
+                            | b';'
+                            | b'|'
+                            | b'&'
+                            | b'<'
+                            | b'>'
+                            | b'('
+                            | b')'
+                    )
+                });
+            if needs_quote {
+                if cfg!(windows) {
+                    format!("\"{}\"", t.replace('"', "\\\""))
+                } else {
+                    format!("'{}'", t.replace('\'', "'\\''"))
+                }
+            } else {
+                t.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn run_cli() -> Result<ExitCode, String> {
@@ -1239,10 +1288,14 @@ fn run_cli() -> Result<ExitCode, String> {
         }
         "compare" => {
             let mut positional = Vec::new();
+            let mut saw_double_dash = false;
             let mut cmd_a_flag = None;
             let mut cmd_b_flag = None;
             let mut git_spec = None;
             let mut git_refs_spec = None;
+            let mut save_snapshot_path = None;
+            let mut baseline_snapshot_path = None;
+            let mut label_flag = None;
             let mut bench_cmd = None;
             let mut build_cmd = None;
             let mut copy_files = Vec::new();
@@ -1279,6 +1332,7 @@ fn run_cli() -> Result<ExitCode, String> {
                         return Ok(ExitCode::SUCCESS);
                     }
                     "--" => {
+                        saw_double_dash = true;
                         positional.extend(rest[i + 1..].iter().cloned());
                         break;
                     }
@@ -1292,6 +1346,15 @@ fn run_cli() -> Result<ExitCode, String> {
                     "--git-refs" => {
                         git_refs_spec = Some(take_val(rest, &mut i, inline, "--git-refs")?)
                     }
+                    "--save-snapshot" => {
+                        save_snapshot_path =
+                            Some(take_val(rest, &mut i, inline, "--save-snapshot")?)
+                    }
+                    "--baseline-snapshot" => {
+                        baseline_snapshot_path =
+                            Some(take_val(rest, &mut i, inline, "--baseline-snapshot")?)
+                    }
+                    "--label" => label_flag = Some(take_val(rest, &mut i, inline, "--label")?),
                     "--bench" => bench_cmd = Some(take_val(rest, &mut i, inline, "--bench")?),
                     "--build" => build_cmd = Some(take_val(rest, &mut i, inline, "--build")?),
                     "--copy" => copy_files.push(take_val(rest, &mut i, inline, "--copy")?),
@@ -1399,14 +1462,113 @@ fn run_cli() -> Result<ExitCode, String> {
             {
                 return Err("cannot combine --git/--git-refs with --cmd-a/--cmd-b".to_string());
             }
+            if baseline_snapshot_path.is_some()
+                && (git_spec.is_some() || git_refs_spec.is_some() || cmd_a_flag.is_some())
+            {
+                return Err(
+                    "cannot combine --baseline-snapshot with --git, --git-refs, or --cmd-a"
+                        .to_string(),
+                );
+            }
+            if baseline_snapshot_path.is_some() && (heap_track || diff_svg_path.is_some()) {
+                return Err(
+                    "--heap-track / --diff-svg requires live baseline and candidate commands (not supported with --baseline-snapshot)"
+                        .to_string(),
+                );
+            }
+
+            // Single-command baseline snapshot capture mode:
+            //   oa compare --save-snapshot main.json -- <CMD>
+            //   oa compare --save-snapshot main.json "<CMD>"
+            //   oa compare --save-snapshot main.json --bench "<CMD>"
+            let is_single_snapshot_capture = save_snapshot_path.is_some()
+                && baseline_snapshot_path.is_none()
+                && git_spec.is_none()
+                && git_refs_spec.is_none()
+                && cmd_b_flag.is_none()
+                && (cmd_a_flag.is_some()
+                    || bench_cmd.is_some()
+                    || positional.len() == 1
+                    || (saw_double_dash && !positional.is_empty()));
+
+            if is_single_snapshot_capture {
+                let target_file = save_snapshot_path.as_deref().unwrap_or_default();
+                let single_cmd = cmd_a_flag
+                    .or(bench_cmd)
+                    .or_else(|| (!positional.is_empty()).then(|| shell_join_tokens(&positional)))
+                    .ok_or_else(|| {
+                        "compare --save-snapshot requires a command (e.g. oa compare --save-snapshot main.json -- \"python3 bench.py\")"
+                            .to_string()
+                    })?;
+                let require_rss = metric == MetricTarget::Rss || metric == MetricTarget::Pareto;
+                let snap = capture_snapshot(CaptureSnapshotParams {
+                    path,
+                    cmd: single_cmd,
+                    label: label_flag,
+                    env_vars,
+                    pairs,
+                    warmup,
+                    pin_core,
+                    require_rss,
+                })?;
+                save_snapshot(std::path::Path::new(target_file), &snap)?;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?
+                    );
+                } else if as_markdown {
+                    let rss = snap
+                        .peak_rss_median_kib
+                        .map(|kb| format!("{kb} KiB"))
+                        .unwrap_or_else(|| "n/a".to_string());
+                    println!(
+                        "| Label | Median (ms) | p95 (ms) | IQR (ms) | Peak RSS | Samples | Snapshot |\n\
+                         | --- | ---: | ---: | ---: | ---: | ---: | --- |\n\
+                         | `{}` | {:.2} | {:.2} | {:.2} | {} | {} | `{}` |",
+                        snap.label,
+                        snap.wall_summary.median_ms,
+                        snap.wall_summary.p95_ms,
+                        snap.wall_summary.iqr_ms,
+                        rss,
+                        snap.wall_ms.len(),
+                        target_file
+                    );
+                } else {
+                    println!("Snapshot: {target_file} (schema v{})", snap.schema_version);
+                    println!("Label   : {}", snap.label);
+                    println!("Command : {}", snap.command);
+                    println!(
+                        "Wall    : {:.2} ms median (p95 {:.2} ms, MAD {:.2} ms, n={})",
+                        snap.wall_summary.median_ms,
+                        snap.wall_summary.p95_ms,
+                        snap.wall_summary.mad_ms,
+                        snap.wall_ms.len()
+                    );
+                    if let Some(kb) = snap.peak_rss_median_kib {
+                        println!("PeakRSS : {kb} KiB median (n={})", snap.peak_rss_kib.len());
+                    }
+                    if let Some(ref sha) = snap.stdout_sha256 {
+                        println!("SHA-256 : {}..", hash_prefix(sha, 16));
+                    }
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
 
             let is_matrix_mode = git_refs_spec.is_some()
                 || (git_spec.is_none()
+                    && baseline_snapshot_path.is_none()
                     && cmd_a_flag.is_none()
                     && cmd_b_flag.is_none()
                     && positional.len() >= 3);
 
             if is_matrix_mode {
+                if save_snapshot_path.is_some() {
+                    return Err(
+                        "--save-snapshot is supported for single-command capture and 2-way comparisons, not matrix mode"
+                            .to_string(),
+                    );
+                }
                 if diff_svg_path.is_some() {
                     return Err(
                         "--diff-svg is only supported for 2-way comparisons (use --svg or --html for matrix mode)"
@@ -1583,7 +1745,38 @@ fn run_cli() -> Result<ExitCode, String> {
                 heap_track = true;
             }
 
-            let res = if let Some(spec) = git_spec {
+            let (res, mut captured_snapshot) = if let Some(base_snap_path) = baseline_snapshot_path
+            {
+                let cand_cmd = cmd_b_flag
+                    .or(bench_cmd)
+                    .or_else(|| {
+                        if positional.len() == 1 || (saw_double_dash && !positional.is_empty()) {
+                            Some(shell_join_tokens(&positional))
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or_else(|| {
+                        "compare --baseline-snapshot requires a single candidate command (e.g. oa compare --baseline-snapshot main.json -- \"python3 bench.py\")"
+                            .to_string()
+                    })?;
+                compare_against_snapshot(CompareSnapshotParams {
+                    path,
+                    baseline_snapshot: base_snap_path,
+                    cmd: cand_cmd,
+                    label: label_flag.clone(),
+                    env_vars,
+                    metric,
+                    max_rss_regression,
+                    max_wall_regression,
+                    pairs,
+                    warmup,
+                    min_speedup,
+                    alpha,
+                    pin_core,
+                    check_output,
+                })?
+            } else if let Some(spec) = git_spec {
                 let bcmd = bench_cmd
                     .or_else(|| (positional.len() == 1).then(|| positional[0].clone()))
                     .ok_or_else(|| {
@@ -1605,7 +1798,7 @@ fn run_cli() -> Result<ExitCode, String> {
                 } else {
                     (spec, None)
                 };
-                compare_git_revs(CompareGitParams {
+                compare_git_revs_with_snapshot(CompareGitParams {
                     path,
                     git_a,
                     git_b,
@@ -1632,12 +1825,12 @@ fn run_cli() -> Result<ExitCode, String> {
                     }
                     _ => {
                         return Err(
-                            "compare requires 2+ commands (oa compare <CMD_A> <CMD_B> [CMD_C ...]), --git <REV> --bench <CMD>, or --git-refs <R1,R2,...> --bench <CMD>"
+                            "compare requires 2+ commands (oa compare <CMD_A> <CMD_B> [CMD_C ...]), --git <REV> --bench <CMD>, --git-refs <R1,R2,...> --bench <CMD>, --save-snapshot <FILE> -- <CMD>, or --baseline-snapshot <FILE> -- <CMD>"
                                 .to_string(),
                         );
                     }
                 };
-                compare_commands(CompareParams {
+                compare_commands_with_snapshot(CompareParams {
                     path,
                     cmd_a,
                     cmd_b,
@@ -1654,6 +1847,15 @@ fn run_cli() -> Result<ExitCode, String> {
                     heap_track,
                 })?
             };
+
+            if let Some(ref file) = save_snapshot_path {
+                if let Some(ref lbl) = label_flag {
+                    if !lbl.trim().is_empty() {
+                        captured_snapshot.label = lbl.clone();
+                    }
+                }
+                save_snapshot(std::path::Path::new(file), &captured_snapshot)?;
+            }
 
             if let Some(ref file) = svg_path {
                 let svg = render_compare_svg(&res, theme);
@@ -1777,11 +1979,116 @@ fn run_cli() -> Result<ExitCode, String> {
                 if let Some(ref file) = sarif_path {
                     println!("SARIF   : {file}");
                 }
+                if let Some(ref file) = save_snapshot_path {
+                    println!("Snapshot: {file}");
+                }
                 for w in &res.warnings {
                     println!("Warning : {w}");
                 }
             }
             if fail_on_regression && res.verdict == BenchVerdict::Slower {
+                Ok(ExitCode::from(2))
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
+        }
+        "trend" => {
+            let mut inputs = Vec::new();
+            let mut sort = TrendSort::Time;
+            let mut metric = MetricTarget::Wall;
+            let mut threshold_pct = 5.0f64;
+            let mut alpha = 0.05f64;
+            let mut format = TrendFormat::Text;
+            let mut theme = SvgTheme::Dark;
+            let mut out_path = None;
+            let mut fail_on_regression = false;
+
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag_arg(&rest[i]);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "--" => {
+                        inputs.extend(rest[i + 1..].iter().cloned());
+                        break;
+                    }
+                    "--sort" => {
+                        let v = take_val(rest, &mut i, inline, "--sort")?;
+                        sort = TrendSort::parse_str(&v)?;
+                    }
+                    "--metric" => {
+                        let v = take_val(rest, &mut i, inline, "--metric")?;
+                        metric = MetricTarget::parse_str(&v)?;
+                    }
+                    "--threshold" => {
+                        let v = take_val(rest, &mut i, inline, "--threshold")?;
+                        threshold_pct = v
+                            .parse()
+                            .map_err(|_| format!("invalid --threshold value '{v}'"))?;
+                    }
+                    "--alpha" => {
+                        let v = take_val(rest, &mut i, inline, "--alpha")?;
+                        alpha = v
+                            .parse()
+                            .map_err(|_| format!("invalid --alpha value '{v}'"))?;
+                    }
+                    "--format" => {
+                        let v = take_val(rest, &mut i, inline, "--format")?;
+                        format = TrendFormat::parse_str(&v)?;
+                    }
+                    "--theme" => {
+                        let v = take_val(rest, &mut i, inline, "--theme")?;
+                        theme = SvgTheme::parse_str(&v)?;
+                    }
+                    "-o" | "--out" => out_path = Some(take_val(rest, &mut i, inline, "--out")?),
+                    "--fail-on-regression" => {
+                        reject_bool_value(flag, inline)?;
+                        fail_on_regression = true;
+                    }
+                    "--json" => {
+                        reject_bool_value(flag, inline)?;
+                        format = TrendFormat::Json;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown option '{}' for trend", rest[i]));
+                    }
+                    pos => inputs.push(pos.to_string()),
+                }
+                i += 1;
+            }
+
+            let rep = run_trend(TrendParams {
+                inputs,
+                sort,
+                metric,
+                threshold_pct,
+                alpha,
+            })?;
+
+            let rendered = match format {
+                TrendFormat::Text => render_trend_text(&rep),
+                TrendFormat::Json => format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+                ),
+                TrendFormat::Markdown => render_trend_markdown(&rep),
+                TrendFormat::Csv => render_trend_csv(&rep),
+                TrendFormat::Html => render_trend_html(&rep, theme),
+            };
+
+            if let Some(ref file) = out_path {
+                fs::write(file, &rendered)
+                    .map_err(|e| format!("failed to write trend report to '{file}': {e}"))?;
+                println!("Wrote trend report to {file}");
+            } else {
+                print!("{rendered}");
+            }
+
+            if fail_on_regression && rep.regressed {
                 Ok(ExitCode::from(2))
             } else {
                 Ok(ExitCode::SUCCESS)

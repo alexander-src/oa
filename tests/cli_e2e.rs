@@ -902,3 +902,271 @@ fn cli_bisect_pinpoints_regressing_commit_and_writes_reports() {
         "oa bisect must not modify the user's working tree HEAD"
     );
 }
+
+#[test]
+fn cli_compare_save_and_baseline_snapshot_all_formats_and_check_output() {
+    let py = python_bin();
+    let tmp = TempDir::new("compare_snapshots");
+    tmp.write("fast.py", "print('snap_ok')\n");
+    tmp.write(
+        "slow.py",
+        "import time\ntime.sleep(0.12)\nprint('snap_ok')\n",
+    );
+    tmp.write("diff.py", "print('snap_diff')\n");
+
+    let path_flag = format!("--path={}", tmp.path_str());
+    let fast_cmd = format!("{py} fast.py");
+    let slow_cmd = format!("{py} slow.py");
+    let diff_cmd = format!("{py} diff.py");
+
+    // 1. Single-command baseline snapshot capture with `--save-snapshot` and `--`.
+    let base_snap = tmp.path.join("snaps").join("main.json");
+    let cap_out = run_oa(&[
+        "compare",
+        &format!("--save-snapshot={}", base_snap.display()),
+        "--label=main-v1",
+        "--pairs=6",
+        "--warmup=0",
+        "--json",
+        &path_flag,
+        "--",
+        &fast_cmd,
+    ]);
+    assert!(
+        cap_out.status.success(),
+        "single-command --save-snapshot failed: {}",
+        String::from_utf8_lossy(&cap_out.stderr)
+    );
+    let cap_json: serde_json::Value =
+        serde_json::from_slice(&cap_out.stdout).expect("valid snapshot JSON on stdout");
+    assert_eq!(cap_json["schema_version"], 1);
+    assert_eq!(cap_json["label"], "main-v1");
+    assert_eq!(cap_json["wall_ms"].as_array().unwrap().len(), 6);
+    assert!(cap_json["stdout_sha256"].as_str().unwrap().len() == 64);
+    assert!(base_snap.is_file(), "snapshot file must be written");
+
+    // 2. Compare slower candidate against saved snapshot across HTML, SVG, CSV, SARIF, JSON,
+    //    and also save the candidate snapshot in one pass; --fail-on-regression must exit 2.
+    let cand_snap = tmp.path.join("snaps").join("pr.json");
+    let html_out = tmp.path.join("snap_cmp.html");
+    let svg_out = tmp.path.join("snap_cmp.svg");
+    let csv_out = tmp.path.join("snap_cmp.csv");
+    let sarif_out = tmp.path.join("snap_cmp.sarif");
+
+    let cmp_out = run_oa(&[
+        "compare",
+        &format!("--baseline-snapshot={}", base_snap.display()),
+        &format!("--save-snapshot={}", cand_snap.display()),
+        "--label=pr-slow",
+        "--pairs=6",
+        "--warmup=0",
+        "--check-output",
+        "--fail-on-regression",
+        &format!("--html={}", html_out.display()),
+        &format!("--svg={}", svg_out.display()),
+        &format!("--csv={}", csv_out.display()),
+        &format!("--sarif={}", sarif_out.display()),
+        "--json",
+        &path_flag,
+        "--",
+        &slow_cmd,
+    ]);
+    assert_eq!(
+        cmp_out.status.code(),
+        Some(2),
+        "regression vs snapshot under --fail-on-regression must exit 2; stderr={}",
+        String::from_utf8_lossy(&cmp_out.stderr)
+    );
+    let cmp_json: serde_json::Value =
+        serde_json::from_slice(&cmp_out.stdout).expect("valid compare JSON");
+    assert_eq!(cmp_json["verdict"], "SLOWER");
+    assert_eq!(cmp_json["outputs_identical"], true);
+    assert_eq!(cmp_json["cmd_a"], "snapshot:main-v1");
+    assert_eq!(cmp_json["cmd_b"], "pr-slow");
+    assert!(cand_snap.is_file(), "candidate snapshot must be saved");
+
+    let html_txt = fs::read_to_string(&html_out).expect("read snap_cmp.html");
+    assert!(html_txt.starts_with("<!DOCTYPE html>") && html_txt.contains("<svg "));
+    let svg_txt = fs::read_to_string(&svg_out).expect("read snap_cmp.svg");
+    assert!(svg_txt.starts_with("<svg ") && svg_txt.ends_with("</svg>\n"));
+    let csv_txt = fs::read_to_string(&csv_out).expect("read snap_cmp.csv");
+    assert!(csv_txt.contains(",SNAP,"));
+    let sarif_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&sarif_out).expect("read sarif"))
+            .expect("valid SARIF");
+    assert_eq!(sarif_val["version"], "2.1.0");
+    assert_eq!(sarif_val["runs"][0]["results"][0]["ruleId"], "OA001");
+
+    // 3. --check-output fails when candidate stdout SHA-256 differs from snapshot hash.
+    let mismatch_out = run_oa(&[
+        "compare",
+        &format!("--baseline-snapshot={}", base_snap.display()),
+        "--pairs=3",
+        "--warmup=0",
+        "--check-output",
+        &path_flag,
+        "--",
+        &diff_cmd,
+    ]);
+    assert!(
+        !mismatch_out.status.success(),
+        "divergent stdout under --check-output must fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&mismatch_out.stderr).contains("SHA-256 mismatch"),
+        "expected SHA-256 mismatch message, got: {}",
+        String::from_utf8_lossy(&mismatch_out.stderr)
+    );
+
+    // 4. Markdown output works seamlessly with --baseline-snapshot.
+    let md_out = run_oa(&[
+        "compare",
+        &format!("--baseline-snapshot={}", base_snap.display()),
+        "--pairs=3",
+        "--warmup=0",
+        "--markdown",
+        "--no-footer",
+        &path_flag,
+        "--",
+        &fast_cmd,
+    ]);
+    assert!(
+        md_out.status.success(),
+        "markdown compare vs snapshot failed: {}",
+        String::from_utf8_lossy(&md_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&md_out.stdout).contains("| Metric |"));
+}
+
+#[test]
+fn cli_trend_analyzes_files_and_dirs_across_formats_and_regression_exit() {
+    let tmp = TempDir::new("trend_cli");
+    let dir = tmp.path.join("history");
+    fs::create_dir_all(&dir).expect("create history dir");
+
+    let write_snap = |name: &str, label: &str, ts: u64, wall: Vec<f64>, rss: Vec<u64>| {
+        let wall_sum = oa::stats::summarize(&wall);
+        let rss_f64: Vec<f64> = rss.iter().map(|&v| v as f64).collect();
+        let rss_sum = oa::stats::summarize(&rss_f64);
+        let snap = serde_json::json!({
+            "schema_version": 1,
+            "created_at": oa::trend::format_unix_iso8601(ts),
+            "created_at_unix": ts,
+            "label": label,
+            "command": "python3 bench.py",
+            "git_sha": format!("00000000{ts:08x}"),
+            "host": { "os": "linux", "arch": "x86_64", "cpu_model": "CI CPU", "logical_cpus": 4 },
+            "wall_ms": wall,
+            "peak_rss_kib": rss,
+            "wall_summary": wall_sum,
+            "peak_rss_summary": rss_sum,
+            "peak_rss_median_kib": rss[0],
+            "stdout_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        });
+        fs::write(dir.join(name), serde_json::to_string_pretty(&snap).unwrap())
+            .expect("write snapshot");
+    };
+
+    // Intentionally name files out of chronological order to test --sort time vs name vs none.
+    write_snap(
+        "03_latest.json",
+        "v1.2-regressed",
+        1_700_003_000,
+        vec![130.0, 131.0, 129.0, 130.5, 129.5, 130.2],
+        vec![15_000; 6],
+    );
+    write_snap(
+        "01_first.json",
+        "v1.0-base",
+        1_700_001_000,
+        vec![100.0, 100.5, 99.5, 100.2, 99.8, 100.0],
+        vec![12_000; 6],
+    );
+    write_snap(
+        "02_middle.json",
+        "v1.1-fast",
+        1_700_002_000,
+        vec![85.0, 85.4, 84.6, 85.2, 84.8, 85.0],
+        vec![11_000; 6],
+    );
+
+    // Help works via both `oa trend --help` and `oa help trend`.
+    assert!(run_oa(&["trend", "--help"]).status.success());
+    assert!(run_oa(&["help", "trend"]).status.success());
+
+    // Directory input with --sort=time, --format=json, and --fail-on-regression -> exit 2.
+    let dir_str = dir.to_string_lossy().to_string();
+    let reg_out = run_oa(&[
+        "trend",
+        &dir_str,
+        "--sort=time",
+        "--threshold=5",
+        "--fail-on-regression",
+        "--format=json",
+    ]);
+    assert_eq!(
+        reg_out.status.code(),
+        Some(2),
+        "trend with regression under --fail-on-regression must exit 2; stderr={}",
+        String::from_utf8_lossy(&reg_out.stderr)
+    );
+    let rep: serde_json::Value = serde_json::from_slice(&reg_out.stdout).expect("valid trend JSON");
+    assert_eq!(rep["snapshot_count"], 3);
+    assert_eq!(rep["regressed"], true);
+    assert_eq!(rep["regression_count"], 1);
+    assert_eq!(rep["points"][0]["label"], "v1.0-base");
+    assert_eq!(rep["points"][1]["label"], "v1.1-fast");
+    assert_eq!(rep["points"][2]["label"], "v1.2-regressed");
+    assert_eq!(rep["points"][2]["regressed"], true);
+
+    // Explicit 2-file input without regression passes --fail-on-regression with exit 0.
+    let f1 = dir.join("01_first.json").to_string_lossy().to_string();
+    let f2 = dir.join("02_middle.json").to_string_lossy().to_string();
+    let ok_out = run_oa(&[
+        "trend",
+        &f1,
+        &f2,
+        "--sort=none",
+        "--threshold=5",
+        "--fail-on-regression",
+    ]);
+    assert!(
+        ok_out.status.success(),
+        "non-regressing trend must exit 0; stderr={}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ok_out.stdout).contains("FASTER"));
+
+    // Markdown, CSV, and self-contained HTML (with inline SVG sparkline) exports.
+    let md_out = run_oa(&["trend", &dir_str, "--format=md"]);
+    assert!(md_out.status.success());
+    let md_txt = String::from_utf8_lossy(&md_out.stdout);
+    assert!(md_txt.contains("# oa Performance Trend Report") && md_txt.contains("v1.2-regressed"));
+
+    let csv_out = run_oa(&["trend", &dir_str, "--format=csv"]);
+    assert!(csv_out.status.success());
+    let csv_txt = String::from_utf8_lossy(&csv_out.stdout);
+    assert!(csv_txt.starts_with("index,label,created_at,"));
+    assert_eq!(csv_txt.lines().count(), 4);
+
+    let html_file = tmp.path.join("trend.html");
+    let html_out = run_oa(&[
+        "trend",
+        &dir_str,
+        "--format=html",
+        "--theme=light",
+        &format!("--out={}", html_file.display()),
+    ]);
+    assert!(
+        html_out.status.success(),
+        "trend HTML failed: {}",
+        String::from_utf8_lossy(&html_out.stderr)
+    );
+    let html_txt = fs::read_to_string(&html_file).expect("read trend.html");
+    assert!(html_txt.starts_with("<!DOCTYPE html>"));
+    assert!(html_txt.contains("data-theme=\"light\""));
+    assert!(html_txt.contains("<polyline") && html_txt.contains("</svg>"));
+    assert!(html_txt.contains("REGRESSION"));
+    let html_no_ns = html_txt.replace("xmlns=\"http://www.w3.org/2000/svg\"", "");
+    assert!(!html_no_ns.contains("http://") && !html_no_ns.contains("https://"));
+}
