@@ -36,7 +36,7 @@ Or build from source with Cargo:
 cargo install --git https://github.com/alexander-src/oa.git
 ```
 
-Prebuilt binaries for Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and Windows (`x86_64`) with `SHA256SUMS.txt` are attached to [GitHub Releases](https://github.com/alexander-src/oa/releases). A zero-dependency Node launcher also lives under [`npm/oa-agents`](npm/oa-agents).
+Prebuilt binaries for Linux (`x86_64`, `aarch64`, plus static `musl` builds), macOS (`arm64`, `x86_64`), and Windows (`x86_64`) with `SHA256SUMS.txt` are attached to [GitHub Releases](https://github.com/alexander-src/oa/releases). Release history lives in [`CHANGELOG.md`](CHANGELOG.md), and a zero-dependency Node launcher lives under [`npm/oa-agents`](npm/oa-agents).
 
 ### Try it in 1 second
 
@@ -46,7 +46,7 @@ Run the self-contained demo (creates a temp git repo, exercises Cheat Guard and 
 oa demo
 ```
 
-Check local profiler backends, RSS support, and installed coding agents:
+Check local profiler backends (`python`, `node`, `go`, `cargo`, `perf`, `pahole`, `sample`), RSS support, and installed coding agents:
 
 ```bash
 oa doctor
@@ -236,7 +236,7 @@ Running `oa report --format svg --theme dark` on a multi-step session (such as `
 | Built-in cross-language profiler + source snippets | Yes | No | No | No |
 | Peak RSS (`--metric rss` / `pareto`) on Linux, macOS, Windows | Yes | No | Partial | No |
 | Native Linux peak-live heap attribution (`--heap-track`) | Yes | No | No | No |
-| Stdio MCP server + `SKILL.md` for coding agents | Yes (12 tools) | No | No | No |
+| Stdio MCP server + `SKILL.md` for coding agents | Yes (14 tools) | No | No | No |
 | PR-ready Markdown, dual-axis dark/light SVG, and git patch export | Yes | Markdown only | HTML / JSON | No |
 
 ### Supported profiler backends
@@ -251,25 +251,28 @@ Running `oa report --format svg --theme dark` on a multi-step session (such as `
 
 ## GitHub Action
 
-Drop `uses: alexander-src/oa@v0.10.0` into any workflow to gate pull requests against their base branch on statistically verified speedups, peak RSS, and output SHA-256 equivalence (posts results to `$GITHUB_STEP_SUMMARY` and fails on regression or output mismatch):
+Drop `uses: alexander-src/oa@v0.11.0` into any workflow to gate pull requests against their base branch on statistically verified speedups, peak RSS, and output SHA-256 equivalence (posts results to `$GITHUB_STEP_SUMMARY` and fails on regression or output mismatch):
 
 ```yaml
-- uses: alexander-src/oa@v0.10.0
+- uses: alexander-src/oa@v0.11.0
   with:
     mode: git-compare
     base-ref: ${{ github.event.pull_request.base.sha }}
     build-cmd: cargo build --release
     bench-cmd: ./target/release/my_bench
+    metric: pareto
+    max-rss-regression: 1.05
+    max-wall-regression: 1.05
     pairs: 15
     check-output: true
     fail-on-regression: true
 ```
 
-Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`) and `mode: verify` (verifies an active `.oa/` session against `refs/oa/baseline`). See [`action.yml`](action.yml) for all inputs and outputs (`verdict`, `ratio`, `p-value`).
+Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`), `mode: verify` (verifies an active `.oa/` session against `refs/oa/baseline`), plus optional `copy-files`, `env`, `label-a`, and `label-b` inputs. See [`action.yml`](action.yml) for all inputs and outputs (`verdict`, `ratio`, `p-value`, `wall-change-pct`, `rss-change-pct`, `peak-rss-a-kb`, `peak-rss-b-kb`, `outputs-identical`).
 
 ## MCP & CLI
 
-`oa mcp` speaks JSON-RPC 2.0 over stdio (both NDJSON and `Content-Length` framing) and exposes 12 tools:
+`oa mcp` speaks JSON-RPC 2.0 over stdio (both NDJSON and `Content-Length` framing) and exposes 14 tools:
 
 | MCP Tool | CLI Equivalent | Purpose |
 | --- | --- | --- |
@@ -285,8 +288,10 @@ Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`) and `mo
 | `oa_report` | `oa report` | Export a PR-ready Markdown report, raw JSON ledger, or dark/light SVG chart (`--format svg`) |
 | `oa_diff` | `oa diff` | Export the clean unified patch and diff stat between `refs/oa/baseline` and `refs/oa/best` |
 | `oa_compare` | `oa compare` | Standalone interleaved A/B comparison of two commands or `--git <rev>[..<rev2>]` (`--metric wall\|rss\|pareto`, `--max-rss-regression`, `--markdown`, `--svg`, `--csv`, `--env`, `--check-output`) |
+| `oa_doctor` | `oa doctor` | Inspect local hardware, profilers (`python`, `node`, `go`, `cargo`, `perf`, `pahole`, `sample`), RSS support, and agent MCP/skill configs |
+| `oa_clean` | `oa clean [--refs]` | Remove `.oa/` shadow worktrees and session state (requires `confirm: true` via MCP, preserves working tree edits) |
 
-Autonomous loop and utility commands (CLI): `oa run` (autonomous `discover -> benchgen -> profile -> agent -> evaluate -> keep/revert` loop with `--agent claude|codex|gemini|opencode|cmd`, `--metric pareto`, and `--heap-track`), `oa demo` (self-contained walkthrough), `oa doctor` (local profiler & agent check), `oa setup` (auto-configure MCP + `SKILL.md`), `oa clean [--refs]` (remove `.oa/` shadow worktrees and session state while keeping working tree edits).
+Autonomous loop and utility commands (CLI, supporting both `--flag value` and `--flag=value`): `oa run` (autonomous `discover -> benchgen -> profile -> agent -> evaluate -> keep/revert` loop with `--agent claude|codex|gemini|opencode|cmd`, `--metric pareto`, and `--heap-track`), `oa completions <bash|zsh|fish>` (generate shell completions), `oa demo` (self-contained walkthrough), `oa doctor` (local profiler & agent check), `oa setup` (auto-configure MCP + `SKILL.md`), and `oa clean [--refs]`.
 
 ## FAQ
 

@@ -2791,7 +2791,7 @@ mod tests {
         assert_eq!(format_md_code_span("`wrapped`", false), "`` `wrapped` ``");
 
         let config = SessionConfig {
-            version: "0.10.0".to_string(),
+            version: "0.11.0".to_string(),
             created_at_unix: 0,
             host: runner::HostInfo {
                 os: "linux".to_string(),
