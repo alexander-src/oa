@@ -282,7 +282,7 @@ Supports
 .BR \-\-check\-output ,
 .BR \-\-heap\-track ,
 .BR \-\-fail\-on\-regression ,
-.BR \-\-format " (" text|json|md|markdown|sarif|junit ),
+.BR \-\-format " (" text|\:json|\:md|\:markdown|\:csv|\:sarif|\:junit ),
 .BR \-o / \-\-out ,
 .BR \-\-markdown ,
 .BR \-\-no\-footer ,
@@ -291,6 +291,7 @@ Supports
 .BR \-\-html ,
 .BR \-\-theme ,
 .BR \-\-csv ,
+.BR \-\-summary\-csv ,
 .BR \-\-sarif ,
 .BR \-\-junit ,
 .BR \-\-path ,
@@ -368,6 +369,7 @@ Supports
 .BR \-\-tag ,
 .BR \-\-dry\-run ,
 .BR \-\-fail\-fast ,
+.BR \-\-summary ,
 .BR \-\-save\-snapshots ,
 .BR \-\-format " (" text|json|md|markdown|csv|html|sarif|junit ),
 .BR \-\-csv ,
@@ -794,6 +796,8 @@ mod tests {
             "junit",
             "\\-\\-junit",
             "\\-\\-matrix",
+            "\\-\\-summary",
+            "\\-\\-summary\\-csv",
         ] {
             assert!(page.contains(item), "manpage missing '{item}'");
         }

@@ -109,8 +109,8 @@ Need a quick interleaved comparison, git regression bisect, or hotspot profile w
 oa compare --git main --bench "cargo run --release" --build "cargo build --release" --pairs 15 --check-output --markdown --svg compare.svg --html compare.html --csv pairs.csv --sarif gate.sarif --junit junit.xml
 
 # Compare 3+ commands or git revisions in a cyclic round-robin matrix (cancels host drift)
-oa compare "python3 v1.py" "python3 v2.py" "python3 v3.py" --pairs 12 --check-output --markdown --html matrix.html
-oa compare --git-refs v1.0,v1.1,HEAD --bench "cargo run --release" --build "cargo build --release" --html git-matrix.html
+oa compare "python3 v1.py" "python3 v2.py" "python3 v3.py" --pairs 12 --check-output --markdown --html matrix.html --summary-csv matrix-summary.csv
+oa compare --git-refs v1.0,v1.1,HEAD --bench "cargo run --release" --build "cargo build --release" --format csv --out git-matrix.csv
 
 # Compare two binaries with live Linux peak-live heap diff and a diverging SVG chart
 oa compare "./bin_old input.dat" "./bin_new input.dat" --pairs 15 --check-output --heap-track --diff-svg heap-diff.svg --markdown
@@ -128,7 +128,7 @@ oa trend snapshots/ --sort time --threshold 5 --fail-on-regression --format html
 # Gate a multi-benchmark suite and absolute wall/RSS budgets from oa.toml
 oa suite --init
 oa suite oa.toml --save-snapshots snapshots/ --format html --out suite.html --csv suite.csv --junit suite-junit.xml
-oa suite oa.toml --tag critical --format sarif --out suite.sarif
+oa suite oa.toml --tag critical --fail-fast --summary --format md
 
 # One-shot profile with source snippets and live Linux peak-heap attribution (no oa init required)
 oa profile "python3 bench.py" --top 10
@@ -313,12 +313,12 @@ Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`, single-
 | `oa_report` | `oa report` | Export Markdown, JSON, dark/light SVG, offline HTML, RFC 4180 CSV, SARIF 2.1.0, or JUnit XML (`--format md\|json\|svg\|html\|csv\|sarif\|junit`) |
 | `oa_diff` | `oa diff` | Export the clean unified patch and diff stat between `refs/oa/baseline` and `refs/oa/best` |
 | `oa_compare` | `oa compare` | Standalone interleaved A/B across two commands, `--git <rev>[..<rev2>]`, or portable snapshots (`--save-snapshot`, `--baseline-snapshot`, `--label`) |
-| `oa_compare_matrix` | `oa compare` (3+ / `--git-refs`) | Multi-candidate cyclic round-robin matrix across 2+ commands or git revisions with statistical ranking |
+| `oa_compare_matrix` | `oa compare` (3+ / `--git-refs`) | Multi-candidate cyclic round-robin matrix across 2+ commands or git revisions with statistical ranking (`json`, `md`, `csv`, `sarif`, `junit`) |
 | `oa_bisect` | `oa bisect` | Statistical `O(log N)` git regression bisection across `good..bad` using detached shadow worktrees |
 | `oa_trend` | `oa trend` | Longitudinal wall-time and Peak RSS trend analysis and regression gating across 2+ saved snapshots (text, JSON, Markdown, CSV, HTML, SARIF, JUnit XML) |
 | `oa_snapshot_diff` | `oa snapshot-diff` | Offline statistical diff of two saved benchmark JSON snapshots without executing commands (text, JSON, Markdown, HTML, JUnit XML, SARIF, CSV, SVG) |
 | `oa_profile_diff` | `oa profile-diff` | Side-by-side hotspot diff across two `oa profile` JSON reports or folded stack files (text, JSON, Markdown, CSV, HTML) |
-| `oa_suite` | `oa suite` | Run a declarative multi-benchmark suite and absolute wall/RSS budgets from `oa.toml` (text, JSON, Markdown, CSV, HTML, SARIF, JUnit XML) |
+| `oa_suite` | `oa suite` | Run a declarative multi-benchmark suite and absolute wall/RSS budgets from `oa.toml` (supports `--summary`, `--fail-fast`, text, JSON, Markdown, CSV, HTML, SARIF, JUnit XML) |
 | `oa_doctor` | `oa doctor` | Inspect local hardware, profilers (`python`, `node`, `go`, `cargo`, `perf`, `pahole`, `sample`), RSS support, host stability audit, and agent MCP/skill configs |
 | `oa_clean` | `oa clean [--refs]` | Remove `.oa/` shadow worktrees and session state (requires `confirm: true` via MCP, preserves working tree edits) |
 

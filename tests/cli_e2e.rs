@@ -2977,3 +2977,253 @@ fn cli_snapshot_info_and_profile_diff_csv_all_formats_and_errors() {
     assert_eq!(pd_rows[3][0], "new_fn");
     assert_eq!(pd_rows[3][6], "added");
 }
+
+#[test]
+fn cli_matrix_csv_and_suite_summary_with_fail_fast() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let py = python_bin();
+    let tmp = TempDir::new("matrix_csv_and_suite_summary");
+    let out_dir = tmp.path.join("out");
+
+    let parse_csv_with_py = |raw: &str| -> Vec<Vec<String>> {
+        let mut child = Command::new(&py)
+            .args([
+                "-c",
+                "import csv, json, sys; print(json.dumps(list(csv.reader(sys.stdin))))",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn python csv.reader");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(raw.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "python csv.reader failed:\nstderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    // 1. `oa compare --matrix` with `--format=csv`, `--summary-csv`, and raw `--csv`
+    let sum_csv_file = out_dir.join("matrix_summary.csv");
+    let raw_csv_file = out_dir.join("matrix_raw.csv");
+    let mat_out = run_oa(&[
+        "compare",
+        "--matrix",
+        &format!("{py} -c \"print(1, 2)\""),
+        &format!("{py} -c \"print(1, 1+1)\""),
+        &format!("{py} -c \"print(1, 4//2)\""),
+        "--pairs=3",
+        "--warmup=0",
+        "--check-output",
+        "--format=csv",
+        &format!("--summary-csv={}", sum_csv_file.display()),
+        &format!("--csv={}", raw_csv_file.display()),
+    ]);
+    assert!(
+        mat_out.status.success(),
+        "oa compare --matrix --format=csv failed (code {:?}):\nstdout={}\nstderr={}",
+        mat_out.status.code(),
+        String::from_utf8_lossy(&mat_out.stdout),
+        String::from_utf8_lossy(&mat_out.stderr)
+    );
+    let mat_csv_stdout = String::from_utf8_lossy(&mat_out.stdout);
+    assert_eq!(
+        fs::read_to_string(&sum_csv_file).expect("read matrix_summary.csv"),
+        mat_csv_stdout
+    );
+    let raw_csv = fs::read_to_string(&raw_csv_file).expect("read matrix_raw.csv");
+    assert!(raw_csv.starts_with("round,order,cand_0_ms,cand_1_ms,cand_2_ms\n"));
+
+    let mat_rows = parse_csv_with_py(&mat_csv_stdout);
+    assert_eq!(
+        mat_rows[0],
+        vec![
+            "rank",
+            "label",
+            "command",
+            "median_ms",
+            "p95_ms",
+            "iqr_ms",
+            "cv_pct",
+            "peak_rss_kib",
+            "speedup_vs_baseline",
+            "ci95_low",
+            "ci95_high",
+            "mann_whitney_p",
+            "verdict",
+            "rss_delta_pct",
+            "outputs_identical"
+        ]
+    );
+    assert_eq!(mat_rows.len(), 4);
+    for row in &mat_rows[1..] {
+        assert_eq!(row.len(), 15);
+        assert_eq!(row[14], "true");
+    }
+    assert!(mat_rows[1..].iter().any(|r| r[12] == "BASELINE"));
+
+    // 2. `oa compare --git-refs` with `--format=csv`
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init"][..],
+        &["config", "user.name", "Test"][..],
+        &["config", "user.email", "test@example.com"][..],
+    ] {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+    let commit_rev = |body: &str, msg: &str| -> String {
+        fs::write(repo.join("app.py"), body).unwrap();
+        assert!(Command::new("git")
+            .args(["add", "app.py"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(Command::new("git")
+            .args(["commit", "-m", msg])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let out = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let r1 = commit_rev("print(42)\n", "rev1");
+    let r2 = commit_rev("print(40 + 2)\n", "rev2");
+    let bench_cmd = format!("{py} app.py");
+    let git_mat_out = run_oa(&[
+        "compare",
+        &format!("--git-refs={r1},{r2}"),
+        "--bench",
+        &bench_cmd,
+        "--path",
+        &repo.to_string_lossy(),
+        "--pairs=3",
+        "--warmup=0",
+        "--check-output",
+        "--format=csv",
+    ]);
+    assert!(
+        git_mat_out.status.success(),
+        "oa compare --git-refs --format=csv failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&git_mat_out.stdout),
+        String::from_utf8_lossy(&git_mat_out.stderr)
+    );
+    let git_rows = parse_csv_with_py(&String::from_utf8_lossy(&git_mat_out.stdout));
+    assert_eq!(git_rows.len(), 3);
+    assert_eq!(git_rows[1][2], bench_cmd);
+    assert_eq!(git_rows[2][2], bench_cmd);
+
+    // 3. `oa suite --summary` across text/json/md/csv + `--fail-fast` exit semantics
+    let fast_py = tmp.path.join("fast.py");
+    fs::write(&fast_py, "print('ok')\n").unwrap();
+    let pass_toml = tmp.path.join("pass_summary.toml");
+    fs::write(
+        &pass_toml,
+        format!(
+            "[defaults]\nruns = 4\nwarmup = 1\nthreshold = 200.0\nalpha = 0.01\n\n\
+             [[bench]]\nname = \"alpha\"\nbaseline = '{py} fast.py'\ncandidate = '{py} fast.py'\n\n\
+             [[bench]]\nname = \"beta\"\nbaseline = '{py} fast.py'\ncandidate = '{py} fast.py'\n"
+        ),
+    )
+    .unwrap();
+
+    let sum_json_out = run_oa(&["suite", &pass_toml.to_string_lossy(), "--summary", "--json"]);
+    assert!(
+        sum_json_out.status.success(),
+        "passing suite --summary --json failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&sum_json_out.stdout),
+        String::from_utf8_lossy(&sum_json_out.stderr)
+    );
+    let sum_json: serde_json::Value =
+        serde_json::from_slice(&sum_json_out.stdout).expect("valid SuiteSummary JSON");
+    assert_eq!(sum_json["passed"], true);
+    assert_eq!(sum_json["passed_total"], 2);
+    assert_eq!(sum_json["failed_total"], 0);
+    assert_eq!(sum_json["geomean_passing_count"], 2);
+    assert!(sum_json["geomean_speedup_passing"].as_f64().unwrap() > 0.0);
+
+    let sum_txt_out = run_oa(&["suite", &pass_toml.to_string_lossy(), "--summary"]);
+    assert!(sum_txt_out.status.success());
+    let sum_txt = String::from_utf8_lossy(&sum_txt_out.stdout);
+    assert!(sum_txt.contains("oa suite summary [PASS]"));
+    assert!(sum_txt.contains("Geomean  :"));
+
+    let sum_md_out = run_oa(&[
+        "suite",
+        &pass_toml.to_string_lossy(),
+        "--summary",
+        "--format=md",
+    ]);
+    assert!(sum_md_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&sum_md_out.stdout).starts_with("### oa Suite Summary (`PASS`)")
+    );
+
+    // Failing suite with --fail-fast + --summary --format=csv -> exit code 2, stops after 1st failure
+    let fail_toml = tmp.path.join("fail_summary.toml");
+    fs::write(
+        &fail_toml,
+        format!(
+            "[defaults]\nruns = 4\nwarmup = 1\nthreshold = 200.0\nalpha = 0.01\n\n\
+             [[bench]]\nname = \"first_budget_fail\"\nbaseline = '{py} fast.py'\ncandidate = '{py} fast.py'\nmax_wall_ms = 0.0001\n\n\
+             [[bench]]\nname = \"second_skipped\"\nbaseline = '{py} fast.py'\ncandidate = '{py} fast.py'\n\n\
+             [[bench]]\nname = \"third_skipped\"\nbaseline = '{py} fast.py'\ncandidate = '{py} fast.py'\n"
+        ),
+    )
+    .unwrap();
+    let fail_sum_csv = out_dir.join("suite_summary.csv");
+    let ff_sum_out = run_oa(&[
+        "suite",
+        &fail_toml.to_string_lossy(),
+        "--fail-fast",
+        "--summary",
+        "--format=csv",
+        &format!("--csv={}", fail_sum_csv.display()),
+    ]);
+    assert_eq!(
+        ff_sum_out.status.code(),
+        Some(2),
+        "failing suite --fail-fast --summary must exit 2;\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ff_sum_out.stdout),
+        String::from_utf8_lossy(&ff_sum_out.stderr)
+    );
+    let ff_csv_stdout = String::from_utf8_lossy(&ff_sum_out.stdout);
+    assert_eq!(
+        fs::read_to_string(&fail_sum_csv).expect("read suite_summary.csv"),
+        ff_csv_stdout
+    );
+    let ff_rows = parse_csv_with_py(&ff_csv_stdout);
+    assert_eq!(ff_rows.len(), 2);
+    assert_eq!(ff_rows[0].len(), ff_rows[1].len());
+    assert_eq!(ff_rows[0][0], "config_path");
+    assert_eq!(ff_rows[1][1], "false"); // passed
+    assert_eq!(ff_rows[1][5], "1"); // executed_benches (stopped after first!)
+    assert_eq!(ff_rows[1][7], "1"); // failed_total
+    assert_eq!(ff_rows[1][11], "1"); // budget_exceeded_count
+    assert_eq!(ff_rows[1][14], "2"); // skipped_count
+}

@@ -76,7 +76,7 @@ _oa_completions() {
             --format)
                 case "${cmd}" in
                     report) choices="md markdown json svg html csv sarif junit" ;;
-                    compare) choices="text json md markdown sarif junit" ;;
+                    compare) choices="text json md markdown csv sarif junit" ;;
                     snapshot-diff) choices="text json md markdown html junit sarif csv svg" ;;
                     snapshot-info) choices="text json md markdown csv" ;;
                     suite) choices="text json md markdown csv html sarif junit" ;;
@@ -95,7 +95,7 @@ _oa_completions() {
                 COMPREPLY=( $(compgen -d -P "${flag}=" -- "${val}") )
                 return 0
                 ;;
-            --config|--out|--patch|--svg|--diff-svg|--html|--csv|--sarif|--junit|--output-file|--lock|--copy|--save-snapshot|--baseline-snapshot|--baseline|--candidate)
+            --config|--out|--patch|--svg|--diff-svg|--html|--csv|--summary-csv|--sarif|--junit|--output-file|--lock|--copy|--save-snapshot|--baseline-snapshot|--baseline|--candidate)
                 COMPREPLY=( $(compgen -f -P "${flag}=" -- "${val}") )
                 return 0
                 ;;
@@ -141,7 +141,7 @@ _oa_completions() {
         --format)
             case "${cmd}" in
                 report) COMPREPLY=( $(compgen -W "md markdown json svg html csv sarif junit" -- "${cur}") ) ;;
-                compare) COMPREPLY=( $(compgen -W "text json md markdown sarif junit" -- "${cur}") ) ;;
+                compare) COMPREPLY=( $(compgen -W "text json md markdown csv sarif junit" -- "${cur}") ) ;;
                 snapshot-diff) COMPREPLY=( $(compgen -W "text json md markdown html junit sarif csv svg" -- "${cur}") ) ;;
                 snapshot-info) COMPREPLY=( $(compgen -W "text json md markdown csv" -- "${cur}") ) ;;
                 suite) COMPREPLY=( $(compgen -W "text json md markdown csv html sarif junit" -- "${cur}") ) ;;
@@ -162,7 +162,7 @@ _oa_completions() {
             COMPREPLY=( $(compgen -d -- "${cur}") )
             return 0
             ;;
-        -o|--config|--out|--patch|--svg|--diff-svg|--html|--csv|--sarif|--junit|--output-file|--lock|--copy|--save-snapshot|--baseline-snapshot|--baseline|--candidate)
+        -o|--config|--out|--patch|--svg|--diff-svg|--html|--csv|--summary-csv|--sarif|--junit|--output-file|--lock|--copy|--save-snapshot|--baseline-snapshot|--baseline|--candidate)
             COMPREPLY=( $(compgen -f -- "${cur}") )
             return 0
             ;;
@@ -222,7 +222,7 @@ _oa_completions() {
             COMPREPLY=( $(compgen -W "--path --json --help" -- "${cur}") )
             ;;
         compare)
-            COMPREPLY=( $(compgen -W "-a --a --cmd-a -b --b --cmd-b --matrix --git --git-refs --save-snapshot --baseline-snapshot --label --bench --build --copy --env --metric --max-rss-regression --max-wall-regression --pairs --warmup --min-speedup --alpha --pin-core --check-output --heap-track --fail-on-regression --format -o --out --markdown --md --no-footer --svg --diff-svg --html --theme --csv --sarif --junit --path --json --help" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "-a --a --cmd-a -b --b --cmd-b --matrix --git --git-refs --save-snapshot --baseline-snapshot --label --bench --build --copy --env --metric --max-rss-regression --max-wall-regression --pairs --warmup --min-speedup --alpha --pin-core --check-output --heap-track --fail-on-regression --format -o --out --markdown --md --no-footer --svg --diff-svg --html --theme --csv --summary-csv --sarif --junit --path --json --help" -- "${cur}") )
             ;;
         snapshot-diff)
             if [[ "${cur}" == -* ]]; then
@@ -240,7 +240,7 @@ _oa_completions() {
             ;;
         suite)
             if [[ "${cur}" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--init --force --config --filter --tag --dry-run --fail-fast --save-snapshots --format --csv --html --sarif --junit --theme -o --out --json --help" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "--init --force --config --filter --tag --dry-run --fail-fast --summary --save-snapshots --format --csv --html --sarif --junit --theme -o --out --json --help" -- "${cur}") )
             else
                 COMPREPLY=( $(compgen -f -- "${cur}") )
             fi
@@ -501,15 +501,16 @@ _oa() {
                 '--check-output[Fail if stdout SHA-256 differs]' \
                 '--heap-track[Capture Linux native peak-live heap diff]' \
                 '--fail-on-regression[Exit code 2 if verdict is Slower]' \
-                '--format=[Primary output format]:format:(text json md markdown sarif junit)' \
+                '--format=[Primary output format]:format:(text json md markdown csv sarif junit)' \
                 '(-o --out)'{-o,--out}'=[Write primary formatted output to file]:file:_files' \
                 '(--markdown --md)'{--markdown,--md}'[Emit GitHub Markdown comparison table]' \
                 '--no-footer[Omit attribution footer from Markdown]' \
                 '--svg=[Write comparison SVG chart]:file:_files' \
                 '--diff-svg=[Write diverging heap diff SVG]:file:_files' \
                 '--html=[Write self-contained HTML report]:file:_files' \
-                '--theme=[Color theme]:theme:(dark light)' \
+                '--theme=[Color theme]:theme:(auto dark light)' \
                 '--csv=[Write raw samples as CSV]:file:_files' \
+                '--summary-csv=[Write ranked matrix summary as RFC 4180 CSV]:file:_files' \
                 '--sarif=[Write SARIF 2.1.0 report]:file:_files' \
                 '--junit=[Write JUnit XML report]:file:_files' \
                 '--path=[Working directory or git repo path]:directory:_directories' \
@@ -563,6 +564,7 @@ _oa() {
                 '*--tag=[Filter benchmarks by tag]:tag:' \
                 '--dry-run[Validate config and print execution plan]' \
                 '--fail-fast[Stop after first failing benchmark]' \
+                '--summary[Emit compact summary of counts, geomean speedup, worst regression, and max RSS delta]' \
                 '--save-snapshots=[Directory to save candidate snapshots]:directory:_directories' \
                 '--format=[Output format]:format:(text json md markdown csv html sarif junit)' \
                 '--csv=[Also write RFC 4180 CSV report]:file:_files' \
@@ -868,15 +870,16 @@ complete -c oa -n "__fish_seen_subcommand_from compare" -l pin-core -r -d "Pin r
 complete -c oa -n "__fish_seen_subcommand_from compare" -l check-output -d "Fail if stdout SHA-256 differs"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l heap-track -d "Capture Linux native peak-live heap diff"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l fail-on-regression -d "Exit code 2 if verdict is Slower"
-complete -c oa -n "__fish_seen_subcommand_from compare" -l format -x -a "text json md markdown sarif junit" -d "Primary output format"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l format -x -a "text json md markdown csv sarif junit" -d "Primary output format"
 complete -c oa -n "__fish_seen_subcommand_from compare" -s o -l out -r -F -d "Write primary formatted output to file"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l markdown -l md -d "Emit GitHub Markdown comparison table"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l no-footer -d "Omit attribution footer from Markdown"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l svg -r -F -d "Write comparison SVG chart"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l diff-svg -r -F -d "Write diverging heap diff SVG"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l html -r -F -d "Write self-contained HTML report"
-complete -c oa -n "__fish_seen_subcommand_from compare" -l theme -x -a "dark light" -d "Color theme"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l theme -x -a "auto dark light" -d "Color theme"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l csv -r -F -d "Write raw samples as CSV"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l summary-csv -r -F -d "Write ranked matrix summary as RFC 4180 CSV"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l sarif -r -F -d "Write SARIF 2.1.0 report"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l junit -r -F -d "Write JUnit XML report"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l path -r -a "(__fish_complete_directories)" -d "Working directory or git repo path"
@@ -927,6 +930,7 @@ complete -c oa -n "__fish_seen_subcommand_from suite" -l filter -r -d "Filter be
 complete -c oa -n "__fish_seen_subcommand_from suite" -l tag -r -d "Filter benchmarks by tag"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l dry-run -d "Validate oa.toml and print execution plan"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l fail-fast -d "Stop after first failing benchmark"
+complete -c oa -n "__fish_seen_subcommand_from suite" -l summary -d "Emit compact suite summary"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l save-snapshots -r -d "Directory to save candidate snapshots"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l format -x -a "text json md markdown csv html sarif junit" -d "Output format"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l csv -r -F -d "Also write RFC 4180 CSV report"
@@ -1068,10 +1072,10 @@ Register-ArgumentCompleter -Native -CommandName oa -ScriptBlock {
         'report'       = @('--format', '--theme', '--svg', '--html', '--csv', '--sarif', '--junit', '-o', '--out', '--path', '--help')
         'diff'         = @('--format', '--out', '--patch', '--stat', '--path', '--json', '--help')
         'clean'        = @('--refs', '--path', '--json', '--help')
-        'compare'       = @('-a', '--a', '--cmd-a', '-b', '--b', '--cmd-b', '--matrix', '--git', '--git-refs', '--save-snapshot', '--baseline-snapshot', '--label', '--bench', '--build', '--copy', '--env', '--metric', '--max-rss-regression', '--max-wall-regression', '--pairs', '--warmup', '--min-speedup', '--alpha', '--pin-core', '--check-output', '--heap-track', '--fail-on-regression', '--format', '-o', '--out', '--markdown', '--md', '--no-footer', '--svg', '--diff-svg', '--html', '--theme', '--csv', '--sarif', '--junit', '--path', '--json', '--help')
+        'compare'       = @('-a', '--a', '--cmd-a', '-b', '--b', '--cmd-b', '--matrix', '--git', '--git-refs', '--save-snapshot', '--baseline-snapshot', '--label', '--bench', '--build', '--copy', '--env', '--metric', '--max-rss-regression', '--max-wall-regression', '--pairs', '--warmup', '--min-speedup', '--alpha', '--pin-core', '--check-output', '--heap-track', '--fail-on-regression', '--format', '-o', '--out', '--markdown', '--md', '--no-footer', '--svg', '--diff-svg', '--html', '--theme', '--csv', '--summary-csv', '--sarif', '--junit', '--path', '--json', '--help')
         'snapshot-diff' = @('--baseline', '--candidate', '--metric', '--min-speedup', '--min-effect-pct', '--max-regression-pct', '--max-wall-regression', '--max-rss-pct', '--max-rss-regression', '--alpha', '--check-output', '--fail-on-regression', '--format', '--html', '--junit', '--sarif', '--csv', '--svg', '--theme', '--no-footer', '-o', '--out', '--json', '--help')
         'snapshot-info' = @('--sort', '--format', '--csv', '-o', '--out', '--json', '--help')
-        'suite'         = @('--init', '--force', '--config', '--filter', '--tag', '--dry-run', '--fail-fast', '--save-snapshots', '--format', '--csv', '--html', '--sarif', '--junit', '--theme', '-o', '--out', '--json', '--help')
+        'suite'         = @('--init', '--force', '--config', '--filter', '--tag', '--dry-run', '--fail-fast', '--summary', '--save-snapshots', '--format', '--csv', '--html', '--sarif', '--junit', '--theme', '-o', '--out', '--json', '--help')
         'trend'        = @('--sort', '--metric', '--threshold', '--alpha', '--fail-on-regression', '--format', '--csv', '--html', '--sarif', '--junit', '--theme', '-o', '--out', '--json', '--help')
         'bisect'       = @('--good', '--bad', '--bench', '--build', '--runs', '--warmup', '--threshold', '--alpha', '--max-rss-regression', '--check-output', '--pin-core', '--copy', '--env', '--markdown', '--html', '--theme', '--path', '--json', '--help')
         'demo'         = @('--json', '--help')
@@ -1118,7 +1122,7 @@ Register-ArgumentCompleter -Native -CommandName oa -ScriptBlock {
             '--format' {
                 switch ($subcmd) {
                     'report'        { return @('md', 'markdown', 'json', 'svg', 'html', 'csv', 'sarif', 'junit') }
-                    'compare'       { return @('text', 'json', 'md', 'markdown', 'sarif', 'junit') }
+                    'compare'       { return @('text', 'json', 'md', 'markdown', 'csv', 'sarif', 'junit') }
                     'snapshot-diff' { return @('text', 'json', 'md', 'markdown', 'html', 'junit', 'sarif', 'csv', 'svg') }
                     'snapshot-info' { return @('text', 'json', 'md', 'markdown', 'csv') }
                     'suite'         { return @('text', 'json', 'md', 'markdown', 'csv', 'html', 'sarif', 'junit') }
@@ -1286,6 +1290,8 @@ mod tests {
             "min-effect-pct",
             "max-regression-pct",
             "max-rss-pct",
+            "summary-csv",
+            "summary",
         ];
 
         for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {

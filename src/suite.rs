@@ -249,6 +249,131 @@ pub struct SuiteReport {
     pub env_warnings: Vec<String>,
 }
 
+/// Compact aggregated summary for `oa suite --summary`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuiteSummary {
+    pub config_path: String,
+    pub dry_run: bool,
+    pub passed: bool,
+    pub total_benches: usize,
+    pub selected_benches: usize,
+    pub executed_benches: usize,
+    pub passed_total: usize,
+    pub failed_total: usize,
+    pub improved_count: usize,
+    pub passed_count: usize,
+    pub regressed_count: usize,
+    pub budget_exceeded_count: usize,
+    pub output_mismatch_count: usize,
+    pub error_count: usize,
+    pub skipped_count: usize,
+    pub geomean_passing_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geomean_speedup_passing: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worst_regression_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worst_regression_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worst_regression_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rss_delta_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rss_delta_pct: Option<f64>,
+}
+
+/// Computes compact suite metrics (pass/fail/error/budget counts, geometric mean speedup
+/// across passing benchmarks, worst regression, and max RSS delta) from a `SuiteReport`.
+pub fn summarize_suite(rep: &SuiteReport) -> SuiteSummary {
+    let passed_total = rep.improved_count + rep.passed_count;
+    let failed_total = rep.regressed_count
+        + rep.budget_exceeded_count
+        + rep.output_mismatch_count
+        + rep.error_count;
+
+    let mut ln_sum = 0.0f64;
+    let mut gm_count = 0usize;
+    let mut worst_reg: Option<(&str, f64, Option<f64>)> = None;
+    let mut max_rss: Option<(&str, f64)> = None;
+
+    for r in &rep.results {
+        if r.status == SuiteBenchStatus::Skipped {
+            continue;
+        }
+        if r.passed {
+            if let Some(ratio) = r.speedup_ratio {
+                if ratio.is_finite() && ratio > 0.0 {
+                    ln_sum += ratio.ln();
+                    gm_count += 1;
+                }
+            }
+        }
+        if let Some(delta_pct) = r.wall_delta_pct {
+            if delta_pct.is_finite() && delta_pct > 0.0 {
+                let ratio_opt = r.speedup_ratio.filter(|v| v.is_finite() && *v > 0.0);
+                let replace = match worst_reg {
+                    None => true,
+                    Some((prev_name, prev_pct, _)) => {
+                        delta_pct > prev_pct
+                            || ((delta_pct - prev_pct).abs() <= f64::EPSILON
+                                && r.name.as_str() < prev_name)
+                    }
+                };
+                if replace {
+                    worst_reg = Some((r.name.as_str(), delta_pct, ratio_opt));
+                }
+            }
+        }
+        if let Some(rss_pct) = r.rss_delta_pct {
+            if rss_pct.is_finite() {
+                let replace = match max_rss {
+                    None => true,
+                    Some((prev_name, prev_pct)) => {
+                        rss_pct > prev_pct
+                            || ((rss_pct - prev_pct).abs() <= f64::EPSILON
+                                && r.name.as_str() < prev_name)
+                    }
+                };
+                if replace {
+                    max_rss = Some((r.name.as_str(), rss_pct));
+                }
+            }
+        }
+    }
+
+    let geomean_speedup_passing = if gm_count > 0 {
+        let gm = (ln_sum / (gm_count as f64)).exp();
+        gm.is_finite().then_some(gm)
+    } else {
+        None
+    };
+
+    SuiteSummary {
+        config_path: rep.config_path.clone(),
+        dry_run: rep.dry_run,
+        passed: rep.passed,
+        total_benches: rep.total_benches,
+        selected_benches: rep.selected_benches,
+        executed_benches: rep.executed_benches,
+        passed_total,
+        failed_total,
+        improved_count: rep.improved_count,
+        passed_count: rep.passed_count,
+        regressed_count: rep.regressed_count,
+        budget_exceeded_count: rep.budget_exceeded_count,
+        output_mismatch_count: rep.output_mismatch_count,
+        error_count: rep.error_count,
+        skipped_count: rep.skipped_count,
+        geomean_passing_count: gm_count,
+        geomean_speedup_passing,
+        worst_regression_name: worst_reg.map(|(n, _, _)| n.to_string()),
+        worst_regression_pct: worst_reg.map(|(_, p, _)| p),
+        worst_regression_ratio: worst_reg.and_then(|(_, _, r)| r),
+        max_rss_delta_name: max_rss.map(|(n, _)| n.to_string()),
+        max_rss_delta_pct: max_rss.map(|(_, p)| p),
+    }
+}
+
 /// Parameters controlling an `oa suite` execution.
 #[derive(Debug, Clone, Default)]
 pub struct SuiteRunParams {
@@ -2113,6 +2238,148 @@ pub fn render_suite_csv(rep: &SuiteReport) -> String {
     out
 }
 
+/// Renders a concise terminal summary for `oa suite --summary`.
+pub fn render_suite_summary_text(rep: &SuiteReport) -> String {
+    let s = summarize_suite(rep);
+    let badge = if s.dry_run {
+        "DRY RUN"
+    } else if s.passed {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    let mut out = String::with_capacity(384);
+    let _ = writeln!(
+        out,
+        "oa suite summary [{badge}] {} ({}/{} executed, {} total)",
+        s.config_path, s.executed_benches, s.selected_benches, s.total_benches
+    );
+    let _ = writeln!(
+        out,
+        "Counts   : {} pass ({} improved, {} ok) | {} fail ({} regressed, {} budget, {} mismatch, {} error) | {} skipped",
+        s.passed_total,
+        s.improved_count,
+        s.passed_count,
+        s.failed_total,
+        s.regressed_count,
+        s.budget_exceeded_count,
+        s.output_mismatch_count,
+        s.error_count,
+        s.skipped_count
+    );
+    if let Some(gm) = s.geomean_speedup_passing {
+        let _ = writeln!(
+            out,
+            "Geomean  : {:.2}x speedup across {} passing benchmark(s)",
+            gm, s.geomean_passing_count
+        );
+    } else {
+        let _ = writeln!(out, "Geomean  : n/a");
+    }
+    if let (Some(ref name), Some(pct)) = (&s.worst_regression_name, s.worst_regression_pct) {
+        if let Some(ratio) = s.worst_regression_ratio {
+            let _ = writeln!(out, "WorstReg : +{pct:.1}% ({ratio:.2}x) [{name}]");
+        } else {
+            let _ = writeln!(out, "WorstReg : +{pct:.1}% [{name}]");
+        }
+    } else {
+        let _ = writeln!(out, "WorstReg : none");
+    }
+    if let (Some(ref name), Some(pct)) = (&s.max_rss_delta_name, s.max_rss_delta_pct) {
+        let _ = writeln!(out, "MaxRSS   : {pct:+.1}% [{name}]");
+    } else {
+        let _ = writeln!(out, "MaxRSS   : n/a");
+    }
+    out
+}
+
+/// Renders a compact GitHub-flavored Markdown summary for `oa suite --summary --format md`.
+pub fn render_suite_summary_markdown(rep: &SuiteReport) -> String {
+    let s = summarize_suite(rep);
+    let badge = if s.dry_run {
+        "DRY RUN"
+    } else if s.passed {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    let geomean_str = s
+        .geomean_speedup_passing
+        .map(|gm| format!("`{gm:.2}x` (n={})", s.geomean_passing_count))
+        .unwrap_or_else(|| "n/a".to_string());
+    let worst_reg_str = match (&s.worst_regression_name, s.worst_regression_pct) {
+        (Some(name), Some(pct)) => format!("`+{pct:.1}%` ({})", format_md_code_span(name, true)),
+        _ => "none".to_string(),
+    };
+    let max_rss_str = match (&s.max_rss_delta_name, s.max_rss_delta_pct) {
+        (Some(name), Some(pct)) => format!("`{pct:+.1}%` ({})", format_md_code_span(name, true)),
+        _ => "n/a".to_string(),
+    };
+
+    let mut out = String::with_capacity(448);
+    let _ = writeln!(out, "### oa Suite Summary (`{badge}`)\n");
+    let _ = writeln!(
+        out,
+        "| Config | Executed | Pass | Fail | Regressed | Budget | Mismatch | Error | Skipped | Geomean Speedup | Worst Regression | Max RSS Delta |"
+    );
+    let _ = writeln!(
+        out,
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |"
+    );
+    let _ = writeln!(
+        out,
+        "| {} | {}/{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+        format_md_code_span(&s.config_path, true),
+        s.executed_benches,
+        s.selected_benches,
+        s.passed_total,
+        s.failed_total,
+        s.regressed_count,
+        s.budget_exceeded_count,
+        s.output_mismatch_count,
+        s.error_count,
+        s.skipped_count,
+        geomean_str,
+        worst_reg_str,
+        max_rss_str,
+    );
+    out
+}
+
+/// Renders a strict RFC 4180 single-row CSV summary for `oa suite --summary --format csv`.
+pub fn render_suite_summary_csv(rep: &SuiteReport) -> String {
+    let s = summarize_suite(rep);
+    let mut out = String::with_capacity(320);
+    out.push_str(
+        "config_path,passed,dry_run,total_benches,selected_benches,executed_benches,passed_total,failed_total,improved_count,passed_count,regressed_count,budget_exceeded_count,output_mismatch_count,error_count,skipped_count,geomean_speedup_passing,worst_regression_name,worst_regression_pct,max_rss_delta_name,max_rss_delta_pct\n",
+    );
+    let _ = writeln!(
+        out,
+        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+        escape_csv_field(&s.config_path),
+        s.passed,
+        s.dry_run,
+        s.total_benches,
+        s.selected_benches,
+        s.executed_benches,
+        s.passed_total,
+        s.failed_total,
+        s.improved_count,
+        s.passed_count,
+        s.regressed_count,
+        s.budget_exceeded_count,
+        s.output_mismatch_count,
+        s.error_count,
+        s.skipped_count,
+        fmt_opt_f64(s.geomean_speedup_passing, 4),
+        escape_csv_field(s.worst_regression_name.as_deref().unwrap_or("")),
+        fmt_opt_f64(s.worst_regression_pct, 2),
+        escape_csv_field(s.max_rss_delta_name.as_deref().unwrap_or("")),
+        fmt_opt_f64(s.max_rss_delta_pct, 2),
+    );
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2369,5 +2636,135 @@ cwd = "sub/dir"
         assert!(csv.contains("\"tag,1;\"\"hot\"\"\""));
         assert!(csv.contains("\"wall +50%, \"\"slower\"\"\""));
         assert!(!csv.contains("NaN"));
+    }
+
+    #[test]
+    fn suite_summary_computes_geomean_worst_regression_and_max_rss_across_formats() {
+        let make_row = |name: &str,
+                        status: SuiteBenchStatus,
+                        passed: bool,
+                        wall_delta_pct: Option<f64>,
+                        speedup_ratio: Option<f64>,
+                        rss_delta_pct: Option<f64>| SuiteBenchResult {
+            name: name.to_string(),
+            status,
+            passed,
+            metric: MetricTarget::Pareto,
+            runs: 5,
+            warmup: 1,
+            threshold: 5.0,
+            alpha: 0.01,
+            check_output: true,
+            baseline: Some("a".to_string()),
+            baseline_snapshot: None,
+            candidate: "b".to_string(),
+            tags: Vec::new(),
+            max_wall_ms: None,
+            max_rss_kib: None,
+            verdict: None,
+            baseline_median_ms: Some(10.0),
+            candidate_median_ms: Some(10.0),
+            wall_delta_pct,
+            speedup_ratio,
+            ci95_low: None,
+            ci95_high: None,
+            mann_whitney_p: None,
+            baseline_peak_rss_kib: Some(1000),
+            candidate_peak_rss_kib: Some(1100),
+            rss_delta_pct,
+            outputs_identical: Some(true),
+            stdout_sha256_a: None,
+            stdout_sha256_b: None,
+            wall_regressed: status == SuiteBenchStatus::Regressed,
+            rss_regressed: false,
+            wall_budget_exceeded: status == SuiteBenchStatus::BudgetExceeded,
+            rss_budget_exceeded: false,
+            output_mismatch: false,
+            failure_reasons: Vec::new(),
+            warnings: Vec::new(),
+            snapshot_path: None,
+        };
+        let rep = SuiteReport {
+            config_path: "oa, \"suite\".toml".to_string(),
+            host: HostInfo {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                cpu_model: "CI".to_string(),
+                logical_cpus: 4,
+            },
+            dry_run: false,
+            passed: false,
+            total_benches: 4,
+            selected_benches: 4,
+            executed_benches: 3,
+            improved_count: 1,
+            passed_count: 1,
+            regressed_count: 1,
+            budget_exceeded_count: 0,
+            output_mismatch_count: 0,
+            error_count: 0,
+            skipped_count: 1,
+            results: vec![
+                make_row(
+                    "fast_a",
+                    SuiteBenchStatus::Improved,
+                    true,
+                    Some(-50.0),
+                    Some(2.0),
+                    Some(-5.0),
+                ),
+                make_row(
+                    "ok_b",
+                    SuiteBenchStatus::Passed,
+                    true,
+                    Some(-11.1),
+                    Some(1.125),
+                    Some(3.5),
+                ),
+                make_row(
+                    "reg, \"c\"",
+                    SuiteBenchStatus::Regressed,
+                    false,
+                    Some(40.0),
+                    Some(0.7143),
+                    Some(18.2),
+                ),
+                make_row(
+                    "skip_d",
+                    SuiteBenchStatus::Skipped,
+                    true,
+                    Some(999.0),
+                    Some(9.0),
+                    Some(999.0),
+                ),
+            ],
+            filtered_out_benches: Vec::new(),
+            env_warnings: Vec::new(),
+        };
+
+        let s = summarize_suite(&rep);
+        assert_eq!(s.passed_total, 2);
+        assert_eq!(s.failed_total, 1);
+        assert_eq!(s.geomean_passing_count, 2);
+        // sqrt(2.0 * 1.125) = sqrt(2.25) = 1.5
+        assert!((s.geomean_speedup_passing.unwrap() - 1.5).abs() < 1e-9);
+        assert_eq!(s.worst_regression_name.as_deref(), Some("reg, \"c\""));
+        assert!((s.worst_regression_pct.unwrap() - 40.0).abs() < 1e-9);
+        assert_eq!(s.max_rss_delta_name.as_deref(), Some("reg, \"c\""));
+        assert!((s.max_rss_delta_pct.unwrap() - 18.2).abs() < 1e-9);
+
+        let txt = render_suite_summary_text(&rep);
+        assert!(txt.contains("oa suite summary [FAIL]"));
+        assert!(txt.contains("Geomean  : 1.50x speedup across 2 passing benchmark(s)"));
+        assert!(txt.contains("WorstReg : +40.0% (0.71x) [reg, \"c\"]"));
+        assert!(txt.contains("MaxRSS   : +18.2% [reg, \"c\"]"));
+
+        let md = render_suite_summary_markdown(&rep);
+        assert!(md.starts_with("### oa Suite Summary (`FAIL`)"));
+        assert!(md.contains("`1.50x` (n=2)"));
+
+        let csv = render_suite_summary_csv(&rep);
+        assert!(csv.starts_with("config_path,passed,dry_run,total_benches,"));
+        assert!(csv.contains("\"oa, \"\"suite\"\".toml\",false,false,4,4,3,2,1,1,1,1,0,0,0,1,1.5000,\"reg, \"\"c\"\"\",40.00,\"reg, \"\"c\"\"\",18.20"));
     }
 }

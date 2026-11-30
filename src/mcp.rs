@@ -11,7 +11,9 @@ use crate::guard::EquivalencePolicy;
 use crate::html::{
     render_compare_html, render_profile_diff_html, render_suite_html, render_trend_html,
 };
-use crate::junit::{render_compare_junit, render_suite_junit, render_trend_junit};
+use crate::junit::{
+    render_compare_junit, render_matrix_junit, render_suite_junit, render_trend_junit,
+};
 use crate::profile_diff::{
     render_profile_diff_csv, render_profile_diff_markdown, render_profile_diff_text,
     run_profile_diff, ProfileDiffFormat, ProfileDiffParams,
@@ -20,14 +22,16 @@ use crate::session::{
     checkpoint_session, clean_session, compare_commands_with_snapshot, compare_git_matrix,
     compare_git_revs_with_snapshot, compare_matrix, evaluate_session, export_diff, get_ledger,
     init_session, profile_session, render_compare_csv, render_compare_markdown_with_footer,
-    render_compare_sarif, render_markdown_report, render_svg_report, session_status,
+    render_compare_sarif, render_markdown_report, render_matrix_markdown_with_footer,
+    render_matrix_sarif, render_matrix_summary_csv, render_svg_report, session_status,
     verify_session, CheckpointAction, CheckpointParams, CompareGitMatrixParams, CompareGitParams,
     CompareMatrixParams, CompareParams, EvaluateParams, InitParams, MetricTarget, ProfileParams,
     VerifyParams,
 };
 use crate::suite::{
-    render_suite_csv, render_suite_markdown, render_suite_sarif, render_suite_text, run_suite,
-    SuiteFormat, SuiteRunParams,
+    render_suite_csv, render_suite_markdown, render_suite_sarif, render_suite_summary_csv,
+    render_suite_summary_markdown, render_suite_summary_text, render_suite_text, run_suite,
+    summarize_suite, SuiteFormat, SuiteRunParams,
 };
 use crate::svg::{render_compare_svg, SvgTheme};
 use crate::trend::{
@@ -348,7 +352,9 @@ fn tool_schemas() -> Value {
                     "min_speedup": { "type": "number" },
                     "alpha": { "type": "number" },
                     "pin_core": { "type": "integer" },
-                    "check_output": { "type": "boolean", "description": "Fail if any candidate stdout SHA-256 differs from baseline." }
+                    "check_output": { "type": "boolean", "description": "Fail if any candidate stdout SHA-256 differs from baseline." },
+                    "format": { "type": "string", "enum": ["json", "md", "csv", "sarif", "junit"], "description": "Output format (default json; 'csv' returns ranked RFC 4180 summary rows)." },
+                    "no_footer": { "type": "boolean", "description": "Omit attribution footer when format is 'md'." }
                 }
             }
         }),
@@ -446,6 +452,7 @@ fn tool_schemas() -> Value {
                     "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional benchmark tags to select." },
                     "dry_run": { "type": "boolean", "description": "Validate oa.toml and return execution plan without running benchmarks." },
                     "fail_fast": { "type": "boolean", "description": "Stop executing remaining benchmarks after the first failure." },
+                    "summary": { "type": "boolean", "description": "Emit compact summary (counts, geometric mean speedup across passing benchmarks, worst regression, and max RSS delta)." },
                     "save_snapshots": { "type": "string", "description": "Optional directory path to save candidate snapshots (<dir>/<name>.json) for oa trend." },
                     "format": { "type": "string", "enum": ["json", "text", "md", "csv", "html", "sarif", "junit"], "description": "Output format (default json)." },
                     "theme": { "type": "string", "enum": ["auto", "dark", "light"], "description": "HTML color theme when format is 'html' (default dark)." }
@@ -925,6 +932,20 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                     "cannot combine 'git_refs' and 'candidates' in oa_compare_matrix".to_string(),
                 );
             }
+            let format_raw = str_arg(args, "format").unwrap_or_else(|| "json".to_string());
+            let format_lc = format_raw.trim().to_ascii_lowercase();
+            if !matches!(
+                format_lc.as_str(),
+                "json" | "md" | "markdown" | "csv" | "sarif" | "junit"
+            ) {
+                return Err(format!(
+                    "invalid format '{format_raw}' for oa_compare_matrix: expected json, md, markdown, csv, sarif, or junit"
+                ));
+            }
+            let no_footer = args
+                .get("no_footer")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
             let res = if !git_refs.is_empty() {
                 if git_refs.len() < 2 {
@@ -976,7 +997,14 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                     check_output,
                 })?
             };
-            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+            match format_lc.as_str() {
+                "json" => serde_json::to_string_pretty(&res).map_err(|e| e.to_string()),
+                "md" | "markdown" => Ok(render_matrix_markdown_with_footer(&res, !no_footer)),
+                "csv" => Ok(render_matrix_summary_csv(&res)),
+                "sarif" => Ok(render_matrix_sarif(&res)),
+                "junit" => Ok(render_matrix_junit(&res)),
+                _ => unreachable!(),
+            }
         }
         "oa_bisect" => {
             let good_ref = str_arg(args, "good")
@@ -1266,6 +1294,10 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 .get("fail_fast")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let summary = args
+                .get("summary")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let save_snapshots_dir = str_arg(args, "save_snapshots");
             let format = match str_arg(args, "format") {
                 Some(f) => SuiteFormat::parse_str(&f)?,
@@ -1284,14 +1316,22 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 fail_fast,
                 save_snapshots_dir,
             })?;
-            match format {
-                SuiteFormat::Json => serde_json::to_string_pretty(&rep).map_err(|e| e.to_string()),
-                SuiteFormat::Text => Ok(render_suite_text(&rep)),
-                SuiteFormat::Markdown => Ok(render_suite_markdown(&rep)),
-                SuiteFormat::Csv => Ok(render_suite_csv(&rep)),
-                SuiteFormat::Html => Ok(render_suite_html(&rep, theme)),
-                SuiteFormat::Sarif => Ok(render_suite_sarif(&rep)),
-                SuiteFormat::Junit => Ok(render_suite_junit(&rep)),
+            match (format, summary) {
+                (SuiteFormat::Json, true) => {
+                    serde_json::to_string_pretty(&summarize_suite(&rep)).map_err(|e| e.to_string())
+                }
+                (SuiteFormat::Json, false) => {
+                    serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())
+                }
+                (SuiteFormat::Text, true) => Ok(render_suite_summary_text(&rep)),
+                (SuiteFormat::Text, false) => Ok(render_suite_text(&rep)),
+                (SuiteFormat::Markdown, true) => Ok(render_suite_summary_markdown(&rep)),
+                (SuiteFormat::Markdown, false) => Ok(render_suite_markdown(&rep)),
+                (SuiteFormat::Csv, true) => Ok(render_suite_summary_csv(&rep)),
+                (SuiteFormat::Csv, false) => Ok(render_suite_csv(&rep)),
+                (SuiteFormat::Html, _) => Ok(render_suite_html(&rep, theme)),
+                (SuiteFormat::Sarif, _) => Ok(render_suite_sarif(&rep)),
+                (SuiteFormat::Junit, _) => Ok(render_suite_junit(&rep)),
             }
         }
         "oa_verify" => {

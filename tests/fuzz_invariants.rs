@@ -21,10 +21,10 @@ use oa::profiler::{
 };
 use oa::runner::HostInfo;
 use oa::session::{
-    escape_csv_field, render_compare_sarif, render_matrix_sarif, render_session_csv,
-    render_session_sarif, BaselineRecord, CompareMatrixResult, ComparePairSample, CompareResult,
-    LedgerEntry, LedgerResponse, MatrixCandidateResult, MatrixRoundSample, MetricTarget,
-    SessionConfig,
+    escape_csv_field, render_compare_sarif, render_matrix_sarif, render_matrix_summary_csv,
+    render_session_csv, render_session_sarif, BaselineRecord, CompareMatrixResult,
+    ComparePairSample, CompareResult, LedgerEntry, LedgerResponse, MatrixCandidateResult,
+    MatrixRoundSample, MetricTarget, SessionConfig,
 };
 use oa::stats::{
     bootstrap_speedup_ci, compare_samples, mann_whitney_u_pvalue, summarize, BenchVerdict,
@@ -32,7 +32,8 @@ use oa::stats::{
 };
 use oa::suite::{
     parse_suite_toml, render_suite_csv, render_suite_markdown, render_suite_sarif,
-    render_suite_text, SuiteBenchResult, SuiteBenchStatus, SuiteReport,
+    render_suite_summary_csv, render_suite_summary_markdown, render_suite_summary_text,
+    render_suite_text, summarize_suite, SuiteBenchResult, SuiteBenchStatus, SuiteReport,
 };
 use oa::svg::{
     render_bisect_svg, render_compare_svg, render_matrix_svg, render_profile_hotspot_diff_svg,
@@ -618,9 +619,18 @@ fn fuzz_html_svg_csv_sarif_escaping_and_nonfinite_safety_over_1200_cases() {
         let mat_svg = render_matrix_svg(&mat, theme);
         let mat_html = render_matrix_html(&mat, theme);
         let mat_sarif = render_matrix_sarif(&mat);
+        let mat_sum_csv = render_matrix_summary_csv(&mat);
         assert!(mat_svg.starts_with("<svg ") && mat_svg.ends_with("</svg>\n"));
         assert!(!mat_svg.contains("<script>"));
         assert!(!mat_html.contains("<script>"));
+        assert!(mat_sum_csv.starts_with(
+            "rank,label,command,median_ms,p95_ms,iqr_ms,cv_pct,peak_rss_kib,speedup_vs_baseline,ci95_low,ci95_high,mann_whitney_p,verdict,rss_delta_pct,outputs_identical\n"
+        ));
+        assert!(
+            !mat_sum_csv.contains(",NaN,")
+                && !mat_sum_csv.contains(",inf,")
+                && !mat_sum_csv.contains(",-inf,")
+        );
         let mat_sarif_json: serde_json::Value =
             serde_json::from_str(&mat_sarif).expect("valid matrix SARIF JSON");
         assert_eq!(mat_sarif_json["version"], "2.1.0");
@@ -1494,6 +1504,10 @@ fn fuzz_suite_toml_and_renders_over_1500_cases() {
         let txt = render_suite_text(&rep);
         let md = render_suite_markdown(&rep);
         let csv = render_suite_csv(&rep);
+        let sum = summarize_suite(&rep);
+        let sum_txt = render_suite_summary_text(&rep);
+        let sum_md = render_suite_summary_markdown(&rep);
+        let sum_csv = render_suite_summary_csv(&rep);
         let svg = render_suite_svg(&rep, theme);
         let html = render_suite_html(&rep, theme);
         let sarif = render_suite_sarif(&rep);
@@ -1503,6 +1517,15 @@ fn fuzz_suite_toml_and_renders_over_1500_cases() {
         assert!(md.starts_with("# oa Suite Report"));
         assert!(csv.starts_with("name,status,passed,metric,"));
         assert!(!csv.contains(",NaN,") && !csv.contains(",inf,") && !csv.contains(",-inf,"));
+        assert!(sum.geomean_speedup_passing.map_or(true, |v| v.is_finite()));
+        assert!(sum.worst_regression_pct.map_or(true, |v| v.is_finite()));
+        assert!(sum.max_rss_delta_pct.map_or(true, |v| v.is_finite()));
+        assert!(sum_txt.starts_with("oa suite summary"));
+        assert!(sum_md.starts_with("### oa Suite Summary"));
+        assert!(sum_csv.starts_with("config_path,passed,dry_run,total_benches,"));
+        assert!(
+            !sum_csv.contains(",NaN,") && !sum_csv.contains(",inf,") && !sum_csv.contains(",-inf,")
+        );
         assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>\n"));
         assert!(!svg.contains("<script>"));
         assert!(html.starts_with("<!DOCTYPE html>") && !html.contains("<script>"));
