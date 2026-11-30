@@ -33,6 +33,22 @@ inputs:
     description: "Optional build command executed once per worktree when mode is 'git-compare'."
     required: false
     default: ""
+  copy-files:
+    description: "Optional newline- or comma-separated relative file paths to copy into detached worktrees in 'git-compare' mode."
+    required: false
+    default: ""
+  env:
+    description: "Optional newline-separated KEY=VALUE environment variables passed to build and benchmark runs."
+    required: false
+    default: ""
+  label-a:
+    description: "Optional baseline column label in the step summary table (defaults to 'Cmd A' or base-ref)."
+    required: false
+    default: ""
+  label-b:
+    description: "Optional candidate column label in the step summary table (defaults to 'Cmd B', head-ref, or 'working tree')."
+    required: false
+    default: ""
   path:
     description: "Working directory or git repository path."
     required: false
@@ -41,6 +57,14 @@ inputs:
     description: "Metric to compare: 'wall' (median ms), 'rss' (peak KiB), or 'pareto' (joint wall+RSS)."
     required: false
     default: "wall"
+  max-rss-regression:
+    description: "Optional guardrail ratio rejecting candidate if peak RSS exceeds RATIO x reference (e.g. '1.05' allows +5%)."
+    required: false
+    default: ""
+  max-wall-regression:
+    description: "Optional guardrail ratio rejecting candidate if wall time exceeds RATIO x reference (e.g. '1.05' allows +5%)."
+    required: false
+    default: ""
   pairs:
     description: "Number of interleaved A/B pairs."
     required: false
@@ -58,7 +82,7 @@ inputs:
     required: false
     default: "0.01"
   check-output:
-    description: "Fail if stdout SHA-256 differs between cmd-a and cmd-b (compare mode)."
+    description: "Fail if stdout SHA-256 differs between cmd-a and cmd-b (compare / git-compare mode)."
     required: false
     default: "true"
   fail-on-regression:
@@ -66,7 +90,7 @@ inputs:
     required: false
     default: "true"
   version:
-    description: "oa release version to download ('latest' or a tag like 'v0.4.0')."
+    description: "oa release version to download ('latest' or a tag like 'v0.10.0')."
     required: false
     default: "latest"
 
@@ -80,6 +104,21 @@ outputs:
   p-value:
     description: "Mann-Whitney U two-sided p-value."
     value: ${{ steps.run.outputs.p-value }}
+  wall-change-pct:
+    description: "Median wall-time percentage change ((B - A) / A * 100; negative is faster)."
+    value: ${{ steps.run.outputs.wall-change-pct }}
+  rss-change-pct:
+    description: "Peak RSS percentage change ((B - A) / A * 100; negative is smaller; empty if unavailable)."
+    value: ${{ steps.run.outputs.rss-change-pct }}
+  peak-rss-a-kb:
+    description: "Baseline peak RSS in KiB (empty if unavailable)."
+    value: ${{ steps.run.outputs.peak-rss-a-kb }}
+  peak-rss-b-kb:
+    description: "Candidate peak RSS in KiB (empty if unavailable)."
+    value: ${{ steps.run.outputs.peak-rss-b-kb }}
+  outputs-identical:
+    description: "Whether stdout SHA-256 matched between baseline and candidate ('true' or 'false')."
+    value: ${{ steps.run.outputs.outputs-identical }}
 
 runs:
   using: "composite"
@@ -145,8 +184,14 @@ runs:
         OA_HEAD_REF: ${{ inputs.head-ref }}
         OA_BENCH_CMD: ${{ inputs.bench-cmd }}
         OA_BUILD_CMD: ${{ inputs.build-cmd }}
+        OA_COPY_FILES: ${{ inputs.copy-files }}
+        OA_ENV_VARS: ${{ inputs.env }}
+        OA_LABEL_A: ${{ inputs.label-a }}
+        OA_LABEL_B: ${{ inputs.label-b }}
         OA_PATH: ${{ inputs.path }}
         OA_METRIC: ${{ inputs.metric }}
+        OA_MAX_RSS_REGRESSION: ${{ inputs.max-rss-regression }}
+        OA_MAX_WALL_REGRESSION: ${{ inputs.max-wall-regression }}
         OA_PAIRS: ${{ inputs.pairs }}
         OA_WARMUP: ${{ inputs.warmup }}
         OA_MIN_SPEEDUP: ${{ inputs.min-speedup }}
@@ -160,6 +205,15 @@ runs:
           PY_BIN="python"
         fi
         OUT_JSON="${RUNNER_TEMP}/oa-result.json"
+        rm -f "$OUT_JSON"
+
+        GUARDRAIL_ARGS=()
+        if [ -n "$OA_MAX_RSS_REGRESSION" ]; then
+          GUARDRAIL_ARGS+=(--max-rss-regression "$OA_MAX_RSS_REGRESSION")
+        fi
+        if [ -n "$OA_MAX_WALL_REGRESSION" ]; then
+          GUARDRAIL_ARGS+=(--max-wall-regression "$OA_MAX_WALL_REGRESSION")
+        fi
 
         if [ "$OA_MODE" = "verify" ]; then
           set +e
@@ -170,32 +224,98 @@ runs:
             --warmup "$OA_WARMUP" \
             --min-speedup "$OA_MIN_SPEEDUP" \
             --alpha "$OA_ALPHA" \
+            "${GUARDRAIL_ARGS[@]}" \
             --json > "$OUT_JSON"
           STATUS=$?
           set -e
 
-          "$PY_BIN" - "$OUT_JSON" <<'PY'
+          "$PY_BIN" - "$OUT_JSON" "$STATUS" <<'PY'
         import json, os, sys
-        data = json.load(open(sys.argv[1]))
+
+        path = sys.argv[1]
+        status = int(sys.argv[2])
+        if not os.path.isfile(path) or os.path.getsize(path) == 0:
+            print(f"::error::oa verify did not produce JSON output (exit {status}).", file=sys.stderr)
+            sys.exit(status or 1)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"::error::oa verify emitted invalid JSON: {exc}", file=sys.stderr)
+            sys.exit(status or 1)
+        if not isinstance(data, dict):
+            print("::error::oa verify JSON payload is not an object.", file=sys.stderr)
+            sys.exit(status or 1)
+
         passed = bool(data.get("passed"))
         ev = data.get("evaluation") or {}
         st = ev.get("stats") or {}
+        sec = ev.get("secondary_stats") or {}
+        metric = str(ev.get("metric") or "wall").lower()
         ratio = st.get("paired_ratio_median", "")
         pval = st.get("mann_whitney_p", "")
         verdict = "verified" if passed else "failed"
-        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-            out.write(f"verdict={verdict}\nratio={ratio}\np-value={pval}\n")
+
+        wall_st = sec if metric == "rss" else st
+        w_base = (wall_st.get("baseline") or {}).get("median_ms")
+        w_cand = (wall_st.get("candidate") or {}).get("median_ms")
+        wall_change_pct = ""
+        if isinstance(w_base, (int, float)) and isinstance(w_cand, (int, float)) and w_base > 0:
+            wall_change_pct = f"{((w_cand - w_base) / w_base) * 100.0:.2f}"
+
+        rss_a = ev.get("reference_peak_rss_kb")
+        rss_b = ev.get("candidate_peak_rss_kb")
+        rss_change_pct = ""
+        if isinstance(rss_a, (int, float)) and isinstance(rss_b, (int, float)) and rss_a > 0:
+            rss_change_pct = f"{((rss_b - rss_a) / rss_a) * 100.0:.2f}"
+
+        eq = ev.get("equivalence")
+        outputs_identical = ""
+        if isinstance(eq, dict) and "passed" in eq:
+            outputs_identical = "true" if eq.get("passed") else "false"
+
+        gh_out = os.environ.get("GITHUB_OUTPUT")
+        if gh_out:
+            with open(gh_out, "a", encoding="utf-8") as out:
+                out.write(f"verdict={verdict}\n")
+                out.write(f"ratio={ratio}\n")
+                out.write(f"p-value={pval}\n")
+                out.write(f"wall-change-pct={wall_change_pct}\n")
+                out.write(f"rss-change-pct={rss_change_pct}\n")
+                out.write(f"peak-rss-a-kb={'' if rss_a is None else rss_a}\n")
+                out.write(f"peak-rss-b-kb={'' if rss_b is None else rss_b}\n")
+                out.write(f"outputs-identical={outputs_identical}\n")
+
         badge = data.get("badge", "")
         print(badge)
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as sm:
-            sm.write(f"### oa verify\n\n`{badge}`\n")
+        summary_md = f"### oa verify (`{verdict}`)\n\n`{badge}`\n"
+        if rss_a is not None and rss_b is not None:
+            rss_delta = f"{float(rss_change_pct):+.1f}%" if rss_change_pct else "n/a"
+            summary_md += f"\n- Peak RSS: {rss_a} KiB -> {rss_b} KiB ({rss_delta})\n"
+        gh_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if gh_summary:
+            with open(gh_summary, "a", encoding="utf-8") as sm:
+                sm.write(summary_md)
         PY
           exit "$STATUS"
         fi
 
-        EXTRA_ARGS=()
+        if [ "$OA_MODE" != "compare" ] && [ "$OA_MODE" != "git-compare" ]; then
+          echo "::error::Invalid mode '${OA_MODE}': expected 'compare', 'git-compare', or 'verify'."
+          exit 1
+        fi
+
+        EXTRA_ARGS=("${GUARDRAIL_ARGS[@]}")
         if [ "$OA_CHECK_OUTPUT" = "true" ]; then
           EXTRA_ARGS+=(--check-output)
+        fi
+        if [ -n "$OA_ENV_VARS" ]; then
+          while IFS= read -r env_line || [ -n "$env_line" ]; do
+            env_line="${env_line%$'\r'}"
+            if [ -n "$env_line" ]; then
+              EXTRA_ARGS+=(--env "$env_line")
+            fi
+          done <<< "$OA_ENV_VARS"
         fi
 
         if [ "$OA_MODE" = "git-compare" ]; then
@@ -210,6 +330,20 @@ runs:
           if [ -n "$OA_BUILD_CMD" ]; then
             EXTRA_ARGS+=(--build "$OA_BUILD_CMD")
           fi
+          if [ -n "$OA_COPY_FILES" ]; then
+            while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+              raw_line="${raw_line%$'\r'}"
+              IFS=',' read -r -a copy_items <<< "$raw_line"
+              for item in "${copy_items[@]}"; do
+                item="${item#"${item%%[![:space:]]*}"}"
+                item="${item%"${item##*[![:space:]]}"}"
+                if [ -n "$item" ]; then
+                  EXTRA_ARGS+=(--copy "$item")
+                fi
+              done
+            done <<< "$OA_COPY_FILES"
+          fi
+          set +e
           oa compare --git "$GIT_SPEC" --bench "$OA_BENCH_CMD" \
             --path "$OA_PATH" \
             --metric "$OA_METRIC" \
@@ -219,11 +353,14 @@ runs:
             --alpha "$OA_ALPHA" \
             "${EXTRA_ARGS[@]}" \
             --json > "$OUT_JSON"
+          STATUS=$?
+          set -e
         else
           if [ -z "$OA_CMD_A" ] || [ -z "$OA_CMD_B" ]; then
             echo "::error::compare mode requires both cmd-a and cmd-b inputs."
             exit 1
           fi
+          set +e
           oa compare "$OA_CMD_A" "$OA_CMD_B" \
             --path "$OA_PATH" \
             --metric "$OA_METRIC" \
@@ -233,36 +370,112 @@ runs:
             --alpha "$OA_ALPHA" \
             "${EXTRA_ARGS[@]}" \
             --json > "$OUT_JSON"
+          STATUS=$?
+          set -e
         fi
 
-        "$PY_BIN" - "$OUT_JSON" "$OA_FAIL_REGRESSION" <<'PY'
+        if [ "$STATUS" -ne 0 ]; then
+          echo "::error::oa compare exited with status ${STATUS}."
+          exit "$STATUS"
+        fi
+
+        "$PY_BIN" - "$OUT_JSON" "$OA_FAIL_REGRESSION" "$OA_MODE" "$OA_LABEL_A" "$OA_LABEL_B" "$OA_BASE_REF" "$OA_HEAD_REF" <<'PY'
         import json, os, sys
-        data = json.load(open(sys.argv[1]))
+
+        path = sys.argv[1]
         fail_reg = sys.argv[2].lower() == "true"
+        mode = sys.argv[3]
+        custom_label_a = sys.argv[4].strip()
+        custom_label_b = sys.argv[5].strip()
+        base_ref = sys.argv[6].strip()
+        head_ref = sys.argv[7].strip()
+
+        if not os.path.isfile(path) or os.path.getsize(path) == 0:
+            print("::error::oa compare did not produce JSON output.", file=sys.stderr)
+            sys.exit(1)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"::error::oa compare emitted invalid JSON: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if not isinstance(data, dict):
+            print("::error::oa compare JSON payload is not an object.", file=sys.stderr)
+            sys.exit(1)
+
+        def escape_cell(text):
+            return str(text).replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()
+
+        default_a = base_ref if (mode == "git-compare" and base_ref) else "Cmd A"
+        default_b = (head_ref or "working tree") if mode == "git-compare" else "Cmd B"
+        label_a = escape_cell(custom_label_a or default_a)
+        label_b = escape_cell(custom_label_b or default_b)
+
         verdict = str(data.get("verdict", "")).lower()
+        metric = str(data.get("metric", "wall")).lower()
         st = data.get("stats") or {}
+        sec = data.get("secondary_stats") or {}
         base = st.get("baseline") or {}
         cand = st.get("candidate") or {}
-        ratio = st.get("paired_ratio_median", 1.0)
-        ci_lo = st.get("ci95_low", 1.0)
-        ci_hi = st.get("ci95_high", 1.0)
-        pval = st.get("mann_whitney_p", 1.0)
-        unit = "KiB" if data.get("metric") == "rss" else "ms"
-        eq = "identical" if data.get("outputs_identical") else "differs"
+        ratio = float(st.get("paired_ratio_median", 1.0))
+        ci_lo = float(st.get("ci95_low", 1.0))
+        ci_hi = float(st.get("ci95_high", 1.0))
+        pval = float(st.get("mann_whitney_p", 1.0))
+        unit = "KiB" if metric == "rss" else "ms"
+        outputs_identical = bool(data.get("outputs_identical"))
+        eq = "identical" if outputs_identical else "differs"
         sha_a = (data.get("stdout_sha256_a") or "")[:16]
-        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-            out.write(f"verdict={verdict}\nratio={ratio:.4f}\np-value={pval:.6f}\n")
+
+        wall_st = sec if metric == "rss" else st
+        w_base = (wall_st.get("baseline") or {}).get("median_ms")
+        w_cand = (wall_st.get("candidate") or {}).get("median_ms")
+        wall_change_pct = ""
+        if isinstance(w_base, (int, float)) and isinstance(w_cand, (int, float)) and w_base > 0:
+            wall_change_pct = f"{((w_cand - w_base) / w_base) * 100.0:.2f}"
+
+        rss_a = data.get("peak_rss_a_kb")
+        rss_b = data.get("peak_rss_b_kb")
+        rss_change_pct = ""
+        if isinstance(rss_a, (int, float)) and isinstance(rss_b, (int, float)) and rss_a > 0:
+            rss_change_pct = f"{((rss_b - rss_a) / rss_a) * 100.0:.2f}"
+
+        gh_out = os.environ.get("GITHUB_OUTPUT")
+        if gh_out:
+            with open(gh_out, "a", encoding="utf-8") as out:
+                out.write(f"verdict={verdict}\n")
+                out.write(f"ratio={ratio:.4f}\n")
+                out.write(f"p-value={pval:.6f}\n")
+                out.write(f"wall-change-pct={wall_change_pct}\n")
+                out.write(f"rss-change-pct={rss_change_pct}\n")
+                out.write(f"peak-rss-a-kb={'' if rss_a is None else rss_a}\n")
+                out.write(f"peak-rss-b-kb={'' if rss_b is None else rss_b}\n")
+                out.write(f"outputs-identical={'true' if outputs_identical else 'false'}\n")
+
+        rows = [
+            f"| Median ({unit}) | {float(base.get('median_ms', 0.0)):.2f} | {float(cand.get('median_ms', 0.0)):.2f} | **{ratio:.2f}x** |",
+            f"| 95% CI / p-value | n={base.get('count', 0)} pairs | [{ci_lo:.2f}x, {ci_hi:.2f}x] | `p = {pval:.4f}` |",
+        ]
+        if rss_a is not None and rss_b is not None:
+            rss_res = f"{float(rss_change_pct):+.1f}%" if rss_change_pct else "n/a"
+            rows.append(f"| Peak RSS (KiB) | {rss_a} | {rss_b} | {rss_res} |")
+        rows.append(f"| Output SHA-256 | `{sha_a}` | {eq} | |")
+
         md = (
             f"### oa compare (`{verdict}`)\n\n"
-            f"| Metric | Cmd A | Cmd B | Result |\n"
+            f"| Metric | {label_a} | {label_b} | Result |\n"
             f"| --- | ---: | ---: | ---: |\n"
-            f"| Median ({unit}) | {base.get('median_ms', 0):.2f} | {cand.get('median_ms', 0):.2f} | **{ratio:.2f}x** |\n"
-            f"| 95% CI / p-value | n={base.get('count', 0)} pairs | [{ci_lo:.2f}x, {ci_hi:.2f}x] | `p = {pval:.4f}` |\n"
-            f"| Output SHA-256 | `{sha_a}` | {eq} | |\n"
+            + "\n".join(rows)
+            + "\n"
         )
+        reason = data.get("reason")
+        if reason:
+            md += f"\n> {escape_cell(reason)}\n"
+
         print(md)
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as sm:
-            sm.write(md + "\n")
+        gh_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if gh_summary:
+            with open(gh_summary, "a", encoding="utf-8") as sm:
+                sm.write(md + "\n")
         if fail_reg and verdict == "slower":
             print("::error::oa compare detected a statistically significant regression.", file=sys.stderr)
             sys.exit(2)

@@ -173,7 +173,9 @@ fn mcp_ndjson_roundtrip_and_tools() {
             "oa_verify",
             "oa_diff",
             "oa_discover",
-            "oa_benchgen"
+            "oa_benchgen",
+            "oa_doctor",
+            "oa_clean",
         ]
     );
 
@@ -435,7 +437,79 @@ fn mcp_ndjson_roundtrip_and_tools() {
     assert_eq!(cmp_json["outputs_identical"], true);
     assert!(cmp_json["stats"]["paired_ratio_median"].is_number());
 
-    // 9. Unknown tool returns isError: true
+    // 9. Call oa_doctor via MCP
+    let doctor_tool = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 140,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_doctor",
+                "arguments": {}
+            }
+        }),
+    );
+    assert_eq!(doctor_tool["result"]["isError"], false);
+    let doc_json: Value = serde_json::from_str(
+        doctor_tool["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(doc_json["version"], env!("CARGO_PKG_VERSION"));
+    let doc_checks = doc_json["checks"].as_array().unwrap();
+    assert!(doc_checks
+        .iter()
+        .any(|c| c["name"] == "rust:cargo" && c["available"] == true));
+
+    // 10. Call oa_clean without confirm=true (must fail safely and keep .oa/)
+    let clean_unconfirmed = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 141,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_clean",
+                "arguments": { "path": dir.to_string_lossy() }
+            }
+        }),
+    );
+    assert_eq!(clean_unconfirmed["result"]["isError"], true);
+    assert!(clean_unconfirmed["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("confirm=true"));
+    assert!(dir.join(".oa").exists());
+
+    // 11. Call oa_clean with confirm=true and delete_refs=true
+    let clean_ok = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 142,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_clean",
+                "arguments": {
+                    "path": dir.to_string_lossy(),
+                    "confirm": true,
+                    "delete_refs": true
+                }
+            }
+        }),
+    );
+    assert_eq!(clean_ok["result"]["isError"], false);
+    let clean_json: Value =
+        serde_json::from_str(clean_ok["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(clean_json["removed_oa_dir"], true);
+    assert!(!dir.join(".oa").exists());
+
+    // 12. Unknown tool returns isError: true
     let unknown_tool = send_recv(
         &mut stdin,
         &mut reader,
@@ -567,6 +641,8 @@ fn cli_mcp_help_and_strict_format_validation() {
         "oa_diff",
         "oa_discover",
         "oa_benchgen",
+        "oa_doctor",
+        "oa_clean",
     ] {
         assert!(
             help_stdout.contains(tool),

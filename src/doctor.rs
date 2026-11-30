@@ -146,6 +146,14 @@ pub fn run_doctor() -> DoctorReport {
         detail: go.unwrap_or_else(|| "go not found on PATH".to_string()),
     });
 
+    // Rust / Cargo toolchain
+    let cargo = first_version_line("cargo", &["--version"]);
+    checks.push(CheckItem {
+        name: "rust:cargo".to_string(),
+        available: cargo.is_some(),
+        detail: cargo.unwrap_or_else(|| "cargo not found on PATH".to_string()),
+    });
+
     // OS native profiler
     #[cfg(target_os = "linux")]
     {
@@ -192,6 +200,22 @@ pub fn run_doctor() -> DoctorReport {
                     "{c} available (--heap-track enabled; install binutils addr2line for file:line)"
                 ),
                 (None, _) => "no C compiler (cc/gcc/clang) found for --heap-track".to_string(),
+            },
+        });
+
+        let pahole_ver = first_version_line("pahole", &["--version"]);
+        let has_pahole = pahole_ver.is_some() || command_exists("pahole");
+        checks.push(CheckItem {
+            name: "linux:pahole".to_string(),
+            available: has_pahole,
+            detail: match pahole_ver {
+                Some(v) => format!("{v} (struct-padding DWARF layout inspection enabled)"),
+                None if has_pahole => {
+                    "pahole found on PATH (struct-padding DWARF layout inspection enabled)"
+                        .to_string()
+                }
+                None => "pahole not found (optional: install dwarves for struct-padding analysis)"
+                    .to_string(),
             },
         });
     }
@@ -480,5 +504,75 @@ command = \"/usr/bin/other\"
                 item.detail
             );
         }
+    }
+
+    #[test]
+    fn run_doctor_populates_expected_checks_and_valid_json_schema() {
+        let rep = run_doctor();
+        let val = serde_json::to_value(&rep).expect("serialize doctor report");
+
+        assert_eq!(val["version"], env!("CARGO_PKG_VERSION"));
+        assert!(val["host"]["os"].is_string());
+        assert!(val["host"]["arch"].is_string());
+        assert!(val["host"]["cpu_model"].is_string());
+        assert!(val["host"]["logical_cpus"].as_u64().unwrap_or(0) >= 1);
+
+        let checks = val["checks"].as_array().expect("checks array");
+        let mut names = std::collections::BTreeSet::new();
+        for c in checks {
+            let name = c["name"].as_str().expect("check name string");
+            assert!(!name.is_empty());
+            assert!(c["available"].is_boolean());
+            assert!(!c["detail"].as_str().unwrap_or("").is_empty());
+            assert!(
+                names.insert(name.to_string()),
+                "duplicate doctor check name '{name}'"
+            );
+        }
+
+        for required in [
+            "git",
+            "python:cProfile+tracemalloc",
+            "node:v8-cpu-prof",
+            "go:pprof",
+            "rust:cargo",
+            "metric:rss",
+        ] {
+            assert!(
+                names.contains(required),
+                "missing check '{required}' in doctor checks: {names:?}"
+            );
+        }
+
+        let cargo_check = rep
+            .checks
+            .iter()
+            .find(|c| c.name == "rust:cargo")
+            .expect("rust:cargo check present");
+        assert!(
+            cargo_check.available,
+            "cargo should be available during test"
+        );
+        assert!(
+            cargo_check.detail.starts_with("cargo "),
+            "unexpected rust:cargo detail: {}",
+            cargo_check.detail
+        );
+
+        #[cfg(target_os = "linux")]
+        for linux_check in [
+            "linux:perf",
+            "cpu-pinning",
+            "linux:heaptrack",
+            "linux:pahole",
+        ] {
+            assert!(
+                names.contains(linux_check),
+                "missing Linux check '{linux_check}' in {names:?}"
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        assert!(names.contains("macos:sample"));
     }
 }
