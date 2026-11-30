@@ -71,21 +71,99 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
+fn sanitize_non_negative(v: f64) -> f64 {
+    if v.is_finite() && v >= 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_ratio(v: f64) -> f64 {
+    if v.is_finite() && v > 0.0 {
+        v
+    } else {
+        1.0
+    }
+}
+
+fn sanitize_signed(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_prob(v: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+fn bar_width(val: f64, max_val: f64, bar_max_w: f64, min_w: f64) -> usize {
+    let v = sanitize_non_negative(val);
+    let m = sanitize_non_negative(max_val);
+    let frac = if m > 0.0 {
+        (v / m).clamp(0.03, 1.0)
+    } else {
+        0.03
+    };
+    (bar_max_w * frac).round().clamp(min_w, bar_max_w) as usize
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GainTrend {
+    Improvement,
+    Neutral,
+    Regression,
+}
+
+fn classify_gain(gain: f64) -> GainTrend {
+    let g = sanitize_ratio(gain);
+    if g < 0.995 {
+        GainTrend::Regression
+    } else if g > 1.005 {
+        GainTrend::Improvement
+    } else {
+        GainTrend::Neutral
+    }
+}
+
+fn gain_badge_phrase(gain: f64, metric: MetricTarget) -> &'static str {
+    match (classify_gain(gain), metric) {
+        (GainTrend::Improvement, MetricTarget::Rss) => "less RAM",
+        (GainTrend::Improvement, MetricTarget::Wall | MetricTarget::Pareto) => "faster",
+        (GainTrend::Regression, MetricTarget::Rss) => "more RAM",
+        (GainTrend::Regression, MetricTarget::Wall | MetricTarget::Pareto) => "slower",
+        (GainTrend::Neutral, _) => "no change",
+    }
+}
+
 fn format_metric_value(val: f64, metric: MetricTarget) -> String {
+    let v = sanitize_non_negative(val);
     match metric {
-        MetricTarget::Wall | MetricTarget::Pareto => format!("{val:.2} ms"),
+        MetricTarget::Wall | MetricTarget::Pareto => format!("{v:.2} ms"),
         MetricTarget::Rss => {
-            if val >= 1024.0 {
-                format!("{:.1} MiB", val / 1024.0)
+            if v >= 1024.0 {
+                format!("{:.1} MiB", v / 1024.0)
             } else {
-                format!("{val:.0} KiB")
+                format!("{v:.0} KiB")
             }
         }
     }
 }
 
-/// Renders a self-contained dark or light SVG chart of an `oa` optimization session.
-pub fn render_session_svg(data: &SvgChartData, theme: SvgTheme) -> String {
+struct BarChartChrome {
+    aria_label: String,
+    baseline_subtitle: String,
+    footer_left: String,
+    footer_right: String,
+}
+
+fn render_bar_chart_svg(data: &SvgChartData, chrome: &BarChartChrome, theme: SvgTheme) -> String {
     let (
         bg,
         border,
@@ -95,9 +173,10 @@ pub fn render_session_svg(data: &SvgChartData, theme: SvgTheme) -> String {
         text_muted,
         track_bg,
         bar_base,
-        bar_accent,
+        bar_good,
+        bar_neutral,
+        bar_regress,
         pill_bg,
-        pill_text,
     ) = match theme {
         SvgTheme::Dark => (
             "#0d1117",
@@ -113,12 +192,9 @@ pub fn render_session_svg(data: &SvgChartData, theme: SvgTheme) -> String {
             } else {
                 "#3fb950"
             },
+            "#8b949e",
+            "#f85149",
             "#161b22",
-            if data.metric == MetricTarget::Rss {
-                "#58a6ff"
-            } else {
-                "#3fb950"
-            },
         ),
         SvgTheme::Light => (
             "#ffffff",
@@ -134,13 +210,18 @@ pub fn render_session_svg(data: &SvgChartData, theme: SvgTheme) -> String {
             } else {
                 "#1a7f37"
             },
+            "#57606a",
+            "#cf222e",
             "#f6f8fa",
-            if data.metric == MetricTarget::Rss {
-                "#0969da"
-            } else {
-                "#1a7f37"
-            },
         ),
+    };
+
+    let cumulative_gain = sanitize_ratio(data.cumulative_gain);
+    let overall_trend = classify_gain(cumulative_gain);
+    let pill_text = match overall_trend {
+        GainTrend::Improvement => bar_good,
+        GainTrend::Neutral => bar_neutral,
+        GainTrend::Regression => bar_regress,
     };
 
     let width = 820usize;
@@ -152,8 +233,8 @@ pub fn render_session_svg(data: &SvgChartData, theme: SvgTheme) -> String {
     let mut rows: Vec<(String, String, f64, f64, bool, Option<f64>)> = Vec::new();
     rows.push((
         "Baseline".to_string(),
-        "refs/oa/baseline".to_string(),
-        data.baseline_value,
+        truncate_chars(&chrome.baseline_subtitle, 32),
+        sanitize_non_negative(data.baseline_value),
         1.0,
         true,
         None,
@@ -163,8 +244,8 @@ pub fn render_session_svg(data: &SvgChartData, theme: SvgTheme) -> String {
         rows.push((
             "Best".to_string(),
             "refs/oa/best".to_string(),
-            data.best_value,
-            data.cumulative_gain,
+            sanitize_non_negative(data.best_value),
+            cumulative_gain,
             false,
             None,
         ));
@@ -174,15 +255,15 @@ pub fn render_session_svg(data: &SvgChartData, theme: SvgTheme) -> String {
             rows.push((
                 truncate_chars(&s.label, 28),
                 truncate_chars(&s.subtitle, 32),
-                s.value,
-                s.gain,
+                sanitize_non_negative(s.value),
+                sanitize_ratio(s.gain),
                 false,
-                s.p_value,
+                s.p_value.map(sanitize_prob),
             ));
         }
     }
 
-    let max_val = rows.iter().map(|r| r.2).fold(0.0f64, f64::max).max(1e-6);
+    let max_val = rows.iter().map(|r| r.2).fold(0.0f64, f64::max);
 
     let header_h = 74usize;
     let footer_h = 50usize;
@@ -196,38 +277,15 @@ pub fn render_session_svg(data: &SvgChartData, theme: SvgTheme) -> String {
 
     let headline = format!("{} ({metric_label})", truncate_chars(&data.repo_name, 36));
     let badge_text = format!(
-        "{:.2}x {} | SHA-256 {}",
-        data.cumulative_gain,
-        if data.metric == MetricTarget::Rss {
-            "less RAM"
-        } else {
-            "faster"
-        },
+        "{cumulative_gain:.2}x {} | SHA-256 {}",
+        gain_badge_phrase(cumulative_gain, data.metric),
         truncate_chars(&data.sha256_prefix, 12)
-    );
-
-    let rss_note = match (data.rss_before_kb, data.rss_after_kb) {
-        (Some(b), Some(a)) if b > 0 => {
-            let pct = ((a as f64 - b as f64) / b as f64) * 100.0;
-            format!(
-                " | Peak RSS {:.1} -> {:.1} MiB ({:+.1}%)",
-                b as f64 / 1024.0,
-                a as f64 / 1024.0,
-                pct
-            )
-        }
-        _ => String::new(),
-    };
-
-    let footer_left = format!(
-        "{} locked files | {} kept, {} reverted{rss_note}",
-        data.locked_files, data.kept_count, data.reverted_count
     );
 
     let mut svg = String::with_capacity(4096);
     svg.push_str(&format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" role=\"img\" aria-label=\"{}\">\n",
-        xml_escape(&format!("oa optimization report for {}", data.repo_name))
+        xml_escape(&chrome.aria_label)
     ));
     svg.push_str("  <style>\n");
     svg.push_str(&format!(
@@ -246,7 +304,13 @@ pub fn render_session_svg(data: &SvgChartData, theme: SvgTheme) -> String {
         "    .val {{ font: 600 12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {text_primary}; }}\n"
     ));
     svg.push_str(&format!(
-        "    .gain {{ font: 700 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {bar_accent}; }}\n"
+        "    .gain {{ font: 700 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {bar_good}; }}\n"
+    ));
+    svg.push_str(&format!(
+        "    .neutral {{ font: 700 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {bar_neutral}; }}\n"
+    ));
+    svg.push_str(&format!(
+        "    .regress {{ font: 700 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {bar_regress}; }}\n"
     ));
     svg.push_str(&format!(
         "    .pill {{ font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {pill_text}; }}\n"
@@ -269,11 +333,16 @@ pub fn render_session_svg(data: &SvgChartData, theme: SvgTheme) -> String {
         "  <text x=\"24\" y=\"50\" class=\"sub\">Balanced interleaved A/B pairs | shorter bar is better</text>\n",
     );
 
-    // Verified pill on top right
-    let pill_w = (badge_text.chars().count() * 7 + 22).clamp(180, 310);
+    // Status pill on top right
+    let pill_w = (badge_text.chars().count() * 7 + 22).clamp(180, 320);
     let pill_x = width - 24 - pill_w;
+    let pill_stroke = if overall_trend == GainTrend::Regression {
+        bar_regress
+    } else {
+        border
+    };
     svg.push_str(&format!(
-        "  <rect x=\"{pill_x}\" y=\"18\" width=\"{pill_w}\" height=\"26\" rx=\"13\" fill=\"{pill_bg}\" stroke=\"{border}\" stroke-width=\"1\"/>\n"
+        "  <rect x=\"{pill_x}\" y=\"18\" width=\"{pill_w}\" height=\"26\" rx=\"13\" fill=\"{pill_bg}\" stroke=\"{pill_stroke}\" stroke-width=\"1\"/>\n"
     ));
     svg.push_str(&format!(
         "  <text x=\"{}\" y=\"35\" text-anchor=\"middle\" class=\"pill\">{}</text>\n",
@@ -292,9 +361,16 @@ pub fn render_session_svg(data: &SvgChartData, theme: SvgTheme) -> String {
     // Rows
     for (idx, (label, subtitle, val, gain, is_baseline, p_val)) in rows.iter().enumerate() {
         let y = header_h + idx * row_h;
-        let frac = (val / max_val).clamp(0.03, 1.0);
-        let fill_w = (bar_max_w * frac).round().max(8.0) as usize;
-        let fill_color = if *is_baseline { bar_base } else { bar_accent };
+        let fill_w = bar_width(*val, max_val, bar_max_w, 8.0);
+        let (fill_color, gain_class) = if *is_baseline {
+            (bar_base, "meta")
+        } else {
+            match classify_gain(*gain) {
+                GainTrend::Improvement => (bar_good, "gain"),
+                GainTrend::Neutral => (bar_neutral, "neutral"),
+                GainTrend::Regression => (bar_regress, "regress"),
+            }
+        };
 
         svg.push_str(&format!(
             "  <text x=\"24\" y=\"{}\" class=\"label\">{}</text>\n",
@@ -332,9 +408,8 @@ pub fn render_session_svg(data: &SvgChartData, theme: SvgTheme) -> String {
         };
 
         svg.push_str(&format!(
-            "  <text x=\"656\" y=\"{}\" text-anchor=\"end\" class=\"{}\">{}</text>\n",
+            "  <text x=\"656\" y=\"{}\" text-anchor=\"end\" class=\"{gain_class}\">{}</text>\n",
             y + 24,
-            if *is_baseline { "meta" } else { "gain" },
             xml_escape(&gain_str)
         ));
         svg.push_str(&format!(
@@ -360,16 +435,43 @@ pub fn render_session_svg(data: &SvgChartData, theme: SvgTheme) -> String {
     svg.push_str(&format!(
         "  <text x=\"24\" y=\"{}\" class=\"meta\">{}</text>\n",
         footer_y + 24,
-        xml_escape(&footer_left)
+        xml_escape(&chrome.footer_left)
     ));
     svg.push_str(&format!(
-        "  <text x=\"{}\" y=\"{}\" text-anchor=\"end\" class=\"meta\">generated by oa report --format svg</text>\n",
+        "  <text x=\"{}\" y=\"{}\" text-anchor=\"end\" class=\"meta\">{}</text>\n",
         width - 24,
-        footer_y + 24
+        footer_y + 24,
+        xml_escape(&chrome.footer_right)
     ));
 
     svg.push_str("</svg>\n");
     svg
+}
+
+/// Renders a self-contained dark or light SVG chart of an `oa` optimization session.
+pub fn render_session_svg(data: &SvgChartData, theme: SvgTheme) -> String {
+    let rss_note = match (data.rss_before_kb, data.rss_after_kb) {
+        (Some(b), Some(a)) if b > 0 => {
+            let pct = sanitize_signed(((a as f64 - b as f64) / b as f64) * 100.0);
+            format!(
+                " | Peak RSS {:.1} -> {:.1} MiB ({:+.1}%)",
+                b as f64 / 1024.0,
+                a as f64 / 1024.0,
+                pct
+            )
+        }
+        _ => String::new(),
+    };
+    let chrome = BarChartChrome {
+        aria_label: format!("oa optimization report for {}", data.repo_name),
+        baseline_subtitle: "refs/oa/baseline".to_string(),
+        footer_left: format!(
+            "{} locked files | {} kept, {} reverted{rss_note}",
+            data.locked_files, data.kept_count, data.reverted_count
+        ),
+        footer_right: "generated by oa report --format svg".to_string(),
+    };
+    render_bar_chart_svg(data, &chrome, theme)
 }
 
 /// Renders a dual-axis Wall Time + Peak RSS SVG card when both metrics are available.
@@ -408,27 +510,40 @@ fn render_pareto_compare_svg(
     let bar_x = 228usize;
     let bar_max_w = 356.0f64;
 
-    let wall_a = res.stats.baseline.median_ms.max(1e-6);
-    let wall_b = res.stats.candidate.median_ms.max(1e-6);
+    let wall_a = sanitize_non_negative(res.stats.baseline.median_ms);
+    let wall_b = sanitize_non_negative(res.stats.candidate.median_ms);
     let wall_max = wall_a.max(wall_b);
-    let wall_ratio = res.stats.paired_ratio_median;
-    let wall_fill = if wall_b <= wall_a {
-        wall_good
-    } else {
+    let wall_ratio = sanitize_ratio(res.stats.paired_ratio_median);
+    let wall_trend = classify_gain(wall_ratio);
+    let wall_regressed = wall_trend == GainTrend::Regression || wall_b > wall_a;
+    let wall_fill = if wall_regressed {
         bad_color
+    } else if wall_trend == GainTrend::Neutral && (wall_b - wall_a).abs() < 1e-9 {
+        text_secondary
+    } else {
+        wall_good
     };
 
     let rss_a_mib = (rss_a_kb as f64) / 1024.0;
     let rss_b_mib = (rss_b_kb as f64) / 1024.0;
-    let rss_max = rss_a_mib.max(rss_b_mib).max(1e-6);
-    let rss_pct = ((rss_b_kb as f64 - rss_a_kb as f64) / rss_a_kb.max(1) as f64) * 100.0;
+    let rss_max = rss_a_mib.max(rss_b_mib);
+    let rss_pct = if rss_a_kb > 0 {
+        sanitize_signed(((rss_b_kb as f64 - rss_a_kb as f64) / rss_a_kb as f64) * 100.0)
+    } else {
+        0.0
+    };
+    let rss_regressed = (rss_b_kb as f64) > (rss_a_kb as f64) * 1.05;
     let rss_fill = if rss_b_kb <= rss_a_kb {
         rss_good
-    } else if (rss_b_kb as f64) > (rss_a_kb as f64) * 1.05 {
+    } else if rss_regressed {
         bad_color
     } else {
         bar_base
     };
+
+    let ci_low = sanitize_non_negative(res.stats.ci95_low);
+    let ci_high = sanitize_non_negative(res.stats.ci95_high);
+    let p_val = sanitize_prob(res.stats.mann_whitney_p);
 
     let title = res
         .bench_cmd
@@ -436,14 +551,21 @@ fn render_pareto_compare_svg(
         .map(|b| format!("oa compare: {}", truncate_chars(b, 40)))
         .unwrap_or_else(|| "oa compare (wall + Peak RSS)".to_string());
 
-    let pill_text = format!("{wall_ratio:.2}x wall | {rss_pct:+.1}% RSS");
-    let pill_color = if wall_b <= wall_a && rss_b_kb <= rss_a_kb {
-        wall_good
-    } else if wall_b > wall_a || (rss_b_kb as f64) > (rss_a_kb as f64) * 1.05 {
+    let wall_pill_word = match wall_trend {
+        GainTrend::Regression => "slower",
+        GainTrend::Improvement => "wall",
+        GainTrend::Neutral => "wall",
+    };
+    let pill_text = format!("{wall_ratio:.2}x {wall_pill_word} | {rss_pct:+.1}% RSS");
+    let any_regression = wall_regressed || rss_regressed;
+    let pill_color = if any_regression {
         bad_color
+    } else if wall_b <= wall_a && rss_b_kb <= rss_a_kb {
+        wall_good
     } else {
         rss_good
     };
+    let pill_stroke = if any_regression { bad_color } else { border };
 
     let sha_label = if res.outputs_identical {
         format!(
@@ -457,13 +579,20 @@ fn render_pareto_compare_svg(
     let label_a = truncate_chars(&res.cmd_a, 24);
     let label_b = truncate_chars(&res.cmd_b, 24);
 
-    let wall_a_w = (bar_max_w * (wall_a / wall_max)).round().max(8.0) as usize;
-    let wall_b_w = (bar_max_w * (wall_b / wall_max)).round().max(8.0) as usize;
-    let rss_a_w = (bar_max_w * (rss_a_mib / rss_max)).round().max(8.0) as usize;
-    let rss_b_w = (bar_max_w * (rss_b_mib / rss_max)).round().max(8.0) as usize;
+    let wall_a_w = bar_width(wall_a, wall_max, bar_max_w, 8.0);
+    let wall_b_w = bar_width(wall_b, wall_max, bar_max_w, 8.0);
+    let rss_a_w = bar_width(rss_a_mib, rss_max, bar_max_w, 8.0);
+    let rss_b_w = bar_width(rss_b_mib, rss_max, bar_max_w, 8.0);
 
-    let pill_w = (pill_text.chars().count() * 7 + 26).clamp(180, 320);
+    let pill_w = (pill_text.chars().count() * 7 + 26).clamp(180, 340);
     let pill_x = width - 24 - pill_w;
+
+    let subtitle = format!(
+        "Balanced interleaved A/B (n={}, 95% CI [{ci_low:.2}x, {ci_high:.2}x], Mann-Whitney p={p_val:.4})",
+        res.stats.baseline.count
+    );
+    let footer_left = format!("Verdict: {:?} | {sha_label}", res.verdict);
+    let footer_right = "generated by oa compare --svg";
 
     let mut svg = String::with_capacity(4096);
     svg.push_str(&format!(
@@ -504,11 +633,11 @@ fn render_pareto_compare_svg(
         xml_escape(&title)
     ));
     svg.push_str(&format!(
-        "  <text x=\"24\" y=\"50\" class=\"sub\">Balanced interleaved A/B (n={}, 95% CI [{:.2}x, {:.2}x], Mann-Whitney p={:.4})</text>\n",
-        res.stats.baseline.count, res.stats.ci95_low, res.stats.ci95_high, res.stats.mann_whitney_p
+        "  <text x=\"24\" y=\"50\" class=\"sub\">{}</text>\n",
+        xml_escape(&subtitle)
     ));
     svg.push_str(&format!(
-        "  <rect x=\"{pill_x}\" y=\"18\" width=\"{pill_w}\" height=\"26\" rx=\"13\" fill=\"{pill_bg}\" stroke=\"{border}\" stroke-width=\"1\"/>\n"
+        "  <rect x=\"{pill_x}\" y=\"18\" width=\"{pill_w}\" height=\"26\" rx=\"13\" fill=\"{pill_bg}\" stroke=\"{pill_stroke}\" stroke-width=\"1\"/>\n"
     ));
     svg.push_str(&format!(
         "  <text x=\"{}\" y=\"35\" text-anchor=\"middle\" class=\"pill\">{}</text>\n",
@@ -607,13 +736,13 @@ fn render_pareto_compare_svg(
         width - 24
     ));
     svg.push_str(&format!(
-        "  <text x=\"24\" y=\"296\" class=\"meta\">Verdict: {:?} | {}</text>\n",
-        res.verdict,
-        xml_escape(&sha_label)
+        "  <text x=\"24\" y=\"296\" class=\"meta\">{}</text>\n",
+        xml_escape(&footer_left)
     ));
     svg.push_str(&format!(
-        "  <text x=\"{}\" y=\"296\" text-anchor=\"end\" class=\"meta\">generated by oa compare --svg</text>\n",
-        width - 24
+        "  <text x=\"{}\" y=\"296\" text-anchor=\"end\" class=\"meta\">{}</text>\n",
+        width - 24,
+        xml_escape(footer_right)
     ));
     svg.push_str("</svg>\n");
     svg
@@ -634,12 +763,14 @@ pub fn render_compare_svg(res: &CompareResult, theme: SvgTheme) -> String {
         .map(|b| format!("oa compare: {}", truncate_chars(b, 44)))
         .unwrap_or_else(|| "oa compare".to_string());
     let sha_prefix = res.stdout_sha256_a.chars().take(12).collect::<String>();
+    let ci_low = sanitize_non_negative(res.stats.ci95_low);
+    let ci_high = sanitize_non_negative(res.stats.ci95_high);
     let data = SvgChartData {
-        repo_name: title,
+        repo_name: title.clone(),
         metric: res.metric,
-        baseline_value: res.stats.baseline.median_ms,
-        best_value: res.stats.candidate.median_ms,
-        cumulative_gain: res.stats.paired_ratio_median,
+        baseline_value: sanitize_non_negative(res.stats.baseline.median_ms),
+        best_value: sanitize_non_negative(res.stats.candidate.median_ms),
+        cumulative_gain: sanitize_ratio(res.stats.paired_ratio_median),
         rss_before_kb: res.peak_rss_a_kb,
         rss_after_kb: res.peak_rss_b_kb,
         sha256_prefix: if res.outputs_identical {
@@ -653,24 +784,36 @@ pub fn render_compare_svg(res: &CompareResult, theme: SvgTheme) -> String {
         steps: vec![SvgStep {
             label: truncate_chars(&res.cmd_b, 28),
             subtitle: format!(
-                "95% CI [{:.2}x, {:.2}x] | n={}",
-                res.stats.ci95_low, res.stats.ci95_high, res.stats.baseline.count
+                "95% CI [{ci_low:.2}x, {ci_high:.2}x] | n={}",
+                res.stats.baseline.count
             ),
-            value: res.stats.candidate.median_ms,
-            gain: res.stats.paired_ratio_median,
-            p_value: Some(res.stats.mann_whitney_p),
+            value: sanitize_non_negative(res.stats.candidate.median_ms),
+            gain: sanitize_ratio(res.stats.paired_ratio_median),
+            p_value: Some(sanitize_prob(res.stats.mann_whitney_p)),
         }],
     };
-    let rendered = render_session_svg(&data, theme);
-    rendered
-        .replace(
-            "refs/oa/baseline",
-            &xml_escape(&truncate_chars(&res.cmd_a, 32)),
-        )
-        .replace(
-            "generated by oa report --format svg",
-            "generated by oa compare --svg",
-        )
+    let rss_note = match (res.peak_rss_a_kb, res.peak_rss_b_kb) {
+        (Some(b), Some(a)) if b > 0 => {
+            let pct = sanitize_signed(((a as f64 - b as f64) / b as f64) * 100.0);
+            format!(
+                " | Peak RSS {:.1} -> {:.1} MiB ({:+.1}%)",
+                b as f64 / 1024.0,
+                a as f64 / 1024.0,
+                pct
+            )
+        }
+        _ => String::new(),
+    };
+    let chrome = BarChartChrome {
+        aria_label: title,
+        baseline_subtitle: res.cmd_a.clone(),
+        footer_left: format!(
+            "Verdict: {:?} | n={} pairs | 95% CI [{ci_low:.2}x, {ci_high:.2}x]{rss_note}",
+            res.verdict, res.stats.baseline.count
+        ),
+        footer_right: "generated by oa compare --svg".to_string(),
+    };
+    render_bar_chart_svg(&data, &chrome, theme)
 }
 
 #[derive(Debug, Clone)]
@@ -728,9 +871,10 @@ fn render_diverging_diff_svg(
     let half_w = (track_w / 2) as f64 - 4.0;
     let max_abs = shown
         .iter()
-        .map(|r| r.delta.abs())
+        .map(|r| sanitize_signed(r.delta).abs())
         .fold(0.0f64, f64::max)
         .max(0.01);
+    let unit_esc = xml_escape(unit);
 
     let pill_color = if pill_good { good_color } else { bad_color };
     let pill_w = (pill_text.chars().count() * 7 + 26).clamp(160, 320);
@@ -785,11 +929,11 @@ fn render_diverging_diff_svg(
         width - 24
     ));
     svg.push_str(&format!(
-        "  <text x=\"{}\" y=\"76\" text-anchor=\"end\" class=\"meta\">saved (-{unit})</text>\n",
+        "  <text x=\"{}\" y=\"76\" text-anchor=\"end\" class=\"meta\">saved (-{unit_esc})</text>\n",
         zero_x - 8
     ));
     svg.push_str(&format!(
-        "  <text x=\"{}\" y=\"76\" class=\"meta\">added (+{unit})</text>\n",
+        "  <text x=\"{}\" y=\"76\" class=\"meta\">added (+{unit_esc})</text>\n",
         zero_x + 8
     ));
 
@@ -809,8 +953,13 @@ fn render_diverging_diff_svg(
             let y = body_top + idx * row_h;
             let bar_y = y + 9;
             let text_y = y + 20;
-            let w = ((r.delta.abs() / max_abs) * half_w).round().max(4.0) as usize;
-            let (bx, fill) = if r.delta <= 0.0 {
+            let delta = sanitize_signed(r.delta);
+            let before = sanitize_non_negative(r.before);
+            let after = sanitize_non_negative(r.after);
+            let w = ((delta.abs() / max_abs) * half_w)
+                .round()
+                .clamp(4.0, half_w) as usize;
+            let (bx, fill) = if delta <= 0.0 {
                 (zero_x.saturating_sub(w), good_color)
             } else {
                 (zero_x, bad_color)
@@ -826,15 +975,12 @@ fn render_diverging_diff_svg(
                 "  <rect x=\"{bx}\" y=\"{bar_y}\" width=\"{w}\" height=\"14\" rx=\"3\" fill=\"{fill}\"/>\n"
             ));
             svg.push_str(&format!(
-                "  <text x=\"{}\" y=\"{text_y}\" text-anchor=\"end\" style=\"font: 700 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {fill};\">{:+.1} {unit}</text>\n",
-                width - 24,
-                r.delta
+                "  <text x=\"{}\" y=\"{text_y}\" text-anchor=\"end\" style=\"font: 700 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {fill};\">{delta:+.1} {unit_esc}</text>\n",
+                width - 24
             ));
             svg.push_str(&format!(
-                "  <text x=\"24\" y=\"{}\" class=\"meta\">{:.1} -> {:.1} {unit}</text>\n",
-                y + 33,
-                r.before,
-                r.after
+                "  <text x=\"24\" y=\"{}\" class=\"meta\">{before:.1} -> {after:.1} {unit_esc}</text>\n",
+                y + 33
             ));
         }
     }
@@ -861,24 +1007,23 @@ fn render_diverging_diff_svg(
 
 /// Renders a dark or light diverging horizontal bar chart of peak-live heap deltas (`oa compare --heap-track --diff-svg`).
 pub fn render_heap_diff_svg(res: &CompareResult, hd: &HeapDiff, theme: SvgTheme) -> String {
+    let before_live = sanitize_non_negative(hd.before_peak_live_kb);
+    let after_live = sanitize_non_negative(hd.after_peak_live_kb);
+    let live_pct = sanitize_signed(hd.peak_live_delta_pct);
+    let before_churn = sanitize_non_negative(hd.before_total_alloc_kb);
+    let after_churn = sanitize_non_negative(hd.after_total_alloc_kb);
+    let churn_pct = sanitize_signed(hd.total_alloc_delta_pct);
+    let ratio = sanitize_ratio(res.stats.paired_ratio_median);
+
     let title = res
         .bench_cmd
         .as_deref()
         .map(|b| format!("Heap diff: {}", truncate_chars(b, 42)))
         .unwrap_or_else(|| "Peak-Live Heap Diff (--heap-track)".to_string());
     let subtitle = format!(
-        "Peak live: {:.1} -> {:.1} KiB ({:+.1}%) | Total churn: {:.1} -> {:.1} KiB ({:+.1}%)",
-        hd.before_peak_live_kb,
-        hd.after_peak_live_kb,
-        hd.peak_live_delta_pct,
-        hd.before_total_alloc_kb,
-        hd.after_total_alloc_kb,
-        hd.total_alloc_delta_pct,
+        "Peak live: {before_live:.1} -> {after_live:.1} KiB ({live_pct:+.1}%) | Total churn: {before_churn:.1} -> {after_churn:.1} KiB ({churn_pct:+.1}%)"
     );
-    let pill = format!(
-        "{:+.1}% peak live | {:+.1}% churn",
-        hd.peak_live_delta_pct, hd.total_alloc_delta_pct
-    );
+    let pill = format!("{live_pct:+.1}% peak live | {churn_pct:+.1}% churn");
     let rows: Vec<DivergingRow> = hd
         .sites
         .iter()
@@ -890,15 +1035,14 @@ pub fn render_heap_diff_svg(res: &CompareResult, hd: &HeapDiff, theme: SvgTheme)
         })
         .collect();
     let footer_left = format!(
-        "Wall {:.2}x | SHA-256 {}",
-        res.stats.paired_ratio_median,
+        "Wall {ratio:.2}x | SHA-256 {}",
         res.stdout_sha256_a.chars().take(12).collect::<String>()
     );
     render_diverging_diff_svg(
         &title,
         &subtitle,
         &pill,
-        hd.peak_live_delta_pct <= 0.0,
+        live_pct <= 0.0,
         "KiB",
         &rows,
         &footer_left,
@@ -909,17 +1053,18 @@ pub fn render_heap_diff_svg(res: &CompareResult, hd: &HeapDiff, theme: SvgTheme)
 
 /// Renders a dark or light diverging horizontal bar chart of CPU hotspot self-time deltas (`oa profile --diff-from ... --svg`).
 pub fn render_profile_diff_svg(diff: &ProfileDiff, title: &str, theme: SvgTheme) -> String {
+    let before_ms = sanitize_non_negative(diff.before_wall_ms);
+    let after_ms = sanitize_non_negative(diff.after_wall_ms);
+    let wall_pct = sanitize_signed(diff.wall_delta_pct);
+
     let subtitle = format!(
-        "Wall: {:.2} ms -> {:.2} ms ({:+.1}%){}",
-        diff.before_wall_ms,
-        diff.after_wall_ms,
-        diff.wall_delta_pct,
+        "Wall: {before_ms:.2} ms -> {after_ms:.2} ms ({wall_pct:+.1}%){}",
         diff.new_top_hotspot
             .as_deref()
             .map(|h| format!(" | Top now: {h}"))
             .unwrap_or_default()
     );
-    let pill = format!("{:+.1}% wall time", diff.wall_delta_pct);
+    let pill = format!("{wall_pct:+.1}% wall time");
     let rows: Vec<DivergingRow> = diff
         .changes
         .iter()
@@ -938,7 +1083,7 @@ pub fn render_profile_diff_svg(diff: &ProfileDiff, title: &str, theme: SvgTheme)
         title,
         &subtitle,
         &pill,
-        diff.wall_delta_pct <= 0.0,
+        wall_pct <= 0.0,
         "ms",
         &rows,
         "Green = CPU self-time removed | Red = CPU self-time added",
@@ -1049,5 +1194,337 @@ mod tests {
         assert!(svg.starts_with("<svg "));
         assert!(svg.contains("-14891.3 KiB"));
         assert!(svg.contains("#1a7f37"));
+    }
+
+    fn make_summary(median_ms: f64) -> SampleSummary {
+        SampleSummary {
+            count: 10,
+            median_ms,
+            mean_ms: median_ms,
+            min_ms: median_ms,
+            max_ms: median_ms,
+            p95_ms: median_ms,
+            iqr_ms: 0.0,
+            mad_ms: 0.0,
+            cv_pct: 0.0,
+        }
+    }
+
+    fn make_compare(
+        metric: MetricTarget,
+        verdict: BenchVerdict,
+        base_ms: f64,
+        cand_ms: f64,
+        ratio: f64,
+        rss_a: Option<u64>,
+        rss_b: Option<u64>,
+    ) -> CompareResult {
+        CompareResult {
+            cmd_a: "baseline_cmd".to_string(),
+            cmd_b: "candidate_cmd".to_string(),
+            bench_cmd: Some("bench_app".to_string()),
+            metric,
+            verdict,
+            reason: None,
+            stats: ComparisonStats {
+                baseline: make_summary(base_ms),
+                candidate: make_summary(cand_ms),
+                speedup_median: ratio,
+                paired_ratio_median: ratio,
+                ci95_low: ratio * 0.95,
+                ci95_high: ratio * 1.05,
+                mann_whitney_p: 0.001,
+                verdict,
+                reason: "ok".to_string(),
+            },
+            secondary_stats: None,
+            peak_rss_a_kb: rss_a,
+            peak_rss_b_kb: rss_b,
+            heap_diff: None,
+            stdout_sha256_a: "0123456789abcdef0123456789abcdef".to_string(),
+            stdout_sha256_b: "0123456789abcdef0123456789abcdef".to_string(),
+            outputs_identical: true,
+            pair_samples: vec![],
+            warnings: vec![],
+        }
+    }
+
+    #[test]
+    fn compare_svg_renders_clean_footer_immune_to_substring_collisions() {
+        let mut res = make_compare(
+            MetricTarget::Wall,
+            BenchVerdict::Faster,
+            100.0,
+            50.0,
+            2.0,
+            None,
+            None,
+        );
+        res.cmd_a = "cmd_a <refs/oa/baseline>".to_string();
+        res.cmd_b = "generated by oa report --format svg".to_string();
+        res.bench_cmd = Some("refs/oa/baseline & generated by oa report --format svg".to_string());
+
+        let svg = render_compare_svg(&res, SvgTheme::Dark);
+        assert!(svg.contains("generated by oa compare --svg"));
+        assert!(svg.contains("Verdict: Faster | n=10 pairs"));
+        assert!(!svg.contains("locked files"));
+        assert!(!svg.contains("reverted"));
+        // Dynamic command text containing the old sentinel strings must remain intact and escaped.
+        assert!(svg.contains("cmd_a &lt;refs/oa/baseline&gt;"));
+        assert!(svg.contains("generated by oa report --..."));
+        assert!(svg.contains("refs/oa/baseline &amp;"));
+    }
+
+    #[test]
+    fn styles_speedup_neutral_and_regression_distinctly_across_themes() {
+        // 1. Speedup (> 1.0) in dark & light themes.
+        let fast = make_compare(
+            MetricTarget::Wall,
+            BenchVerdict::Faster,
+            100.0,
+            50.0,
+            2.0,
+            None,
+            None,
+        );
+        let fast_dark = render_compare_svg(&fast, SvgTheme::Dark);
+        let fast_light = render_compare_svg(&fast, SvgTheme::Light);
+        assert!(fast_dark.contains("2.00x faster"));
+        assert!(fast_dark.contains("fill=\"#3fb950\""));
+        assert!(!fast_dark.contains("fill=\"#f85149\""));
+        assert!(fast_light.contains("2.00x faster"));
+        assert!(fast_light.contains("fill=\"#1a7f37\""));
+        assert!(!fast_light.contains("fill=\"#cf222e\""));
+
+        // 2. Wall regression (< 1.0) uses red regression badge and bar, never "faster".
+        let slow = make_compare(
+            MetricTarget::Wall,
+            BenchVerdict::Slower,
+            100.0,
+            150.0,
+            0.67,
+            None,
+            None,
+        );
+        let slow_dark = render_compare_svg(&slow, SvgTheme::Dark);
+        let slow_light = render_compare_svg(&slow, SvgTheme::Light);
+        assert!(slow_dark.contains("0.67x slower"));
+        assert!(!slow_dark.contains("faster"));
+        assert!(slow_dark.contains("fill=\"#f85149\""));
+        assert!(slow_dark.contains("class=\"regress\""));
+        assert!(slow_light.contains("0.67x slower"));
+        assert!(slow_light.contains("fill=\"#cf222e\""));
+        assert!(slow_light.contains("class=\"regress\""));
+
+        // 3. RSS regression (< 1.0) says "more RAM" with red regression color.
+        let rss_slow = make_compare(
+            MetricTarget::Rss,
+            BenchVerdict::Slower,
+            1024.0,
+            2048.0,
+            0.50,
+            Some(1024),
+            Some(2048),
+        );
+        let rss_svg = render_compare_svg(&rss_slow, SvgTheme::Dark);
+        assert!(rss_svg.contains("0.50x more RAM"));
+        assert!(!rss_svg.contains("less RAM"));
+        assert!(rss_svg.contains("fill=\"#f85149\""));
+
+        // 4. Neutral (1.00x) says "no change" with neutral color.
+        let neutral = make_compare(
+            MetricTarget::Wall,
+            BenchVerdict::Noise,
+            100.0,
+            100.0,
+            1.0,
+            None,
+            None,
+        );
+        let neutral_svg = render_compare_svg(&neutral, SvgTheme::Dark);
+        assert!(neutral_svg.contains("1.00x no change"));
+        assert!(neutral_svg.contains("class=\"neutral\""));
+        assert!(neutral_svg.contains("fill=\"#8b949e\""));
+
+        // 5. Dual-axis Pareto compare regression highlights red and marks slower.
+        let pareto_slow = make_compare(
+            MetricTarget::Pareto,
+            BenchVerdict::Slower,
+            100.0,
+            140.0,
+            0.71,
+            Some(10240),
+            Some(14336),
+        );
+        let pareto_svg = render_compare_svg(&pareto_slow, SvgTheme::Dark);
+        assert!(pareto_svg.contains("0.71x slower"));
+        assert!(pareto_svg.contains("fill=\"#f85149\""));
+        assert!(pareto_svg.contains("stroke=\"#f85149\""));
+    }
+
+    #[test]
+    fn guards_against_nan_inf_zero_and_negative_floats_across_all_svg_renderers() {
+        let assert_clean_svg = |name: &str, svg: &str| {
+            assert!(
+                svg.starts_with("<svg ") && svg.ends_with("</svg>\n"),
+                "{name}: invalid svg envelope"
+            );
+            assert!(
+                !svg.contains("NaN") && !svg.contains("nan"),
+                "{name}: found NaN in SVG:\n{svg}"
+            );
+            assert!(
+                !svg.contains("inf") && !svg.contains("Inf"),
+                "{name}: found inf in SVG:\n{svg}"
+            );
+        };
+
+        let session_data = SvgChartData {
+            repo_name: "demo".to_string(),
+            metric: MetricTarget::Wall,
+            baseline_value: f64::NAN,
+            best_value: f64::INFINITY,
+            cumulative_gain: f64::NEG_INFINITY,
+            rss_before_kb: Some(0),
+            rss_after_kb: Some(512),
+            sha256_prefix: "abcdef".to_string(),
+            locked_files: 1,
+            kept_count: 1,
+            reverted_count: 0,
+            steps: vec![
+                SvgStep {
+                    label: "neg".to_string(),
+                    subtitle: "s1".to_string(),
+                    value: -10.0,
+                    gain: -2.0,
+                    p_value: Some(f64::NAN),
+                },
+                SvgStep {
+                    label: "zero".to_string(),
+                    subtitle: "s2".to_string(),
+                    value: 0.0,
+                    gain: 0.0,
+                    p_value: Some(f64::INFINITY),
+                },
+            ],
+        };
+        assert_clean_svg(
+            "session_svg",
+            &render_session_svg(&session_data, SvgTheme::Dark),
+        );
+
+        let mut cmp_single = make_compare(
+            MetricTarget::Wall,
+            BenchVerdict::Noise,
+            f64::NAN,
+            -5.0,
+            f64::INFINITY,
+            None,
+            None,
+        );
+        cmp_single.stats.ci95_low = f64::NEG_INFINITY;
+        cmp_single.stats.ci95_high = f64::NAN;
+        cmp_single.stats.mann_whitney_p = f64::NAN;
+        assert_clean_svg(
+            "compare_single",
+            &render_compare_svg(&cmp_single, SvgTheme::Light),
+        );
+
+        let mut cmp_pareto = cmp_single.clone();
+        cmp_pareto.peak_rss_a_kb = Some(2048);
+        cmp_pareto.peak_rss_b_kb = Some(4096);
+        assert_clean_svg(
+            "compare_pareto",
+            &render_compare_svg(&cmp_pareto, SvgTheme::Dark),
+        );
+
+        let hd = HeapDiff {
+            before_peak_live_kb: f64::NAN,
+            after_peak_live_kb: f64::INFINITY,
+            peak_live_delta_pct: f64::NEG_INFINITY,
+            before_total_alloc_kb: -1.0,
+            after_total_alloc_kb: 0.0,
+            total_alloc_delta_pct: f64::NAN,
+            sites: vec![HeapSiteDelta {
+                site: "alloc_fn".to_string(),
+                before_kb: f64::NAN,
+                after_kb: -4.0,
+                delta_kb: f64::INFINITY,
+                delta_pct: f64::NAN,
+            }],
+        };
+        assert_clean_svg(
+            "heap_diff",
+            &render_heap_diff_svg(&cmp_single, &hd, SvgTheme::Dark),
+        );
+
+        let pd = ProfileDiff {
+            before_wall_ms: f64::NAN,
+            after_wall_ms: -2.0,
+            wall_delta_pct: f64::INFINITY,
+            new_top_hotspot: Some("hot".to_string()),
+            changes: vec![HotspotDelta {
+                function: "work".to_string(),
+                file: "src/lib.rs".to_string(),
+                before_self_ms: f64::INFINITY,
+                after_self_ms: f64::NAN,
+                delta_ms: f64::NEG_INFINITY,
+                delta_pct: f64::NAN,
+            }],
+        };
+        assert_clean_svg(
+            "profile_diff",
+            &render_profile_diff_svg(&pd, "CPU Diff", SvgTheme::Light),
+        );
+    }
+
+    #[test]
+    fn xml_escapes_all_special_chars_in_dark_and_light_themes() {
+        let xss = "<script>&\"'tag'</script>";
+        let data = SvgChartData {
+            repo_name: format!("repo {xss}"),
+            metric: MetricTarget::Wall,
+            baseline_value: 80.0,
+            best_value: 40.0,
+            cumulative_gain: 2.0,
+            rss_before_kb: None,
+            rss_after_kb: None,
+            sha256_prefix: "a<b&c\"d'e>f".to_string(),
+            locked_files: 2,
+            kept_count: 1,
+            reverted_count: 0,
+            steps: vec![SvgStep {
+                label: format!("opt {xss}"),
+                subtitle: format!("sub {xss}"),
+                value: 40.0,
+                gain: 2.0,
+                p_value: Some(0.001),
+            }],
+        };
+
+        for (theme, expected_bg) in [(SvgTheme::Dark, "#0d1117"), (SvgTheme::Light, "#ffffff")] {
+            let svg = render_session_svg(&data, theme);
+            assert!(svg.contains(expected_bg));
+            assert!(!svg.contains("<script>"));
+            assert!(svg.contains("&lt;script&gt;&amp;&quot;&apos;"));
+            assert!(svg.contains("a&lt;b&amp;c&quot;d&apos;e&gt;f"));
+        }
+
+        let mut cmp = make_compare(
+            MetricTarget::Pareto,
+            BenchVerdict::Faster,
+            100.0,
+            60.0,
+            1.67,
+            Some(8192),
+            Some(4096),
+        );
+        cmp.cmd_a = format!("a {xss}");
+        cmp.cmd_b = format!("b {xss}");
+        cmp.bench_cmd = Some(format!("run {xss}"));
+        let cmp_svg = render_compare_svg(&cmp, SvgTheme::Light);
+        assert!(cmp_svg.contains("#ffffff"));
+        assert!(!cmp_svg.contains("<script>"));
+        assert!(cmp_svg.contains("&lt;script&gt;&amp;&quot;&apos;"));
     }
 }
