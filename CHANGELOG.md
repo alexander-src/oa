@@ -2,6 +2,22 @@
 
 All notable changes to `oa` are documented in this file.
 
+## [0.14.0] - 2026-11-30
+
+### Side-by-side profile hotspot diffing (`oa profile-diff`) and host stability audit (`env_audit`)
+- Added `oa profile-diff <BASE> <CAND>` (`src/profile_diff.rs`) supporting both `oa profile` JSON reports (`ProfileResponse` and `ProfileReport`) and standard collapsed/folded stack files (`funcA;funcB 42`) with per-stack recursive frame deduplication, exact self and inclusive counts, percentage-point deltas (`+pp`/`-pp`), status classification (`regressed`, `improved`, `added`, `removed`, `unchanged`), `--top`, `--min-delta`, `--inclusive`, `--format text|json|md|html`, `--theme dark|light`, and `-o|--out`, backed by diverging SVG delta charts (`src/svg.rs`), offline zero-JS dark/light HTML diff tables with inline SVG delta bars (`src/html.rs`), and MCP tool #18 (`oa_profile_diff`) (#34).
+- Added cross-platform host environment stability auditing (`src/env_audit.rs`) checking Linux CPU scaling governors (`powersave`/`schedutil`/mixed), Intel `no_turbo` and `cpufreq/boost` state, 1-minute `/proc/loadavg` vs logical CPUs (>70%), `/proc/meminfo` available memory headroom (<512 MiB or <10%), and CI/container/hypervisor/DMI virtualization markers; surfaced findings in `oa doctor` (text and `--json`) and attached backward-compatible `#[serde(default)]` `env_warnings` to `CompareResult`, `CompareMatrixResult`, and `BenchmarkSnapshot` (#34).
+- Fixed Windows backslash path handling in `src/profiler.rs` (`split_shell_words` and `contains_unquoted_shell_operator`) so unquoted `\` stays a literal path separator on Windows and quoted/UNC paths follow Win32 `CommandLineToArgvW` escaping rules, and added a 1,500-case deterministic fuzz suite covering malformed folded stacks, profile JSONs, and environment audit inputs (#34).
+
+### Declarative multi-benchmark suite (`oa suite`) and `oa.toml` performance budgets
+- Added a zero-dependency strict TOML subset parser and declarative suite runner (`src/suite.rs`, `oa suite [CONFIG]`) supporting `[defaults]`, `[defaults.env]`, repeatable `[[bench]]`, `[bench.env]`, inline `env = { ... }` tables, multiline `tags` arrays, baseline commands or `baseline_snapshot` files, absolute `max_wall_ms` and `max_rss_kib` budgets, duplicate/unknown key checks, and 1-based line-numbered error diagnostics (#35).
+- Added `--filter <NAME_OR_GLOB>`, `--tag <TAG>`, `--dry-run`, `--fail-fast`, `--save-snapshots <DIR>` (saving per-benchmark candidate `<DIR>/<name>.json` snapshots for `oa trend`), `--format text|json|md|html|sarif`, `--theme dark|light`, `-o|--out`, diverging suite SVG charts, offline HTML dashboards, SARIF 2.1.0 export with rule `OA005` (`BudgetExceeded`), MCP tool #19 (`oa_suite`), exit code 2 on any gate failure, and a 1,600-case malformed `oa.toml` and adversarial render fuzz suite (#35).
+
+### PowerShell completions, starter `oa.toml` generator, and `action.yml` suite mode
+- Added native PowerShell completions (`oa completions powershell` and `pwsh` alias) generating a `Register-ArgumentCompleter -Native -CommandName oa` script across all subcommands, flags, and context-aware enum values, synced across Bash/Zsh/Fish completions, CLI help, and `oa man` (#36).
+- Added `oa suite --init [PATH] [--force]` to write a documented starter `oa.toml` that immediately passes `oa suite --dry-run` (refusing to clobber existing files unless `--force` is passed), plus sidecar `--html <FILE>` and `--sarif <FILE>` flags on `oa suite` so CI runs execute benchmarks once while emitting JSON, HTML, and SARIF 2.1.0 together (#36).
+- Extended the SHA-256-verified composite `action.yml` with zero-injection `mode: suite` support (`suite-config`, `suite-filter`, `suite-tag`, `suite-fail-fast`, and `save-snapshots-dir` passed strictly via `env:`), step summary tables, and static security invariant tests (#36).
+
 ## [0.13.0] - 2026-11-30
 
 ### Portable benchmark snapshots and longitudinal `oa trend`

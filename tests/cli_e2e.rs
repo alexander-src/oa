@@ -1363,17 +1363,20 @@ fn cli_suite_toml_dry_run_filters_budgets_snapshots_and_all_formats() {
     fs::write(&slow_py, "import time\ntime.sleep(0.08)\nprint(42)\n").unwrap();
     fs::write(&diff_py, "print(99)\n").unwrap();
 
-    // 1. Clean passing suite with 2 benchmarks, tags, env, and --save-snapshots.
+    // 1. Clean passing suite with 2 benchmarks, tags, env, generous wall/RSS budgets,
+    //    and --save-snapshots. Use warmup = 1, threshold = 200.0, and alpha = 0.01 so
+    //    identical fast.py commands cannot trigger a statistical false-positive regression
+    //    under noisy CI runner jitter (with runs = 4, min Mann-Whitney p is 0.0304 > 0.01).
     let pass_toml = tmp.path.join("pass.toml");
     fs::write(
         &pass_toml,
         format!(
             "[defaults]\n\
              runs = 4\n\
-             warmup = 0\n\
+             warmup = 1\n\
              metric = \"wall\"\n\
-             threshold = 5.0\n\
-             alpha = 0.05\n\
+             threshold = 200.0\n\
+             alpha = 0.01\n\
              check_output = true\n\
              env = {{ SUITE_MARKER = \"ok\" }}\n\
              \n\
@@ -1382,6 +1385,7 @@ fn cli_suite_toml_dry_run_filters_budgets_snapshots_and_all_formats() {
              baseline = '{py} fast.py'\n\
              candidate = '{py} fast.py'\n\
              max_wall_ms = 60000.0\n\
+             max_rss_kib = 524288\n\
              tags = [\"parser\", \"fast\"]\n\
              \n\
              [[bench]]\n\
@@ -1427,8 +1431,9 @@ fn cli_suite_toml_dry_run_filters_budgets_snapshots_and_all_formats() {
     ]);
     assert!(
         pass_out.status.success(),
-        "passing suite failed (code {:?}): {}",
+        "passing suite failed (code {:?}):\nstdout={}\nstderr={}",
         pass_out.status.code(),
+        String::from_utf8_lossy(&pass_out.stdout),
         String::from_utf8_lossy(&pass_out.stderr)
     );
     let pass_json: serde_json::Value =
@@ -1491,7 +1496,8 @@ fn cli_suite_toml_dry_run_filters_budgets_snapshots_and_all_formats() {
     assert_eq!(
         sarif_out.status.code(),
         Some(2),
-        "failing suite must exit code 2; stderr={}",
+        "failing suite must exit code 2;\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&sarif_out.stdout),
         String::from_utf8_lossy(&sarif_out.stderr)
     );
     let sarif_json: serde_json::Value =
@@ -1528,7 +1534,13 @@ fn cli_suite_toml_dry_run_filters_budgets_snapshots_and_all_formats() {
         "-o",
         &html_file.to_string_lossy(),
     ]);
-    assert_eq!(html_out.status.code(), Some(2));
+    assert_eq!(
+        html_out.status.code(),
+        Some(2),
+        "failing HTML suite must exit code 2;\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&html_out.stdout),
+        String::from_utf8_lossy(&html_out.stderr)
+    );
     let html = fs::read_to_string(&html_file).expect("read suite.html");
     assert!(html.starts_with("<!DOCTYPE html>"));
     assert!(html.contains("data-theme=\"light\""));
@@ -1543,7 +1555,13 @@ fn cli_suite_toml_dry_run_filters_budgets_snapshots_and_all_formats() {
         "--fail-fast",
         "--json",
     ]);
-    assert_eq!(ff_out.status.code(), Some(2));
+    assert_eq!(
+        ff_out.status.code(),
+        Some(2),
+        "fail-fast suite must exit code 2;\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ff_out.stdout),
+        String::from_utf8_lossy(&ff_out.stderr)
+    );
     let ff_json: serde_json::Value =
         serde_json::from_slice(&ff_out.stdout).expect("valid fail-fast JSON");
     assert_eq!(ff_json["executed_benches"], 1);
@@ -1555,13 +1573,25 @@ fn cli_suite_toml_dry_run_filters_budgets_snapshots_and_all_formats() {
         "--filter=parse_fast",
         "--format=md",
     ]);
-    assert!(md_out.status.success());
+    assert!(
+        md_out.status.success(),
+        "passing suite --format=md failed (code {:?}):\nstdout={}\nstderr={}",
+        md_out.status.code(),
+        String::from_utf8_lossy(&md_out.stdout),
+        String::from_utf8_lossy(&md_out.stderr)
+    );
     let md = String::from_utf8_lossy(&md_out.stdout);
     assert!(md.contains("# oa Suite Report (`PASS`)") && md.contains("`parse_fast`"));
 
     // Text output on pass
     let txt_out = run_oa(&["suite", &pass_toml.to_string_lossy(), "--filter=parse_fast"]);
-    assert!(txt_out.status.success());
+    assert!(
+        txt_out.status.success(),
+        "passing suite text failed (code {:?}):\nstdout={}\nstderr={}",
+        txt_out.status.code(),
+        String::from_utf8_lossy(&txt_out.stdout),
+        String::from_utf8_lossy(&txt_out.stderr)
+    );
     assert!(String::from_utf8_lossy(&txt_out.stdout).contains("oa suite [PASS]"));
 }
 
