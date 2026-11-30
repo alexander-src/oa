@@ -123,6 +123,7 @@ oa compare --baseline-snapshot snapshots/v1.json --check-output --fail-on-regres
 oa trend snapshots/ --sort time --threshold 5 --fail-on-regression --format html --out trend.html
 
 # Gate a multi-benchmark suite and absolute wall/RSS budgets from oa.toml
+oa suite --init
 oa suite oa.toml --save-snapshots snapshots/ --format html --out suite.html
 oa suite oa.toml --tag critical --format sarif --out suite.sarif
 
@@ -289,7 +290,7 @@ Drop `uses: alexander-src/oa@v0.13.0` into any workflow to gate pull requests ag
     fail-on-regression: true
 ```
 
-Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`, single-command baseline capture via `save-snapshot`, or candidate gating against `baseline-snapshot`), `mode: verify` (verifies an active `.oa/` session against `refs/oa/baseline`), plus optional `sarif-path`, `html-path`, `baseline-snapshot`, `save-snapshot`, `label`, `copy-files`, `env`, `label-a`, and `label-b` inputs. See [`action.yml`](action.yml) for all inputs and outputs (`verdict`, `ratio`, `p-value`, `wall-change-pct`, `rss-change-pct`, `peak-rss-a-kb`, `peak-rss-b-kb`, `outputs-identical`, `sarif-path`, `html-path`, `snapshot-path`).
+Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`, single-command baseline capture via `save-snapshot`, or candidate gating against `baseline-snapshot`), `mode: verify` (verifies an active `.oa/` session against `refs/oa/baseline`), and `mode: suite` (runs an `oa.toml` benchmark suite via `suite-config`, `suite-filter`, `suite-tag`, `suite-fail-fast`, and `save-snapshots-dir`), plus optional `sarif-path`, `html-path`, `baseline-snapshot`, `save-snapshot`, `label`, `copy-files`, `env`, `label-a`, and `label-b` inputs. See [`action.yml`](action.yml) for all inputs and outputs (`verdict`, `ratio`, `p-value`, `wall-change-pct`, `rss-change-pct`, `peak-rss-a-kb`, `peak-rss-b-kb`, `outputs-identical`, `sarif-path`, `html-path`, `snapshot-path`).
 
 ## MCP & CLI
 
@@ -317,7 +318,7 @@ Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`, single-
 | `oa_doctor` | `oa doctor` | Inspect local hardware, profilers (`python`, `node`, `go`, `cargo`, `perf`, `pahole`, `sample`), RSS support, host stability audit, and agent MCP/skill configs |
 | `oa_clean` | `oa clean [--refs]` | Remove `.oa/` shadow worktrees and session state (requires `confirm: true` via MCP, preserves working tree edits) |
 
-Additional CLI commands (all supporting both `--flag value` and `--flag=value`): `oa trend` (longitudinal wall/RSS trend analysis and HTML sparkline export across saved snapshot JSON files or directories with `--sort`, `--threshold`, `--fail-on-regression`, and `--format text|json|md|csv|html`), `oa bisect` (statistical `O(log N)` git regression bisection with `--good`, `--bad`, `--bench`, `--threshold`, `--max-rss-regression`, `--markdown`, `--html`), `oa run` (autonomous `discover -> benchgen -> profile -> agent -> evaluate -> keep/revert` loop with `--agent claude|codex|gemini|opencode|cmd`, `--metric pareto`, and `--heap-track`), `oa completions <bash|zsh|fish>` (shell completions), `oa man [-o <FILE>]` (Unix `man(1)` roff manual page), `oa demo` (self-contained walkthrough), `oa doctor` (local profiler & agent check), `oa setup` (auto-configure MCP + `SKILL.md`), and `oa clean [--refs]`.
+Additional CLI commands (all supporting both `--flag value` and `--flag=value`): `oa trend` (longitudinal wall/RSS trend analysis and HTML sparkline export across saved snapshot JSON files or directories with `--sort`, `--threshold`, `--fail-on-regression`, and `--format text|json|md|csv|html`), `oa bisect` (statistical `O(log N)` git regression bisection with `--good`, `--bad`, `--bench`, `--threshold`, `--max-rss-regression`, `--markdown`, `--html`), `oa run` (autonomous `discover -> benchgen -> profile -> agent -> evaluate -> keep/revert` loop with `--agent claude|codex|gemini|opencode|cmd`, `--metric pareto`, and `--heap-track`), `oa completions <bash|zsh|fish|powershell>` (shell completions), `oa man [-o <FILE>]` (Unix `man(1)` roff manual page), `oa demo` (self-contained walkthrough), `oa doctor` (local profiler & agent check), `oa setup` (auto-configure MCP + `SKILL.md`), and `oa clean [--refs]`.
 
 ## FAQ
 

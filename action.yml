@@ -6,7 +6,7 @@ branding:
 
 inputs:
   mode:
-    description: "Execution mode: 'compare' (two commands), 'git-compare' (git base-ref vs head/working tree), or 'verify' (active .oa session)."
+    description: "Execution mode: 'compare' (two commands), 'git-compare' (git base-ref vs head/working tree), 'verify' (active .oa session), or 'suite' (declarative oa.toml benchmark suite)."
     required: false
     default: "compare"
   cmd-a:
@@ -109,6 +109,26 @@ inputs:
     description: "Optional label recorded in saved snapshots or snapshot comparisons."
     required: false
     default: ""
+  suite-config:
+    description: "Path to oa.toml suite configuration file when mode is 'suite' (defaults to 'oa.toml')."
+    required: false
+    default: "oa.toml"
+  suite-filter:
+    description: "Optional newline- or comma-separated benchmark name/glob filters when mode is 'suite'."
+    required: false
+    default: ""
+  suite-tag:
+    description: "Optional newline- or comma-separated benchmark tags to select when mode is 'suite'."
+    required: false
+    default: ""
+  suite-fail-fast:
+    description: "Stop after the first failing benchmark when mode is 'suite' ('true' or 'false')."
+    required: false
+    default: "false"
+  save-snapshots-dir:
+    description: "Optional directory to save per-benchmark candidate snapshots (<dir>/<name>.json) when mode is 'suite'."
+    required: false
+    default: ""
   version:
     description: "oa release version to download ('latest' or a tag like 'v0.13.0')."
     required: false
@@ -116,7 +136,7 @@ inputs:
 
 outputs:
   verdict:
-    description: "Verdict returned by oa (faster, noise, slower, verified, failed, or captured)."
+    description: "Verdict returned by oa (faster, noise, slower, verified, passed, failed, or captured)."
     value: ${{ steps.run.outputs.verdict }}
   ratio:
     description: "Median paired ratio (A / B)."
@@ -232,6 +252,11 @@ runs:
         OA_BASELINE_SNAPSHOT: ${{ inputs.baseline-snapshot }}
         OA_SAVE_SNAPSHOT: ${{ inputs.save-snapshot }}
         OA_LABEL: ${{ inputs.label }}
+        OA_SUITE_CONFIG: ${{ inputs.suite-config }}
+        OA_SUITE_FILTER: ${{ inputs.suite-filter }}
+        OA_SUITE_TAG: ${{ inputs.suite-tag }}
+        OA_SUITE_FAIL_FAST: ${{ inputs.suite-fail-fast }}
+        OA_SAVE_SNAPSHOTS_DIR: ${{ inputs.save-snapshots-dir }}
       run: |
         set -euo pipefail
         PY_BIN="python3"
@@ -359,8 +384,155 @@ runs:
           exit "$STATUS"
         fi
 
+        if [ "$OA_MODE" = "suite" ]; then
+          SUITE_CFG="${OA_SUITE_CONFIG:-oa.toml}"
+          if [ -n "$OA_PATH" ] && [ "$OA_PATH" != "." ] && [ ! -f "$SUITE_CFG" ] && [ -f "${OA_PATH}/${SUITE_CFG}" ]; then
+            SUITE_CFG="${OA_PATH}/${SUITE_CFG}"
+          fi
+          SUITE_ARGS=()
+          if [ -n "$OA_SUITE_FILTER" ]; then
+            while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+              raw_line="${raw_line%$'\r'}"
+              IFS=',' read -r -a filter_items <<< "$raw_line"
+              for item in "${filter_items[@]}"; do
+                item="${item#"${item%%[![:space:]]*}"}"
+                item="${item%"${item##*[![:space:]]}"}"
+                if [ -n "$item" ]; then
+                  SUITE_ARGS+=(--filter "$item")
+                fi
+              done
+            done <<< "$OA_SUITE_FILTER"
+          fi
+          if [ -n "$OA_SUITE_TAG" ]; then
+            while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+              raw_line="${raw_line%$'\r'}"
+              IFS=',' read -r -a tag_items <<< "$raw_line"
+              for item in "${tag_items[@]}"; do
+                item="${item#"${item%%[![:space:]]*}"}"
+                item="${item%"${item##*[![:space:]]}"}"
+                if [ -n "$item" ]; then
+                  SUITE_ARGS+=(--tag "$item")
+                fi
+              done
+            done <<< "$OA_SUITE_TAG"
+          fi
+          if [ "$OA_SUITE_FAIL_FAST" = "true" ]; then
+            SUITE_ARGS+=(--fail-fast)
+          fi
+          if [ -n "$OA_SAVE_SNAPSHOTS_DIR" ]; then
+            mkdir -p "$OA_SAVE_SNAPSHOTS_DIR"
+            SUITE_ARGS+=(--save-snapshots "$OA_SAVE_SNAPSHOTS_DIR")
+          fi
+          if [ -n "$OA_SARIF_PATH" ]; then
+            SUITE_ARGS+=(--sarif "$OA_SARIF_PATH")
+          fi
+          if [ -n "$OA_HTML_PATH" ]; then
+            SUITE_ARGS+=(--html "$OA_HTML_PATH")
+          fi
+
+          set +e
+          oa suite "$SUITE_CFG" "${SUITE_ARGS[@]}" --json > "$OUT_JSON"
+          STATUS=$?
+          set -e
+
+          "$PY_BIN" - "$OUT_JSON" "$STATUS" "$OA_SARIF_PATH" "$OA_HTML_PATH" "$OA_SAVE_SNAPSHOTS_DIR" <<'PY'
+        import json, os, sys
+
+        path = sys.argv[1]
+        status = int(sys.argv[2])
+        sarif_path = sys.argv[3].strip()
+        html_path = sys.argv[4].strip()
+        snaps_dir = sys.argv[5].strip()
+        if not os.path.isfile(path) or os.path.getsize(path) == 0:
+            print(f"::error::oa suite did not produce JSON output (exit {status}).", file=sys.stderr)
+            sys.exit(status or 1)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"::error::oa suite emitted invalid JSON: {exc}", file=sys.stderr)
+            sys.exit(status or 1)
+        if not isinstance(data, dict):
+            print("::error::oa suite JSON payload is not an object.", file=sys.stderr)
+            sys.exit(status or 1)
+
+        def escape_cell(text):
+            return str(text).replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()
+
+        passed = bool(data.get("passed"))
+        verdict = "passed" if passed else "failed"
+        results = data.get("results") or []
+        mismatch_count = int(data.get("output_mismatch_count", 0))
+        outputs_identical = "false" if mismatch_count > 0 else "true"
+        out_sarif = sarif_path if (sarif_path and os.path.isfile(sarif_path)) else ""
+        out_html = html_path if (html_path and os.path.isfile(html_path)) else ""
+        out_snap = snaps_dir if (snaps_dir and os.path.isdir(snaps_dir)) else ""
+
+        gh_out = os.environ.get("GITHUB_OUTPUT")
+        if gh_out:
+            with open(gh_out, "a", encoding="utf-8") as out:
+                out.write(f"verdict={verdict}\n")
+                out.write("ratio=\n")
+                out.write("p-value=\n")
+                out.write("wall-change-pct=\n")
+                out.write("rss-change-pct=\n")
+                out.write("peak-rss-a-kb=\n")
+                out.write("peak-rss-b-kb=\n")
+                out.write(f"outputs-identical={outputs_identical}\n")
+                out.write(f"sarif-path={out_sarif}\n")
+                out.write(f"html-path={out_html}\n")
+                out.write(f"snapshot-path={out_snap}\n")
+
+        rows = []
+        for r in results:
+            b_ms = r.get("baseline_median_ms")
+            c_ms = r.get("candidate_median_ms")
+            rat = r.get("speedup_ratio")
+            rss = r.get("candidate_peak_rss_kib")
+            eq = r.get("outputs_identical")
+            rows.append(
+                f"| {escape_cell(str(r.get('status', '')).upper())} "
+                f"| `{escape_cell(r.get('name', ''))}` "
+                f"| {'-' if b_ms is None else f'{float(b_ms):.2f} ms'} "
+                f"| {'-' if c_ms is None else f'{float(c_ms):.2f} ms'} "
+                f"| {'-' if rat is None else f'**{float(rat):.2f}x**'} "
+                f"| {'-' if rss is None else f'{rss} KiB'} "
+                f"| {'-' if eq is None else ('identical' if eq else 'DIFFERS')} |"
+            )
+
+        md = (
+            f"### oa suite (`{verdict}`)\n\n"
+            f"Config: `{escape_cell(data.get('config_path', 'oa.toml'))}` "
+            f"({data.get('executed_benches', 0)}/{data.get('selected_benches', 0)} benchmarks | "
+            f"{data.get('improved_count', 0)} improved, {data.get('passed_count', 0)} passed, "
+            f"{data.get('regressed_count', 0)} regressed, {data.get('budget_exceeded_count', 0)} budget, "
+            f"{mismatch_count} mismatch)\n\n"
+            "| Status | Benchmark | Base | Cand | Ratio | Peak RSS | Output |\n"
+            "| --- | --- | ---: | ---: | ---: | ---: | --- |\n"
+            + "\n".join(rows)
+            + "\n"
+        )
+        artifacts = []
+        if out_sarif:
+            artifacts.append(f"SARIF: `{out_sarif}`")
+        if out_html:
+            artifacts.append(f"HTML: `{out_html}`")
+        if out_snap:
+            artifacts.append(f"Snapshots: `{out_snap}`")
+        if artifacts:
+            md += "\nArtifacts: " + " | ".join(artifacts) + "\n"
+
+        print(md)
+        gh_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if gh_summary:
+            with open(gh_summary, "a", encoding="utf-8") as sm:
+                sm.write(md + "\n")
+        PY
+          exit "$STATUS"
+        fi
+
         if [ "$OA_MODE" != "compare" ] && [ "$OA_MODE" != "git-compare" ]; then
-          echo "::error::Invalid mode '${OA_MODE}': expected 'compare', 'git-compare', or 'verify'."
+          echo "::error::Invalid mode '${OA_MODE}': expected 'compare', 'git-compare', 'verify', or 'suite'."
           exit 1
         fi
 

@@ -1038,6 +1038,77 @@ pub fn load_suite_config(path: &Path) -> Result<SuiteConfig, String> {
     parse_suite_toml(&raw).map_err(|e| format!("{}:{e}", path.display()))
 }
 
+const STARTER_SUITE_TOML: &str = r#"# oa benchmark suite configuration
+# Validate: oa suite --dry-run
+# Run gate: oa suite --format html --out suite.html
+
+[defaults]
+runs = 10
+warmup = 2
+metric = "wall"         # "wall" | "rss" | "pareto"
+threshold = 5.0         # Allowed slowdown percent before flagging regression
+alpha = 0.01            # Mann-Whitney U two-sided significance threshold
+check_output = true     # Require identical stdout SHA-256 between baseline and candidate
+fail_on_regression = true
+
+[defaults.env]
+# Pin thread pools or deterministic seeds across benchmark runs:
+# RAYON_NUM_THREADS = "1"
+# PYTHONHASHSEED = "0"
+
+[[bench]]
+name = "core_workload"
+baseline = "python3 -c \"print(sum(i * i for i in range(200000)))\""
+candidate = "python3 -c \"print(sum(i * i for i in range(200000)))\""
+# Optional absolute performance budgets:
+# max_wall_ms = 250.0
+# max_rss_kib = 65536
+tags = ["core", "cpu"]
+
+[[bench]]
+name = "memory_workload"
+baseline = "python3 -c \"print(len([i for i in range(50000)]))\""
+candidate = "python3 -c \"print(len([i for i in range(50000)]))\""
+metric = "pareto"
+threshold = 5.0
+# Or compare against a saved snapshot captured on main:
+# baseline_snapshot = "snapshots/memory_workload.json"
+tags = ["memory"]
+"#;
+
+/// Returns a clean, documented starter `oa.toml` template that passes `oa suite --dry-run`.
+pub fn render_starter_suite_toml() -> &'static str {
+    STARTER_SUITE_TOML
+}
+
+/// Writes a starter `oa.toml` file to `path`, refusing to overwrite existing files unless `force` is true.
+pub fn init_suite_config(path: &Path, force: bool) -> Result<bool, String> {
+    let existed = path.exists();
+    if existed && !force {
+        return Err(format!(
+            "refusing to overwrite existing '{}' (pass --force to overwrite)",
+            path.display()
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create directory '{}' for suite config: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    fs::write(path, render_starter_suite_toml()).map_err(|e| {
+        format!(
+            "failed to write starter suite config '{}': {e}",
+            path.display()
+        )
+    })?;
+    Ok(existed)
+}
+
 // ---------------------------------------------------------------------------
 // Glob matching & selection helpers
 // ---------------------------------------------------------------------------
@@ -2103,5 +2174,40 @@ cwd = "sub/dir"
         assert_eq!(safe_snapshot_stem("parser/fast:v1*"), "parser_fast_v1");
         assert_eq!(safe_snapshot_stem(".."), "bench");
         assert_eq!(safe_snapshot_stem("json_decode-2"), "json_decode-2");
+    }
+
+    #[test]
+    fn starter_suite_toml_parses_cleanly_and_init_respects_force() {
+        let cfg = parse_suite_toml(render_starter_suite_toml())
+            .expect("starter oa.toml must parse cleanly");
+        assert_eq!(cfg.benches.len(), 2);
+        assert_eq!(cfg.benches[0].name, "core_workload");
+        assert_eq!(cfg.benches[1].name, "memory_workload");
+
+        let dir = std::env::temp_dir().join(format!("oa_suite_init_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let target = dir.join("nested").join("oa.toml");
+
+        let overwritten = init_suite_config(&target, false).expect("fresh init");
+        assert!(!overwritten);
+        assert!(target.is_file());
+
+        let err =
+            init_suite_config(&target, false).expect_err("second init without --force must fail");
+        assert!(err.contains("refusing to overwrite") && err.contains("--force"));
+
+        let overwritten2 = init_suite_config(&target, true).expect("force overwrite");
+        assert!(overwritten2);
+
+        let dry = run_suite(SuiteRunParams {
+            config_path: target.to_string_lossy().into_owned(),
+            dry_run: true,
+            ..Default::default()
+        })
+        .expect("starter oa.toml must pass dry-run");
+        assert!(dry.dry_run && dry.passed);
+        assert_eq!(dry.selected_benches, 2);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
