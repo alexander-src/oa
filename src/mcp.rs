@@ -8,8 +8,10 @@ use crate::bisect::{bisect_regression, BisectParams};
 use crate::discover::discover_repo;
 use crate::doctor::run_doctor;
 use crate::guard::EquivalencePolicy;
-use crate::html::{render_profile_diff_html, render_suite_html, render_trend_html};
-use crate::junit::{render_suite_junit, render_trend_junit};
+use crate::html::{
+    render_compare_html, render_profile_diff_html, render_suite_html, render_trend_html,
+};
+use crate::junit::{render_compare_junit, render_suite_junit, render_trend_junit};
 use crate::profile_diff::{
     render_profile_diff_markdown, render_profile_diff_text, run_profile_diff, ProfileDiffFormat,
     ProfileDiffParams,
@@ -17,20 +19,22 @@ use crate::profile_diff::{
 use crate::session::{
     checkpoint_session, clean_session, compare_commands_with_snapshot, compare_git_matrix,
     compare_git_revs_with_snapshot, compare_matrix, evaluate_session, export_diff, get_ledger,
-    init_session, profile_session, render_markdown_report, render_svg_report, session_status,
+    init_session, profile_session, render_compare_csv, render_compare_markdown_with_footer,
+    render_compare_sarif, render_markdown_report, render_svg_report, session_status,
     verify_session, CheckpointAction, CheckpointParams, CompareGitMatrixParams, CompareGitParams,
     CompareMatrixParams, CompareParams, EvaluateParams, InitParams, MetricTarget, ProfileParams,
     VerifyParams,
 };
 use crate::suite::{
-    render_suite_markdown, render_suite_sarif, render_suite_text, run_suite, SuiteFormat,
-    SuiteRunParams,
+    render_suite_csv, render_suite_markdown, render_suite_sarif, render_suite_text, run_suite,
+    SuiteFormat, SuiteRunParams,
 };
-use crate::svg::SvgTheme;
+use crate::svg::{render_compare_svg, SvgTheme};
 use crate::trend::{
-    capture_snapshot, compare_against_snapshot, render_trend_csv, render_trend_markdown,
-    render_trend_sarif, render_trend_text, run_trend, save_snapshot, CaptureSnapshotParams,
-    CompareSnapshotParams, TrendFormat, TrendParams, TrendSort,
+    capture_snapshot, compare_against_snapshot, diff_snapshots, render_snapshot_diff_text,
+    render_trend_csv, render_trend_markdown, render_trend_sarif, render_trend_text, run_trend,
+    save_snapshot, CaptureSnapshotParams, CompareSnapshotParams, SnapshotDiffFormat,
+    SnapshotDiffParams, TrendFormat, TrendParams, TrendSort,
 };
 
 /// Maximum allowed `Content-Length` payload size (16 MiB) to prevent OOM on corrupt framing.
@@ -391,6 +395,30 @@ fn tool_schemas() -> Value {
             }
         }),
         json!({
+            "name": "oa_snapshot_diff",
+            "description": "Compare two saved benchmark snapshot JSON files offline without executing commands, returning Mann-Whitney U p-value, bootstrap 95% CI, Peak RSS delta, guardrail verdicts, and optional JSON/text/Markdown/HTML/JUnit/SARIF/CSV/SVG output.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "baseline": { "type": "string", "description": "Path to baseline benchmark snapshot JSON file." },
+                    "candidate": { "type": "string", "description": "Path to candidate benchmark snapshot JSON file." },
+                    "metric": { "type": "string", "enum": ["wall", "rss", "pareto"], "description": "Metric to compare: wall (ms, default), rss (peak KiB), or pareto." },
+                    "min_speedup": { "type": "number", "description": "Minimum 95% CI lower-bound ratio (default 1.03)." },
+                    "min_effect_pct": { "type": "number", "description": "Minimum effect size in percent (alternative to min_speedup; converts to 1 + pct/100)." },
+                    "max_regression_pct": { "type": "number", "description": "Wall regression guardrail in percent (alternative to max_wall_regression)." },
+                    "max_wall_regression": { "type": "number", "description": "Wall regression guardrail ratio vs baseline (e.g. 1.05 allows +5%)." },
+                    "max_rss_pct": { "type": "number", "description": "Peak RSS regression guardrail in percent (alternative to max_rss_regression)." },
+                    "max_rss_regression": { "type": "number", "description": "Peak RSS regression guardrail ratio vs baseline (e.g. 1.05 allows +5%)." },
+                    "alpha": { "type": "number", "description": "Mann-Whitney U two-sided alpha threshold (default 0.01)." },
+                    "check_output": { "type": "boolean", "description": "Fail if baseline and candidate stdout SHA-256 hashes differ." },
+                    "format": { "type": "string", "enum": ["json", "text", "md", "html", "junit", "sarif", "csv", "svg"], "description": "Output format (default json)." },
+                    "theme": { "type": "string", "enum": ["auto", "dark", "light"], "description": "Color theme for html/svg output (default dark)." },
+                    "no_footer": { "type": "boolean", "description": "Omit attribution footer when format is 'md'." }
+                },
+                "required": ["baseline", "candidate"]
+            }
+        }),
+        json!({
             "name": "oa_profile_diff",
             "description": "Compare two profile artifacts side-by-side (oa profile JSON reports or collapsed/folded stack files) and classify hotspot shifts as regressed, improved, added, removed, or unchanged.",
             "inputSchema": {
@@ -409,7 +437,7 @@ fn tool_schemas() -> Value {
         }),
         json!({
             "name": "oa_suite",
-            "description": "Run a declarative multi-benchmark suite from oa.toml with per-benchmark regression thresholds, absolute max_wall_ms / max_rss_kib budgets, stdout SHA-256 equivalence gates, optional snapshot export, and unified JSON/text/Markdown/HTML/SARIF/JUnit XML output.",
+            "description": "Run a declarative multi-benchmark suite from oa.toml with per-benchmark regression thresholds, absolute max_wall_ms / max_rss_kib budgets, stdout SHA-256 equivalence gates, optional snapshot export, and unified JSON/text/Markdown/CSV/HTML/SARIF/JUnit XML output.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -419,8 +447,8 @@ fn tool_schemas() -> Value {
                     "dry_run": { "type": "boolean", "description": "Validate oa.toml and return execution plan without running benchmarks." },
                     "fail_fast": { "type": "boolean", "description": "Stop executing remaining benchmarks after the first failure." },
                     "save_snapshots": { "type": "string", "description": "Optional directory path to save candidate snapshots (<dir>/<name>.json) for oa trend." },
-                    "format": { "type": "string", "enum": ["json", "text", "md", "html", "sarif", "junit"], "description": "Output format (default json)." },
-                    "theme": { "type": "string", "enum": ["dark", "light"], "description": "HTML color theme when format is 'html' (default dark)." }
+                    "format": { "type": "string", "enum": ["json", "text", "md", "csv", "html", "sarif", "junit"], "description": "Output format (default json)." },
+                    "theme": { "type": "string", "enum": ["auto", "dark", "light"], "description": "HTML color theme when format is 'html' (default dark)." }
                 }
             }
         }),
@@ -1062,6 +1090,116 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 TrendFormat::Junit => Ok(render_trend_junit(&res)),
             }
         }
+        "oa_snapshot_diff" => {
+            let baseline_snapshot = str_arg(args, "baseline")
+                .or_else(|| str_arg(args, "baseline_snapshot"))
+                .ok_or_else(|| "missing required argument 'baseline'".to_string())?;
+            let candidate_snapshot = str_arg(args, "candidate")
+                .or_else(|| str_arg(args, "candidate_snapshot"))
+                .ok_or_else(|| "missing required argument 'candidate'".to_string())?;
+            let metric = match str_arg(args, "metric") {
+                Some(m) => MetricTarget::parse_str(&m)?,
+                None => MetricTarget::Wall,
+            };
+
+            let parse_non_neg = |key: &str| -> Result<Option<f64>, String> {
+                match args.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(v) => {
+                        let n = v.as_f64().ok_or_else(|| {
+                            format!("invalid argument '{key}': expected number, got {v}")
+                        })?;
+                        if !n.is_finite() || n < 0.0 {
+                            return Err(format!(
+                                "invalid argument '{key}': must be a finite number >= 0"
+                            ));
+                        }
+                        Ok(Some(n))
+                    }
+                }
+            };
+
+            let min_speedup_arg = args.get("min_speedup").and_then(|v| v.as_f64());
+            let min_effect_pct = parse_non_neg("min_effect_pct")?;
+            if min_speedup_arg.is_some() && min_effect_pct.is_some() {
+                return Err("cannot specify both 'min_speedup' and 'min_effect_pct'".to_string());
+            }
+            let min_speedup = match (min_speedup_arg, min_effect_pct) {
+                (Some(r), _) => r,
+                (None, Some(pct)) => 1.0 + pct / 100.0,
+                (None, None) => 1.03,
+            };
+
+            let max_wall_arg = args.get("max_wall_regression").and_then(|v| v.as_f64());
+            let max_reg_pct = parse_non_neg("max_regression_pct")?;
+            if max_wall_arg.is_some() && max_reg_pct.is_some() {
+                return Err(
+                    "cannot specify both 'max_wall_regression' and 'max_regression_pct'"
+                        .to_string(),
+                );
+            }
+            let max_wall_regression = match (max_wall_arg, max_reg_pct) {
+                (Some(r), _) => Some(r),
+                (None, Some(pct)) => Some(1.0 + pct / 100.0),
+                (None, None) => None,
+            };
+
+            let max_rss_arg = args.get("max_rss_regression").and_then(|v| v.as_f64());
+            let max_rss_pct = parse_non_neg("max_rss_pct")?;
+            if max_rss_arg.is_some() && max_rss_pct.is_some() {
+                return Err(
+                    "cannot specify both 'max_rss_regression' and 'max_rss_pct'".to_string()
+                );
+            }
+            let max_rss_regression = match (max_rss_arg, max_rss_pct) {
+                (Some(r), _) => Some(r),
+                (None, Some(pct)) => Some(1.0 + pct / 100.0),
+                (None, None) => None,
+            };
+
+            let alpha = args.get("alpha").and_then(|v| v.as_f64()).unwrap_or(0.01);
+            let check_output = args
+                .get("check_output")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let no_footer = args
+                .get("no_footer")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let format = match str_arg(args, "format") {
+                Some(f) => SnapshotDiffFormat::parse_str(&f)?,
+                None => SnapshotDiffFormat::Json,
+            };
+            let theme = match str_arg(args, "theme") {
+                Some(t) => SvgTheme::parse_str(&t)?,
+                None => SvgTheme::Dark,
+            };
+
+            let res = diff_snapshots(SnapshotDiffParams {
+                baseline_snapshot,
+                candidate_snapshot,
+                metric,
+                max_rss_regression,
+                max_wall_regression,
+                min_speedup,
+                alpha,
+                check_output,
+            })?;
+            match format {
+                SnapshotDiffFormat::Json => {
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+                }
+                SnapshotDiffFormat::Text => Ok(render_snapshot_diff_text(&res)),
+                SnapshotDiffFormat::Markdown => {
+                    Ok(render_compare_markdown_with_footer(&res, !no_footer))
+                }
+                SnapshotDiffFormat::Html => Ok(render_compare_html(&res, theme)),
+                SnapshotDiffFormat::Junit => Ok(render_compare_junit(&res)),
+                SnapshotDiffFormat::Sarif => Ok(render_compare_sarif(&res)),
+                SnapshotDiffFormat::Csv => Ok(render_compare_csv(&res)),
+                SnapshotDiffFormat::Svg => Ok(render_compare_svg(&res, theme)),
+            }
+        }
         "oa_profile_diff" => {
             let base_path = str_arg(args, "base")
                 .or_else(|| str_arg(args, "base_path"))
@@ -1149,6 +1287,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 SuiteFormat::Json => serde_json::to_string_pretty(&rep).map_err(|e| e.to_string()),
                 SuiteFormat::Text => Ok(render_suite_text(&rep)),
                 SuiteFormat::Markdown => Ok(render_suite_markdown(&rep)),
+                SuiteFormat::Csv => Ok(render_suite_csv(&rep)),
                 SuiteFormat::Html => Ok(render_suite_html(&rep, theme)),
                 SuiteFormat::Sarif => Ok(render_suite_sarif(&rep)),
                 SuiteFormat::Junit => Ok(render_suite_junit(&rep)),

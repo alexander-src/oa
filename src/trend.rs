@@ -79,6 +79,51 @@ pub struct CompareSnapshotParams {
     pub check_output: bool,
 }
 
+/// Output format for offline `oa snapshot-diff`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SnapshotDiffFormat {
+    #[default]
+    Text,
+    Json,
+    Markdown,
+    Html,
+    Junit,
+    Sarif,
+    Csv,
+    Svg,
+}
+
+impl SnapshotDiffFormat {
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "text" | "table" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            "md" | "markdown" => Ok(Self::Markdown),
+            "html" => Ok(Self::Html),
+            "junit" => Ok(Self::Junit),
+            "sarif" => Ok(Self::Sarif),
+            "csv" => Ok(Self::Csv),
+            "svg" => Ok(Self::Svg),
+            other => Err(format!(
+                "invalid --format '{other}' for snapshot-diff: expected text, json, md, markdown, html, junit, sarif, csv, or svg"
+            )),
+        }
+    }
+}
+
+/// Parameters for offline statistical comparison of two saved benchmark snapshots (`oa snapshot-diff`).
+#[derive(Debug, Clone)]
+pub struct SnapshotDiffParams {
+    pub baseline_snapshot: String,
+    pub candidate_snapshot: String,
+    pub metric: MetricTarget,
+    pub max_rss_regression: Option<f64>,
+    pub max_wall_regression: Option<f64>,
+    pub min_speedup: f64,
+    pub alpha: f64,
+    pub check_output: bool,
+}
+
 /// Ordering policy for `oa trend` snapshots.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -673,6 +718,321 @@ pub fn compare_against_snapshot(
     };
 
     Ok((result, cand_snap))
+}
+
+/// Compares two loaded `BenchmarkSnapshot` distributions offline without executing any commands.
+#[allow(clippy::too_many_arguments)]
+pub fn compare_snapshots(
+    baseline: &BenchmarkSnapshot,
+    candidate: &BenchmarkSnapshot,
+    metric: MetricTarget,
+    max_rss_regression: Option<f64>,
+    max_wall_regression: Option<f64>,
+    min_speedup: f64,
+    alpha: f64,
+    check_output: bool,
+) -> Result<CompareResult, String> {
+    let min_speedup = validate_min_speedup(min_speedup)?;
+    let alpha = validate_alpha(alpha)?;
+    let max_rss_regression =
+        validate_regression_guardrail("max_rss_regression", max_rss_regression)?;
+    let max_wall_regression =
+        validate_regression_guardrail("max_wall_regression", max_wall_regression)?;
+
+    if baseline.wall_ms.is_empty() {
+        return Err("baseline snapshot has no wall_ms samples".to_string());
+    }
+    if candidate.wall_ms.is_empty() {
+        return Err("candidate snapshot has no wall_ms samples".to_string());
+    }
+
+    let require_rss = metric == MetricTarget::Rss
+        || metric == MetricTarget::Pareto
+        || max_rss_regression.is_some();
+    if require_rss && baseline.peak_rss_kib.is_empty() {
+        return Err(format!(
+            "baseline snapshot '{}' has no peak_rss_kib samples; cannot evaluate {:?} or RSS regression guardrail",
+            baseline.label, metric
+        ));
+    }
+    if require_rss && candidate.peak_rss_kib.is_empty() {
+        return Err(format!(
+            "candidate snapshot '{}' has no peak_rss_kib samples; cannot evaluate {:?} or RSS regression guardrail",
+            candidate.label, metric
+        ));
+    }
+
+    let sha_a = baseline.stdout_sha256.clone().unwrap_or_default();
+    let sha_b = candidate.stdout_sha256.clone().unwrap_or_default();
+    let mut warnings = Vec::new();
+
+    let outputs_identical = match (&baseline.stdout_sha256, &candidate.stdout_sha256) {
+        (Some(base_sha), Some(cand_sha)) => {
+            let same = base_sha == cand_sha;
+            if check_output && !same {
+                return Err(format!(
+                    "stdout SHA-256 mismatch between '{}' ({}..) and '{}' ({}..)",
+                    baseline.label,
+                    hash_prefix(base_sha, 16),
+                    candidate.label,
+                    hash_prefix(cand_sha, 16)
+                ));
+            }
+            same
+        }
+        _ => {
+            if check_output {
+                warnings.push(
+                    "one or both snapshots do not contain stdout_sha256; output equivalence could not be verified"
+                        .to_string(),
+                );
+            }
+            true
+        }
+    };
+
+    if baseline.host.os != candidate.host.os
+        || baseline.host.arch != candidate.host.arch
+        || baseline.host.cpu_model != candidate.host.cpu_model
+    {
+        warnings.push(format!(
+            "cross-host comparison: baseline host '{}' differs from candidate host '{}'",
+            host_summary_str(&baseline.host),
+            host_summary_str(&candidate.host)
+        ));
+    }
+    if !baseline.command.is_empty()
+        && !candidate.command.is_empty()
+        && baseline.command != candidate.command
+    {
+        warnings.push(format!(
+            "snapshot commands differ: baseline '{}' vs candidate '{}'",
+            baseline.command, candidate.command
+        ));
+    }
+
+    let wall_cmp =
+        stats::compare_samples(&baseline.wall_ms, &candidate.wall_ms, min_speedup, alpha);
+    let rss_cmp = if !baseline.peak_rss_kib.is_empty() && !candidate.peak_rss_kib.is_empty() {
+        let base_rss_f64: Vec<f64> = baseline.peak_rss_kib.iter().map(|&v| v as f64).collect();
+        let cand_rss_f64: Vec<f64> = candidate.peak_rss_kib.iter().map(|&v| v as f64).collect();
+        Some(stats::compare_samples(
+            &base_rss_f64,
+            &cand_rss_f64,
+            min_speedup,
+            alpha,
+        ))
+    } else {
+        None
+    };
+
+    let (cmp, secondary_stats, mut verdict, mut reason) = evaluate_joint_verdict(
+        metric,
+        wall_cmp,
+        rss_cmp,
+        max_rss_regression,
+        max_wall_regression,
+    )?;
+
+    // Under MetricTarget::Wall / Rss, also enforce an explicit primary-metric guardrail when
+    // provided (e.g. via `--max-regression-pct`, `--max-wall-regression`, `--max-rss-pct`, or
+    // `--max-rss-regression`).
+    if metric == MetricTarget::Wall && verdict != BenchVerdict::Slower {
+        if let Some(limit) = max_wall_regression {
+            let limit = limit.max(1.0);
+            if cmp.baseline.median_ms > 1e-9 {
+                let wall_slowdown = cmp.candidate.median_ms / cmp.baseline.median_ms;
+                if wall_slowdown > limit {
+                    let reg_pct = (wall_slowdown - 1.0) * 100.0;
+                    let lim_pct = (limit - 1.0) * 100.0;
+                    verdict = BenchVerdict::Slower;
+                    reason = format!(
+                        "Wall guardrail rejected: wall time regressed by +{reg_pct:.1}% ({:.2} -> {:.2} ms, limit +{lim_pct:.1}%)",
+                        cmp.baseline.median_ms, cmp.candidate.median_ms
+                    );
+                }
+            }
+        }
+    } else if metric == MetricTarget::Rss && verdict != BenchVerdict::Slower {
+        if let Some(limit) = max_rss_regression {
+            let limit = limit.max(1.0);
+            if cmp.baseline.median_ms > 1e-9 {
+                let rss_inflation = cmp.candidate.median_ms / cmp.baseline.median_ms;
+                if rss_inflation > limit {
+                    let reg_pct = (rss_inflation - 1.0) * 100.0;
+                    let lim_pct = (limit - 1.0) * 100.0;
+                    verdict = BenchVerdict::Slower;
+                    reason = format!(
+                        "RSS guardrail rejected: peak RSS regressed by +{reg_pct:.1}% ({:.0} -> {:.0} KiB, limit +{lim_pct:.1}%)",
+                        cmp.baseline.median_ms, cmp.candidate.median_ms
+                    );
+                }
+            }
+        }
+    }
+
+    warnings.extend(collect_noise_warnings(&cmp, metric));
+
+    let pair_samples: Vec<ComparePairSample> = match metric {
+        MetricTarget::Wall | MetricTarget::Pareto => baseline
+            .wall_ms
+            .iter()
+            .zip(candidate.wall_ms.iter())
+            .enumerate()
+            .map(|(idx, (&va, &vb))| ComparePairSample {
+                pair: idx + 1,
+                order: "SNAP".to_string(),
+                value_a: va,
+                value_b: vb,
+                ratio: if vb > 0.0 { va / vb } else { 0.0 },
+            })
+            .collect(),
+        MetricTarget::Rss => baseline
+            .peak_rss_kib
+            .iter()
+            .zip(candidate.peak_rss_kib.iter())
+            .enumerate()
+            .map(|(idx, (&ra, &rb))| {
+                let va = ra as f64;
+                let vb = rb as f64;
+                ComparePairSample {
+                    pair: idx + 1,
+                    order: "SNAP".to_string(),
+                    value_a: va,
+                    value_b: vb,
+                    ratio: if vb > 0.0 { va / vb } else { 0.0 },
+                }
+            })
+            .collect(),
+    };
+
+    let mut env_warnings = Vec::new();
+    for w in &baseline.env_warnings {
+        env_warnings.push(format!("baseline: {w}"));
+    }
+    for w in &candidate.env_warnings {
+        env_warnings.push(format!("candidate: {w}"));
+    }
+
+    let bench_cmd = if !baseline.command.is_empty() && baseline.command == candidate.command {
+        Some(baseline.command.clone())
+    } else {
+        None
+    };
+
+    Ok(CompareResult {
+        cmd_a: format!("snapshot:{}", baseline.label),
+        cmd_b: format!("snapshot:{}", candidate.label),
+        bench_cmd,
+        metric,
+        verdict,
+        reason: Some(reason),
+        stats: cmp,
+        secondary_stats,
+        peak_rss_a_kb: baseline.peak_rss_median_kib,
+        peak_rss_b_kb: candidate.peak_rss_median_kib,
+        heap_diff: None,
+        stdout_sha256_a: sha_a,
+        stdout_sha256_b: sha_b,
+        outputs_identical,
+        pair_samples,
+        warnings,
+        env_warnings,
+    })
+}
+
+/// Loads two saved benchmark snapshot JSON files and compares them offline (`oa snapshot-diff`).
+pub fn diff_snapshots(params: SnapshotDiffParams) -> Result<CompareResult, String> {
+    if params.baseline_snapshot.trim().is_empty() {
+        return Err("missing baseline snapshot path".to_string());
+    }
+    if params.candidate_snapshot.trim().is_empty() {
+        return Err("missing candidate snapshot path".to_string());
+    }
+    let baseline = load_snapshot(Path::new(&params.baseline_snapshot))?;
+    let candidate = load_snapshot(Path::new(&params.candidate_snapshot))?;
+    compare_snapshots(
+        &baseline,
+        &candidate,
+        params.metric,
+        params.max_rss_regression,
+        params.max_wall_regression,
+        params.min_speedup,
+        params.alpha,
+        params.check_output,
+    )
+}
+
+/// Renders a human-readable text summary for an offline `oa snapshot-diff` result.
+pub fn render_snapshot_diff_text(res: &CompareResult) -> String {
+    use std::fmt::Write as _;
+
+    let unit = match res.metric {
+        MetricTarget::Wall | MetricTarget::Pareto => "ms",
+        MetricTarget::Rss => "KiB",
+    };
+    let mut out = String::new();
+    let _ = writeln!(out, "Verdict : {:?} (metric {:?})", res.verdict, res.metric);
+    if let Some(ref reason) = res.reason {
+        let _ = writeln!(out, "Reason  : {reason}");
+    }
+    if let Some(ref bcmd) = res.bench_cmd {
+        let _ = writeln!(out, "Bench   : {bcmd}");
+    }
+    let _ = writeln!(
+        out,
+        "Base    : {:.2} {unit} median (p95 {:.2} {unit}, MAD {:.2} {unit}, n={})  [{}]",
+        res.stats.baseline.median_ms,
+        res.stats.baseline.p95_ms,
+        res.stats.baseline.mad_ms,
+        res.stats.baseline.count,
+        res.cmd_a
+    );
+    let _ = writeln!(
+        out,
+        "Cand    : {:.2} {unit} median (p95 {:.2} {unit}, MAD {:.2} {unit}, n={})  [{}]",
+        res.stats.candidate.median_ms,
+        res.stats.candidate.p95_ms,
+        res.stats.candidate.mad_ms,
+        res.stats.candidate.count,
+        res.cmd_b
+    );
+    let _ = writeln!(
+        out,
+        "Gain    : {:.2}x (95% CI [{:.2}x, {:.2}x], Mann-Whitney p={:.4})",
+        res.stats.paired_ratio_median,
+        res.stats.ci95_low,
+        res.stats.ci95_high,
+        res.stats.mann_whitney_p
+    );
+    if let (Some(ra), Some(rb)) = (res.peak_rss_a_kb, res.peak_rss_b_kb) {
+        let pct = if ra > 0 {
+            ((rb as f64 - ra as f64) / ra as f64) * 100.0
+        } else {
+            0.0
+        };
+        let _ = writeln!(out, "PeakRSS : {ra} KiB -> {rb} KiB ({pct:+.1}%)");
+    }
+    if !res.stdout_sha256_a.is_empty() || !res.stdout_sha256_b.is_empty() {
+        let _ = writeln!(
+            out,
+            "Output  : {} (A={}.. B={}..)",
+            if res.outputs_identical {
+                "identical SHA-256"
+            } else {
+                "differs"
+            },
+            hash_prefix(&res.stdout_sha256_a, 16),
+            hash_prefix(&res.stdout_sha256_b, 16)
+        );
+    }
+    for w in &res.warnings {
+        let _ = writeln!(out, "Warning : {w}");
+    }
+    for w in &res.env_warnings {
+        let _ = writeln!(out, "EnvWarn : {w}");
+    }
+    out
 }
 
 /// Loads snapshot files from a list of file and/or directory paths.
@@ -1792,5 +2152,101 @@ mod tests {
             clean_sarif["runs"][0]["results"].as_array().unwrap().len(),
             0
         );
+    }
+
+    #[test]
+    fn offline_snapshot_diff_detects_speedup_regression_guardrails_and_mismatch() {
+        let base = make_snap(
+            "main",
+            1000,
+            vec![100.0, 100.2, 99.8, 100.1, 99.9, 100.0, 100.3, 99.7],
+            vec![10_000, 10_010, 9_990, 10_005, 9_995, 10_000, 10_000, 10_000],
+            Some("sha_match"),
+        );
+        let faster = make_snap(
+            "opt",
+            2000,
+            vec![50.0, 50.1, 49.9, 50.2, 49.8, 50.0, 50.1, 49.9],
+            vec![9_500, 9_510, 9_490, 9_505, 9_495, 9_500, 9_500, 9_500],
+            Some("sha_match"),
+        );
+        let slower = make_snap(
+            "reg",
+            3000,
+            vec![125.0, 125.2, 124.8, 125.1, 124.9, 125.0, 125.3, 124.7],
+            vec![
+                12_500, 12_510, 12_490, 12_505, 12_495, 12_500, 12_500, 12_500,
+            ],
+            Some("sha_diff"),
+        );
+
+        let win = compare_snapshots(
+            &base,
+            &faster,
+            MetricTarget::Pareto,
+            Some(1.05),
+            Some(1.05),
+            1.03,
+            0.01,
+            true,
+        )
+        .expect("pareto win");
+        assert_eq!(win.verdict, BenchVerdict::Faster);
+        assert!(win.outputs_identical);
+        assert!(win.stats.paired_ratio_median > 1.9);
+
+        let reg = compare_snapshots(
+            &base,
+            &slower,
+            MetricTarget::Wall,
+            None,
+            Some(1.05),
+            1.03,
+            0.01,
+            false,
+        )
+        .expect("wall regression");
+        assert_eq!(reg.verdict, BenchVerdict::Slower);
+        assert!(!reg.outputs_identical);
+
+        let err = compare_snapshots(
+            &base,
+            &slower,
+            MetricTarget::Wall,
+            None,
+            None,
+            1.03,
+            0.01,
+            true,
+        )
+        .expect_err("must reject sha mismatch under check_output");
+        assert!(err.contains("SHA-256 mismatch"));
+
+        let tiny_base = make_snap("tb", 1000, vec![100.0, 100.0, 100.0], vec![], None);
+        let tiny_cand = make_snap("tc", 2000, vec![112.0, 112.0, 112.0], vec![], None);
+        let guarded = compare_snapshots(
+            &tiny_base,
+            &tiny_cand,
+            MetricTarget::Wall,
+            None,
+            Some(1.05),
+            1.03,
+            0.01,
+            false,
+        )
+        .expect("guarded wall diff");
+        assert_eq!(guarded.verdict, BenchVerdict::Slower);
+        assert!(guarded
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("Wall guardrail rejected"));
+
+        for ok_fmt in [
+            "text", "json", "md", "markdown", "html", "junit", "sarif", "csv", "svg",
+        ] {
+            assert!(SnapshotDiffFormat::parse_str(ok_fmt).is_ok());
+        }
+        assert!(SnapshotDiffFormat::parse_str("pdf").is_err());
     }
 }

@@ -2383,3 +2383,341 @@ fn cli_trend_csv_sarif_sidecars_and_profile_diff_multichunk_parity() {
     assert_eq!(pd_json["entries"][0]["function"], "pkg::hot_0");
     assert_eq!(pd_json["entries"][0]["status"], "regressed");
 }
+
+#[test]
+fn cli_snapshot_diff_all_formats_guardrails_and_suite_csv() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let py = python_bin();
+    let tmp = TempDir::new("snapshot_diff_and_suite_csv");
+    let snaps = tmp.path.join("snaps");
+    fs::create_dir_all(&snaps).unwrap();
+
+    let write_snap = |file: &str,
+                      label: &str,
+                      wall: Vec<f64>,
+                      rss: Vec<u64>,
+                      sha: &str,
+                      host_cpu: &str| {
+        let sum = oa::stats::summarize(&wall);
+        let rss_f64: Vec<f64> = rss.iter().map(|&v| v as f64).collect();
+        let rss_sum = oa::stats::summarize(&rss_f64);
+        let snap = serde_json::json!({
+            "schema_version": 1,
+            "created_at": "2026-11-30T00:00:00Z",
+            "created_at_unix": 1796000000u64,
+            "label": label,
+            "command": "bench --mode fast",
+            "git_sha": "deadbeef1234",
+            "host": { "os": "linux", "arch": "x86_64", "cpu_model": host_cpu, "logical_cpus": 8 },
+            "wall_ms": wall,
+            "peak_rss_kib": rss,
+            "wall_summary": sum,
+            "peak_rss_summary": rss_sum,
+            "peak_rss_median_kib": rss[0],
+            "stdout_sha256": sha
+        });
+        let p = snaps.join(file);
+        fs::write(&p, serde_json::to_string_pretty(&snap).unwrap()).unwrap();
+        p
+    };
+
+    let base_snap = write_snap(
+        "base.json",
+        "main, \"baseline\"",
+        vec![20.0, 20.1, 19.9, 20.0, 20.2, 19.8, 20.1, 19.9],
+        vec![10_000, 10_010, 9_990, 10_000, 10_005, 9_995, 10_000, 10_000],
+        &"a".repeat(64),
+        "Zen4",
+    );
+    let faster_snap = write_snap(
+        "faster.json",
+        "pr-faster",
+        vec![10.0, 10.1, 9.9, 10.0, 10.2, 9.8, 10.1, 9.9],
+        vec![9_000, 9_010, 8_990, 9_000, 9_005, 8_995, 9_000, 9_000],
+        &"a".repeat(64),
+        "Zen4",
+    );
+    let slower_snap = write_snap(
+        "slower.json",
+        "pr-slower <script>alert(1)</script>",
+        vec![30.0, 30.2, 29.8, 30.1, 29.9, 30.0, 30.1, 29.9],
+        vec![
+            14_000, 14_020, 13_980, 14_010, 13_990, 14_000, 14_000, 14_000,
+        ],
+        &"a".repeat(64),
+        "Zen4",
+    );
+    let rss_only_snap = write_snap(
+        "rss_reg.json",
+        "pr-rss-bloat",
+        vec![20.0, 20.1, 19.9, 20.0, 20.2, 19.8, 20.1, 19.9],
+        vec![
+            12_500, 12_510, 12_490, 12_500, 12_505, 12_495, 12_500, 12_500,
+        ],
+        &"a".repeat(64),
+        "Zen4",
+    );
+    let bad_sha_snap = write_snap(
+        "bad_sha.json",
+        "pr-wrong-output",
+        vec![10.0, 10.1, 9.9, 10.0, 10.2, 9.8, 10.1, 9.9],
+        vec![9_000, 9_010, 8_990, 9_000, 9_005, 8_995, 9_000, 9_000],
+        &"b".repeat(64),
+        "Xeon",
+    );
+
+    // 1. Faster diff with --fail-on-regression -> exit 0, Faster verdict
+    let fast_out = run_oa(&[
+        "snapshot-diff",
+        &base_snap.to_string_lossy(),
+        &faster_snap.to_string_lossy(),
+        "--check-output",
+        "--fail-on-regression",
+        "--min-effect-pct=5",
+        "--json",
+    ]);
+    assert!(
+        fast_out.status.success(),
+        "faster snapshot-diff failed (code {:?}):\nstdout={}\nstderr={}",
+        fast_out.status.code(),
+        String::from_utf8_lossy(&fast_out.stdout),
+        String::from_utf8_lossy(&fast_out.stderr)
+    );
+    let fast_json: serde_json::Value =
+        serde_json::from_slice(&fast_out.stdout).expect("valid snapshot-diff JSON");
+    assert_eq!(fast_json["verdict"], "FASTER");
+    assert_eq!(fast_json["outputs_identical"], true);
+    assert!(fast_json["stats"]["paired_ratio_median"].as_f64().unwrap() > 1.8);
+
+    // 2. Regression diff with --fail-on-regression + all sidecars (--html, --junit, --sarif, --csv, --svg)
+    let out_dir = tmp.path.join("out");
+    let side_html = out_dir.join("diff.html");
+    let side_junit = out_dir.join("diff.junit.xml");
+    let side_sarif = out_dir.join("diff.sarif");
+    let side_csv = out_dir.join("diff.csv");
+    let side_svg = out_dir.join("diff.svg");
+    let reg_out = run_oa(&[
+        "snapshot-diff",
+        &format!("--baseline={}", base_snap.display()),
+        &format!("--candidate={}", slower_snap.display()),
+        "--metric=pareto",
+        "--max-regression-pct=5",
+        "--max-rss-pct=5",
+        "--fail-on-regression",
+        "--theme=auto",
+        &format!("--html={}", side_html.display()),
+        &format!("--junit={}", side_junit.display()),
+        &format!("--sarif={}", side_sarif.display()),
+        &format!("--csv={}", side_csv.display()),
+        &format!("--svg={}", side_svg.display()),
+    ]);
+    assert_eq!(
+        reg_out.status.code(),
+        Some(2),
+        "regressed snapshot-diff must exit 2;\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&reg_out.stdout),
+        String::from_utf8_lossy(&reg_out.stderr)
+    );
+    let reg_txt = String::from_utf8_lossy(&reg_out.stdout);
+    assert!(reg_txt.contains("Verdict : Slower"));
+    assert!(reg_txt.contains("PeakRSS : 10000 KiB -> 14000 KiB (+40.0%)"));
+
+    let html_raw = fs::read_to_string(&side_html).expect("read sidecar html");
+    assert!(html_raw.starts_with("<!DOCTYPE html>"));
+    assert!(html_raw.contains("<svg ") && html_raw.contains("</svg>"));
+    assert!(!html_raw.contains("<script>alert(1)</script>"));
+    assert!(html_raw.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+    let svg_raw = fs::read_to_string(&side_svg).expect("read sidecar svg");
+    assert!(svg_raw.starts_with("<svg ") && svg_raw.ends_with("</svg>\n"));
+
+    let sarif_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&side_sarif).expect("read sidecar sarif"))
+            .expect("valid SARIF JSON");
+    assert_eq!(sarif_json["version"], "2.1.0");
+    let sarif_rules: Vec<&str> = sarif_json["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["ruleId"].as_str())
+        .collect();
+    assert!(
+        sarif_rules.contains(&"OA001") || sarif_rules.contains(&"OA002"),
+        "expected OA001/OA002 in {sarif_rules:?}"
+    );
+
+    // Validate JUnit XML with Python stdlib ElementTree
+    let junit_raw = fs::read_to_string(&side_junit).expect("read sidecar junit");
+    let mut py_xml = Command::new(&py)
+        .args([
+            "-c",
+            "import sys, xml.etree.ElementTree as ET; root = ET.fromstring(sys.stdin.read()); assert root.tag == 'testsuites'; print(len(root.findall('.//failure')))",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn python ET");
+    py_xml
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(junit_raw.as_bytes())
+        .unwrap();
+    let py_xml_out = py_xml.wait_with_output().unwrap();
+    assert!(
+        py_xml_out.status.success(),
+        "JUnit XML validation failed:\nstderr={}",
+        String::from_utf8_lossy(&py_xml_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&py_xml_out.stdout)
+            .trim()
+            .parse::<usize>()
+            .unwrap()
+            >= 1
+    );
+
+    // Primary formats: md (--no-footer), html (--theme light), junit, sarif, csv, svg
+    for (fmt, prefix) in [
+        ("md", "### "),
+        ("html", "<!DOCTYPE html>"),
+        ("junit", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"),
+        ("sarif", "{"),
+        ("csv", "pair,"),
+        ("svg", "<svg "),
+    ] {
+        let out = run_oa(&[
+            "snapshot-diff",
+            &base_snap.to_string_lossy(),
+            &faster_snap.to_string_lossy(),
+            &format!("--format={fmt}"),
+            "--theme=light",
+            "--no-footer",
+        ]);
+        assert!(
+            out.status.success(),
+            "snapshot-diff --format={fmt} failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let body = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            body.contains(prefix),
+            "snapshot-diff --format={fmt} missing '{prefix}': {body}"
+        );
+    }
+
+    // 3. RSS-only regression caught by --max-rss-pct under default wall metric
+    let rss_out = run_oa(&[
+        "snapshot-diff",
+        &base_snap.to_string_lossy(),
+        &rss_only_snap.to_string_lossy(),
+        "--max-rss-pct=10",
+        "--fail-on-regression",
+        "--json",
+    ]);
+    assert_eq!(
+        rss_out.status.code(),
+        Some(2),
+        "RSS guardrail breach must exit 2;\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&rss_out.stdout),
+        String::from_utf8_lossy(&rss_out.stderr)
+    );
+    let rss_json: serde_json::Value = serde_json::from_slice(&rss_out.stdout).unwrap();
+    assert_eq!(rss_json["verdict"], "SLOWER");
+    assert!(rss_json["reason"]
+        .as_str()
+        .unwrap()
+        .contains("RSS guardrail rejected"));
+
+    // 4. --check-output fails on SHA-256 mismatch, and malformed snapshot fails with clear error
+    let sha_out = run_oa(&[
+        "snapshot-diff",
+        &base_snap.to_string_lossy(),
+        &bad_sha_snap.to_string_lossy(),
+        "--check-output",
+    ]);
+    assert_eq!(sha_out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&sha_out.stderr).contains("stdout SHA-256 mismatch"));
+
+    let malformed = snaps.join("malformed.json");
+    fs::write(&malformed, r#"{"schema_version":1,"wall_ms":[]}"#).unwrap();
+    let bad_out = run_oa(&[
+        "snapshot-diff",
+        &base_snap.to_string_lossy(),
+        &malformed.to_string_lossy(),
+    ]);
+    assert_eq!(bad_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&bad_out.stderr).contains("failed to load snapshot"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&bad_out.stderr)
+    );
+
+    // 5. `oa suite --format=csv` and `--csv <FILE>` sidecar validated via Python csv.reader
+    let fast_py = tmp.path.join("fast.py");
+    fs::write(&fast_py, "print('ok')\n").unwrap();
+    let fast_cmd = format!("{py} '{}'", fast_py.to_string_lossy().replace('\\', "/"));
+    let suite_toml = tmp.path.join("suite_csv.toml");
+    fs::write(
+        &suite_toml,
+        format!(
+            "[defaults]\nruns = 4\nwarmup = 1\nthreshold = 200.0\nalpha = 0.01\n\n\
+             [[bench]]\nname = 'parse, \"quoted\"'\nbaseline = \"{fast_cmd}\"\ncandidate = \"{fast_cmd}\"\ntags = [\"core\", \"csv\"]\n"
+        ),
+    )
+    .unwrap();
+
+    let suite_csv_sidecar = out_dir.join("suite.csv");
+    let suite_out = run_oa(&[
+        "suite",
+        &suite_toml.to_string_lossy(),
+        "--format=csv",
+        &format!("--csv={}", suite_csv_sidecar.display()),
+    ]);
+    assert!(
+        suite_out.status.success(),
+        "oa suite --format=csv failed (code {:?}):\nstdout={}\nstderr={}",
+        suite_out.status.code(),
+        String::from_utf8_lossy(&suite_out.stdout),
+        String::from_utf8_lossy(&suite_out.stderr)
+    );
+    let suite_csv_stdout = String::from_utf8_lossy(&suite_out.stdout);
+    assert_eq!(
+        fs::read_to_string(&suite_csv_sidecar).expect("read sidecar suite.csv"),
+        suite_csv_stdout
+    );
+
+    let mut py_csv = Command::new(&py)
+        .args([
+            "-c",
+            "import csv, json, sys; rows = list(csv.reader(sys.stdin)); print(json.dumps(rows))",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn python csv.reader");
+    py_csv
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(suite_csv_stdout.as_bytes())
+        .unwrap();
+    let py_csv_out = py_csv.wait_with_output().unwrap();
+    assert!(
+        py_csv_out.status.success(),
+        "python csv.reader failed on suite CSV:\nstderr={}",
+        String::from_utf8_lossy(&py_csv_out.stderr)
+    );
+    let rows: Vec<Vec<String>> = serde_json::from_slice(&py_csv_out.stdout).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].len(), rows[1].len());
+    assert_eq!(rows[0][0], "name");
+    assert_eq!(rows[1][0], "parse, \"quoted\"");
+    assert_eq!(rows[1][2], "true");
+    assert_eq!(rows[1][21], "core;csv");
+}

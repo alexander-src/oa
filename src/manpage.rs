@@ -19,6 +19,11 @@ oa \- Optimize Anything: cross-language profiling, equivalence-gated benchmarkin
 .RI [ OPTIONS ]
 .br
 .B oa
+.B snapshot\-diff
+.I BASE_SNAPSHOT CAND_SNAPSHOT
+.RI [ OPTIONS ]
+.br
+.B oa
 .B trend
 .I SNAPSHOT_OR_DIR ...
 .RI [ OPTIONS ]
@@ -286,6 +291,40 @@ Supports
 and
 .BR \-\-json .
 .TP
+.B snapshot\-diff \fIBASE_SNAPSHOT\fR \fICAND_SNAPSHOT\fR [OPTIONS]
+Statistically compare two saved benchmark snapshot JSON files offline without executing any commands.
+Reuses
+.BR oa 's
+Mann-Whitney U test, deterministic 95% bootstrap confidence intervals, Peak RSS delta, regression guardrails, and optional stdout SHA-256 verification.
+Exits with code 0 by default, or code 2 when
+.B \-\-fail\-on\-regression
+is set and the candidate verdict is
+.BR Slower .
+Supports
+.BR \-\-baseline ,
+.BR \-\-candidate ,
+.BR \-\-metric " (" wall|rss|pareto ),
+.BR \-\-min\-speedup ,
+.BR \-\-min\-effect\-pct ,
+.BR \-\-max\-regression\-pct ,
+.BR \-\-max\-wall\-regression ,
+.BR \-\-max\-rss\-pct ,
+.BR \-\-max\-rss\-regression ,
+.BR \-\-alpha ,
+.BR \-\-check\-output ,
+.BR \-\-fail\-on\-regression ,
+.BR \-\-format " (" text|json|md|markdown|html|junit|sarif|csv|svg ),
+.BR \-\-html ,
+.BR \-\-junit ,
+.BR \-\-sarif ,
+.BR \-\-csv ,
+.BR \-\-svg ,
+.BR \-\-theme " (" auto|dark|light ),
+.BR \-\-no\-footer ,
+.BR \-o / \-\-out ,
+and
+.BR \-\-json .
+.TP
 .B suite [\fICONFIG\fR] [OPTIONS]
 Run a declarative multi-benchmark suite from
 .I CONFIG
@@ -312,11 +351,12 @@ Supports
 .BR \-\-dry\-run ,
 .BR \-\-fail\-fast ,
 .BR \-\-save\-snapshots ,
-.BR \-\-format " (" text|json|md|markdown|html|sarif|junit ),
+.BR \-\-format " (" text|json|md|markdown|csv|html|sarif|junit ),
+.BR \-\-csv ,
 .BR \-\-html ,
 .BR \-\-sarif ,
 .BR \-\-junit ,
-.BR \-\-theme " (" dark|light ),
+.BR \-\-theme " (" auto|dark|light ),
 .BR \-o / \-\-out ,
 and
 .BR \-\-json .
@@ -396,7 +436,7 @@ roff manual page and write it to stdout or to
 .IR FILE .
 .TP
 .B mcp
-Run the stdio JSON-RPC 2.0 Model Context Protocol (MCP) server supporting both Content-Length and NDJSON framing (19 tools:
+Run the stdio JSON-RPC 2.0 Model Context Protocol (MCP) server supporting both Content-Length and NDJSON framing (20 tools:
 .IR oa_init ,
 .IR oa_profile ,
 .IR oa_evaluate ,
@@ -408,6 +448,7 @@ Run the stdio JSON-RPC 2.0 Model Context Protocol (MCP) server supporting both C
 .IR oa_compare_matrix ,
 .IR oa_bisect ,
 .IR oa_trend ,
+.IR oa_snapshot_diff ,
 .IR oa_profile_diff ,
 .IR oa_suite ,
 .IR oa_verify ,
@@ -485,6 +526,7 @@ and
 .I FILE
 across
 .BR "oa compare" ,
+.BR "oa snapshot\-diff" ,
 .BR "oa suite" ,
 and
 .BR "oa trend" ,
@@ -565,6 +607,8 @@ failed,
 .B oa evaluate
 hit CheatBlocked/BuildFail/TestsFail/EquivalenceFail, or
 .B oa compare \-\-fail\-on\-regression
+or
+.B oa snapshot\-diff \-\-fail\-on\-regression
 observed a statistically significant
 .B Slower
 verdict, or
@@ -590,6 +634,7 @@ Save a portable baseline snapshot on main, gate a candidate against it, and plot
 .nf
 oa compare \-\-save\-snapshot snapshots/v1.json \-\-label v1.0 \-\- "python3 bench.py"
 oa compare \-\-baseline\-snapshot snapshots/v1.json \-\-check\-output \-\-fail\-on\-regression \-\- "python3 bench.py"
+oa snapshot\-diff snapshots/v1.json snapshots/v2.json \-\-fail\-on\-regression \-\-format junit \-\-out diff.junit.xml
 oa trend snapshots/ \-\-sort time \-\-threshold 5 \-\-fail\-on\-regression \-\-format html \-\-out trend.html
 .fi
 .PP
@@ -716,8 +761,11 @@ mod tests {
             "oa_compare_matrix",
             "oa_bisect",
             "oa_trend",
+            "oa_snapshot_diff",
             "oa_profile_diff",
             "oa_suite",
+            "snapshot\\-diff",
+            "\\-\\-max\\-regression\\-pct",
             "profile\\-diff",
             "\\-\\-min\\-delta",
             "\\-\\-inclusive",
