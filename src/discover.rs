@@ -46,7 +46,14 @@ fn find_files_matching(
     } else {
         root.join(subdir)
     };
-    if !start.is_dir() {
+    let start_is_valid = if subdir.is_empty() {
+        start.is_dir()
+    } else {
+        fs::symlink_metadata(&start)
+            .map(|m| m.is_dir())
+            .unwrap_or(false)
+    };
+    if !start_is_valid {
         return Vec::new();
     }
     let mut results = Vec::new();
@@ -76,13 +83,21 @@ fn find_files_matching(
             {
                 continue;
             }
-            if path.is_dir() {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
                 if depth < max_depth {
                     stack.push((path, depth + 1));
                 }
-            } else if path.is_file() && predicate(&path) {
+            } else if ft.is_file() && predicate(&path) {
                 results.push(path);
                 if results.len() >= 12 {
+                    results.sort();
                     return results;
                 }
             }
@@ -105,22 +120,6 @@ fn detect_python_bin() -> &'static str {
     } else {
         "python3"
     }
-}
-
-pub(crate) fn command_in_path(bin: &str) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(bin);
-        if candidate.is_file() {
-            return true;
-        }
-        if cfg!(windows) && dir.join(format!("{bin}.exe")).is_file() {
-            return true;
-        }
-    }
-    false
 }
 
 pub(crate) fn find_local_pytest(root: &Path) -> Option<String> {
@@ -147,7 +146,7 @@ pub(crate) fn find_local_pytest(root: &Path) -> Option<String> {
             return Some((*label).to_string());
         }
     }
-    if command_in_path("pytest") {
+    if crate::runner::command_exists("pytest") {
         return Some("pytest".to_string());
     }
     let py = detect_python_bin();
@@ -1509,5 +1508,30 @@ bench:: app
             .bench_candidates
             .iter()
             .any(|c| c.cmd == "npm run bench" && c.confidence == "high"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_files_matching_ignores_directory_symlink_cycles() {
+        use std::os::unix::fs::symlink;
+
+        let repo = TempRepoDir::new("symlink_cycle");
+        repo.write(&["src", "real_test.py"], "pass\n");
+        let sub = repo.path.join("src");
+        // Create a symlink pointing back to the repository root (cycle) and a symlinked subdir.
+        symlink(&repo.path, sub.join("loop_to_root")).expect("create cyclic symlink");
+        symlink(&sub, repo.path.join("benches")).expect("create symlinked benches dir");
+
+        let found = find_files_matching(&repo.path, "", 8, |p| {
+            p.extension().and_then(|e| e.to_str()) == Some("py")
+        });
+        assert_eq!(found.len(), 1);
+        assert!(found[0].ends_with("real_test.py"));
+
+        // Starting directly on a symlinked subdir must not traverse it.
+        let via_symlink_subdir = find_files_matching(&repo.path, "benches", 4, |p| {
+            p.extension().and_then(|e| e.to_str()) == Some("py")
+        });
+        assert!(via_symlink_subdir.is_empty());
     }
 }

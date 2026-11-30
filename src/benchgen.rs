@@ -49,10 +49,16 @@ fn detect_python_bin() -> &'static str {
     }
 }
 
+const MAX_GO_BENCH_SCAN_DEPTH: usize = 8;
+
 fn detect_go_benchmarks(root: &Path) -> bool {
-    let mut stack = vec![root.to_path_buf()];
+    detect_go_benchmarks_with_max_depth(root, MAX_GO_BENCH_SCAN_DEPTH)
+}
+
+fn detect_go_benchmarks_with_max_depth(root: &Path, max_depth: usize) -> bool {
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
     let mut checked = 0usize;
-    while let Some(dir) = stack.pop() {
+    while let Some((dir, depth)) = stack.pop() {
         if checked >= 200 {
             break;
         }
@@ -66,19 +72,41 @@ fn detect_go_benchmarks(root: &Path) -> bool {
             if name_s.starts_with('.') || matches!(name_s.as_ref(), "vendor" | "node_modules") {
                 continue;
             }
-            if p.is_dir() {
-                stack.push(p);
-            } else if name_s.ends_with("_test.go") {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if depth < max_depth {
+                    stack.push((p, depth + 1));
+                }
+            } else if ft.is_file() && name_s.ends_with("_test.go") {
                 checked += 1;
                 if let Ok(raw) = fs::read_to_string(&p) {
                     if raw.contains("func Benchmark") {
                         return true;
                     }
                 }
+                if checked >= 200 {
+                    break;
+                }
             }
         }
     }
     false
+}
+
+fn venv_python_from_pytest_path(pytest_bin: &Path) -> PathBuf {
+    let is_exe = pytest_bin
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("exe"))
+        .unwrap_or(false);
+    let target_name = if is_exe { "python.exe" } else { "python" };
+    pytest_bin.with_file_name(target_name)
 }
 
 fn detect_cpp_strategy(
@@ -383,9 +411,9 @@ pub fn generate_benchmark(params: BenchGenParams) -> Result<BenchGenReport, Stri
             let (written_src, cmd) = if rel.ends_with(".sh") {
                 let interp = if let Some(ref pbin) = local_pytest {
                     if pbin.starts_with(".venv/") || pbin.starts_with("venv/") {
-                        let venv_py = pbin.replace("pytest", "python");
-                        if root.join(&venv_py).is_file() {
-                            venv_py
+                        let venv_py_rel = venv_python_from_pytest_path(Path::new(pbin));
+                        if root.join(&venv_py_rel).is_file() {
+                            venv_py_rel.to_string_lossy().replace('\\', "/")
                         } else {
                             py.to_string()
                         }
@@ -722,5 +750,81 @@ mod tests {
         let raw_sh = fs::read_to_string(sh_dir.join(".oa/generated_bench.sh")).unwrap();
         assert!(raw_sh.starts_with("#!/usr/bin/env sh"));
         let _ = fs::remove_dir_all(&sh_dir);
+    }
+
+    #[test]
+    fn venv_python_from_pytest_path_only_replaces_filename() {
+        let unix_pytest = Path::new("/work/pytest-bench/.venv/bin/pytest");
+        assert_eq!(
+            venv_python_from_pytest_path(unix_pytest),
+            PathBuf::from("/work/pytest-bench/.venv/bin/python")
+        );
+
+        let rel_pytest = Path::new(".venv/bin/pytest");
+        assert_eq!(
+            venv_python_from_pytest_path(rel_pytest),
+            PathBuf::from(".venv/bin/python")
+        );
+
+        let win_pytest = Path::new("/work/pytest-bench/.venv/Scripts/pytest.exe");
+        assert_eq!(
+            venv_python_from_pytest_path(win_pytest),
+            PathBuf::from("/work/pytest-bench/.venv/Scripts/python.exe")
+        );
+
+        let upper_exe = Path::new(".venv/Scripts/PYTEST.EXE");
+        assert_eq!(
+            venv_python_from_pytest_path(upper_exe),
+            PathBuf::from(".venv/Scripts/python.exe")
+        );
+    }
+
+    #[test]
+    fn detect_go_benchmarks_respects_max_depth_cap() {
+        let root = std::env::temp_dir().join(format!("oa_go_depth_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut cur = root.clone();
+        for lvl in 0..10 {
+            cur = cur.join(format!("d{lvl}"));
+        }
+        fs::create_dir_all(&cur).expect("create deep dirs");
+        fs::write(
+            cur.join("deep_test.go"),
+            "package deep\nimport \"testing\"\nfunc BenchmarkDeep(b *testing.B) {}\n",
+        )
+        .expect("write deep go test");
+
+        // Beyond default depth cap (8), deep file is not scanned.
+        assert!(!detect_go_benchmarks(&root));
+        // With an explicit deeper cap, it is found.
+        assert!(detect_go_benchmarks_with_max_depth(&root, 12));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_go_benchmarks_ignores_directory_symlink_cycles() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("oa_go_symlink_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let sub = root.join("pkg");
+        fs::create_dir_all(&sub).expect("create pkg dir");
+        // Cyclic symlink back to root.
+        symlink(&root, sub.join("loop")).expect("create cyclic symlink");
+
+        // Must terminate immediately and return false when no real benchmark exists.
+        assert!(!detect_go_benchmarks(&root));
+
+        // Adding a real Go benchmark inside pkg is still detected cleanly.
+        fs::write(
+            sub.join("calc_test.go"),
+            "package pkg\nimport \"testing\"\nfunc BenchmarkCalc(b *testing.B) {}\n",
+        )
+        .expect("write calc_test.go");
+        assert!(detect_go_benchmarks(&root));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
