@@ -70,7 +70,7 @@ _oa_completions() {
             --diff-from) choices="baseline best" ;;
             --format)
                 case "${cmd}" in
-                    report) choices="md markdown json svg" ;;
+                    report) choices="md markdown json svg html" ;;
                     diff) choices="patch json stat" ;;
                 esac
                 ;;
@@ -84,7 +84,7 @@ _oa_completions() {
                 COMPREPLY=( $(compgen -d -P "${flag}=" -- "${val}") )
                 return 0
                 ;;
-            --out|--patch|--svg|--diff-svg|--csv|--output-file|--lock|--copy)
+            --out|--patch|--svg|--diff-svg|--html|--csv|--output-file|--lock|--copy)
                 COMPREPLY=( $(compgen -f -P "${flag}=" -- "${val}") )
                 return 0
                 ;;
@@ -119,7 +119,7 @@ _oa_completions() {
             ;;
         --format)
             case "${cmd}" in
-                report) COMPREPLY=( $(compgen -W "md markdown json svg" -- "${cur}") ) ;;
+                report) COMPREPLY=( $(compgen -W "md markdown json svg html" -- "${cur}") ) ;;
                 diff) COMPREPLY=( $(compgen -W "patch json stat" -- "${cur}") ) ;;
             esac
             return 0
@@ -135,7 +135,7 @@ _oa_completions() {
             COMPREPLY=( $(compgen -d -- "${cur}") )
             return 0
             ;;
-        --out|--patch|--svg|--diff-svg|--csv|--output-file|--lock|--copy)
+        --out|--patch|--svg|--diff-svg|--html|--csv|--output-file|--lock|--copy)
             COMPREPLY=( $(compgen -f -- "${cur}") )
             return 0
             ;;
@@ -158,7 +158,7 @@ _oa_completions() {
             COMPREPLY=( $(compgen -W "--path --json --help" -- "${cur}") )
             ;;
         report)
-            COMPREPLY=( $(compgen -W "--format --theme --svg --out --path --help" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "--format --theme --svg --html --out --path --help" -- "${cur}") )
             ;;
         diff)
             COMPREPLY=( $(compgen -W "--format --out --patch --stat --path --json --help" -- "${cur}") )
@@ -182,7 +182,7 @@ _oa_completions() {
             COMPREPLY=( $(compgen -W "--path --json --help" -- "${cur}") )
             ;;
         compare)
-            COMPREPLY=( $(compgen -W "-a --a --cmd-a -b --b --cmd-b --git --bench --build --copy --env --metric --max-rss-regression --max-wall-regression --pairs --warmup --min-speedup --alpha --pin-core --check-output --heap-track --fail-on-regression --markdown --md --no-footer --svg --diff-svg --theme --csv --path --json --help" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "-a --a --cmd-a -b --b --cmd-b --git --git-refs --bench --build --copy --env --metric --max-rss-regression --max-wall-regression --pairs --warmup --min-speedup --alpha --pin-core --check-output --heap-track --fail-on-regression --markdown --md --no-footer --svg --diff-svg --html --theme --csv --path --json --help" -- "${cur}") )
             ;;
         demo)
             COMPREPLY=( $(compgen -W "--json --help" -- "${cur}") )
@@ -226,10 +226,10 @@ _oa() {
         'verify:Fresh end-to-end verification of HEAD vs baseline'
         'status:Inspect live session health, locks, and cumulative gain'
         'ledger:Inspect experiment ledger, Pareto frontier, and dead ends'
-        'report:Generate Markdown, JSON, or dark/light SVG chart report'
+        'report:Generate Markdown, JSON, HTML, or dark/light SVG chart report'
         'diff:Export unified patch between baseline and best'
         'clean:Remove .oa/ shadow worktrees and session state'
-        'compare:Standalone interleaved A/B comparison of two commands or git revisions'
+        'compare:Standalone interleaved A/B or matrix comparison of commands or git revisions'
         'demo:Run a self-contained live demo'
         'doctor:Inspect local profilers, RSS support, and agent configs'
         'setup:Register oa MCP server and SKILL.md for supported coding agents'
@@ -319,9 +319,10 @@ _oa() {
             ;;
         report)
             _arguments \
-                '--format=[Output format]:format:(md markdown json svg)' \
-                '--theme=[SVG color theme]:theme:(dark light)' \
+                '--format=[Output format]:format:(md markdown json svg html)' \
+                '--theme=[Color theme]:theme:(dark light)' \
                 '--svg=[Write SVG report to file]:file:_files' \
+                '--html=[Write HTML report to file]:file:_files' \
                 '--out=[Write report to file]:file:_files' \
                 '--path=[Target repository directory]:directory:_directories' \
                 '(-h --help)'{-h,--help}'[Show help]'
@@ -396,15 +397,16 @@ _oa() {
                 '(-a --a --cmd-a)'{-a,--a,--cmd-a}'=[Command A]:command:' \
                 '(-b --b --cmd-b)'{-b,--b,--cmd-b}'=[Command B]:command:' \
                 '--git=[Compare git revision or range]:rev:' \
-                '--bench=[Benchmark command for --git]:command:' \
+                '--git-refs=[Compare 2+ comma-separated git revisions]:refs:' \
+                '--bench=[Benchmark command for --git / --git-refs]:command:' \
                 '--build=[Build command per worktree]:command:' \
                 '*--copy=[Copy untracked file into detached worktrees]:file:_files' \
                 '*--env=[Set environment variable KEY=VAL]:env:' \
                 '--metric=[Metric to compare]:metric:(wall rss pareto)' \
                 '--max-rss-regression=[Max RSS ratio vs reference]:ratio:' \
                 '--max-wall-regression=[Max wall ratio vs reference]:ratio:' \
-                '--pairs=[Interleaved A/B pairs]:count:' \
-                '--warmup=[Warmup pairs]:count:' \
+                '--pairs=[Interleaved A/B pairs or matrix rounds]:count:' \
+                '--warmup=[Warmup pairs or rounds]:count:' \
                 '--min-speedup=[Minimum 95% CI lower bound]:ratio:' \
                 '--alpha=[Mann-Whitney U alpha threshold]:alpha:' \
                 '--pin-core=[Pin runs to Linux CPU core]:core:' \
@@ -415,8 +417,9 @@ _oa() {
                 '--no-footer[Omit attribution footer from Markdown]' \
                 '--svg=[Write comparison SVG chart]:file:_files' \
                 '--diff-svg=[Write diverging heap diff SVG]:file:_files' \
-                '--theme=[SVG color theme]:theme:(dark light)' \
-                '--csv=[Write raw pair samples as CSV]:file:_files' \
+                '--html=[Write self-contained HTML report]:file:_files' \
+                '--theme=[Color theme]:theme:(dark light)' \
+                '--csv=[Write raw samples as CSV]:file:_files' \
                 '--path=[Working directory or git repo path]:directory:_directories' \
                 '--json[Emit raw JSON output]' \
                 '(-h --help)'{-h,--help}'[Show help]'
@@ -475,10 +478,10 @@ complete -c oa -n "__fish_use_subcommand" -a checkpoint -d "Keep verified optimi
 complete -c oa -n "__fish_use_subcommand" -a verify -d "Fresh end-to-end verification of HEAD vs baseline"
 complete -c oa -n "__fish_use_subcommand" -a status -d "Inspect live session health, locks, and cumulative gain"
 complete -c oa -n "__fish_use_subcommand" -a ledger -d "Inspect experiment ledger, Pareto frontier, and dead ends"
-complete -c oa -n "__fish_use_subcommand" -a report -d "Generate Markdown, JSON, or dark/light SVG chart report"
+complete -c oa -n "__fish_use_subcommand" -a report -d "Generate Markdown, JSON, HTML, or dark/light SVG chart report"
 complete -c oa -n "__fish_use_subcommand" -a diff -d "Export unified patch between baseline and best"
 complete -c oa -n "__fish_use_subcommand" -a clean -d "Remove .oa/ shadow worktrees and session state"
-complete -c oa -n "__fish_use_subcommand" -a compare -d "Standalone interleaved A/B comparison of two commands or git revisions"
+complete -c oa -n "__fish_use_subcommand" -a compare -d "Standalone interleaved A/B or matrix comparison of commands or git revisions"
 complete -c oa -n "__fish_use_subcommand" -a demo -d "Run a self-contained live demo"
 complete -c oa -n "__fish_use_subcommand" -a doctor -d "Inspect local profilers, RSS support, and agent configs"
 complete -c oa -n "__fish_use_subcommand" -a setup -d "Register oa MCP server and SKILL.md for coding agents"
@@ -553,9 +556,10 @@ complete -c oa -n "__fish_seen_subcommand_from ledger status discover" -l json -
 complete -c oa -n "__fish_seen_subcommand_from ledger status discover" -s h -l help -d "Show help"
 
 # report
-complete -c oa -n "__fish_seen_subcommand_from report" -l format -x -a "md markdown json svg" -d "Output format"
-complete -c oa -n "__fish_seen_subcommand_from report" -l theme -x -a "dark light" -d "SVG color theme"
+complete -c oa -n "__fish_seen_subcommand_from report" -l format -x -a "md markdown json svg html" -d "Output format"
+complete -c oa -n "__fish_seen_subcommand_from report" -l theme -x -a "dark light" -d "Color theme"
 complete -c oa -n "__fish_seen_subcommand_from report" -l svg -r -F -d "Write SVG report to file"
+complete -c oa -n "__fish_seen_subcommand_from report" -l html -r -F -d "Write HTML report to file"
 complete -c oa -n "__fish_seen_subcommand_from report" -l out -r -F -d "Write report to file"
 complete -c oa -n "__fish_seen_subcommand_from report" -l path -r -a "(__fish_complete_directories)" -d "Target repository directory"
 complete -c oa -n "__fish_seen_subcommand_from report" -s h -l help -d "Show help"
@@ -624,15 +628,16 @@ complete -c oa -n "__fish_seen_subcommand_from verify" -s h -l help -d "Show hel
 complete -c oa -n "__fish_seen_subcommand_from compare" -s a -l a -l cmd-a -r -d "Command A"
 complete -c oa -n "__fish_seen_subcommand_from compare" -s b -l b -l cmd-b -r -d "Command B"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l git -r -d "Compare git revision or range"
-complete -c oa -n "__fish_seen_subcommand_from compare" -l bench -r -d "Benchmark command for --git"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l git-refs -r -d "Compare 2+ comma-separated git revisions"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l bench -r -d "Benchmark command for --git / --git-refs"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l build -r -d "Build command per worktree"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l copy -r -F -d "Copy untracked file into detached worktrees"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l env -r -d "Set environment variable KEY=VAL"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l metric -x -a "wall rss pareto" -d "Metric to compare"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l max-rss-regression -r -d "Max peak RSS ratio vs reference"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l max-wall-regression -r -d "Max wall ratio vs reference"
-complete -c oa -n "__fish_seen_subcommand_from compare" -l pairs -r -d "Interleaved A/B pairs"
-complete -c oa -n "__fish_seen_subcommand_from compare" -l warmup -r -d "Warmup pairs"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l pairs -r -d "Interleaved A/B pairs or matrix rounds"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l warmup -r -d "Warmup pairs or rounds"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l min-speedup -r -d "Minimum 95% CI lower bound"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l alpha -r -d "Mann-Whitney U alpha"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l pin-core -r -d "Pin runs to Linux CPU core"
@@ -643,8 +648,9 @@ complete -c oa -n "__fish_seen_subcommand_from compare" -l markdown -l md -d "Em
 complete -c oa -n "__fish_seen_subcommand_from compare" -l no-footer -d "Omit attribution footer from Markdown"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l svg -r -F -d "Write comparison SVG chart"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l diff-svg -r -F -d "Write diverging heap diff SVG"
-complete -c oa -n "__fish_seen_subcommand_from compare" -l theme -x -a "dark light" -d "SVG color theme"
-complete -c oa -n "__fish_seen_subcommand_from compare" -l csv -r -F -d "Write raw pair samples as CSV"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l html -r -F -d "Write self-contained HTML report"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l theme -x -a "dark light" -d "Color theme"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l csv -r -F -d "Write raw samples as CSV"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l path -r -a "(__fish_complete_directories)" -d "Working directory or git repo path"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l json -d "Emit raw JSON output"
 complete -c oa -n "__fish_seen_subcommand_from compare" -s h -l help -d "Show help"
@@ -736,6 +742,7 @@ mod tests {
             "bash",
             "zsh",
             "fish",
+            "html",
         ];
         let required_flags_tail = [
             "pairs",
@@ -746,6 +753,8 @@ mod tests {
             "heap-track",
             "check-output",
             "fail-on-regression",
+            "git-refs",
+            "html",
             "agent",
             "out",
             "json",
@@ -798,5 +807,30 @@ mod tests {
             "bash -n failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zsh_and_fish_completion_scripts_pass_syntax_checks_when_installed() {
+        for (bin, shell, ext) in [("zsh", Shell::Zsh, "zsh"), ("fish", Shell::Fish, "fish")] {
+            if !crate::runner::command_exists(bin) {
+                continue;
+            }
+            let script = generate_completions(shell);
+            let tmp =
+                std::env::temp_dir().join(format!("oa_comp_check_{}.{ext}", std::process::id()));
+            std::fs::write(&tmp, &script).expect("write completion script");
+            let out = std::process::Command::new(bin)
+                .arg("-n")
+                .arg(&tmp)
+                .output()
+                .expect("run shell -n");
+            let _ = std::fs::remove_file(&tmp);
+            assert!(
+                out.status.success(),
+                "{bin} -n failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }

@@ -11,17 +11,22 @@ use oa::demo;
 use oa::discover::discover_repo;
 use oa::doctor;
 use oa::guard::{hash_prefix, EquivalencePolicy};
+use oa::html::{render_compare_html, render_matrix_html};
 use oa::mcp;
 use oa::session::{
-    checkpoint_session, clean_session, compare_commands, compare_git_revs, evaluate_session,
-    export_diff, get_ledger, init_session, parse_env_pair, profile_session, render_compare_csv,
-    render_compare_markdown_with_footer, render_markdown_report, render_svg_report, session_status,
-    verify_session, CheckpointAction, CheckpointParams, CompareGitParams, CompareParams,
-    EvalVerdict, EvaluateParams, InitParams, MetricTarget, ProfileParams, VerifyParams,
+    checkpoint_session, clean_session, compare_commands, compare_git_matrix, compare_git_revs,
+    compare_matrix, evaluate_session, export_diff, get_ledger, init_session, parse_env_pair,
+    profile_session, render_compare_csv, render_compare_markdown_with_footer, render_html_report,
+    render_markdown_report, render_matrix_csv, render_matrix_markdown_with_footer,
+    render_svg_report, session_status, verify_session, CheckpointAction, CheckpointParams,
+    CompareGitMatrixParams, CompareGitParams, CompareMatrixParams, CompareParams, EvalVerdict,
+    EvaluateParams, InitParams, MetricTarget, ProfileParams, VerifyParams,
 };
 use oa::setup;
 use oa::stats::BenchVerdict;
-use oa::svg::{render_compare_svg, render_heap_diff_svg, render_profile_diff_svg, SvgTheme};
+use oa::svg::{
+    render_compare_svg, render_heap_diff_svg, render_matrix_svg, render_profile_diff_svg, SvgTheme,
+};
 
 const HELP: &str = "\
 oa - Optimize Anything: cross-language profiling, equivalence-gated benchmarking, and MCP harness
@@ -40,10 +45,10 @@ COMMANDS:
   verify      Fresh end-to-end verification of HEAD vs baseline (CI / PR gate, non-zero exit on fail)
   status      Inspect live session health, Cheat Guard locks, cumulative gain, and diff stat
   ledger      Inspect the experiment ledger, Pareto frontier, and dead ends
-  report      Generate a PR-ready Markdown, JSON, or dark/light SVG chart report
+  report      Generate a PR-ready Markdown, JSON, HTML, or dark/light SVG chart report
   diff        Export the clean unified patch between refs/oa/baseline and refs/oa/best
   clean       Remove .oa/ shadow worktrees and session state (preserves working tree edits)
-  compare     Standalone interleaved A/B comparison of any two commands (no session required)
+  compare     Standalone interleaved A/B or multi-candidate matrix comparison (no session required)
   demo        Run a 4-second self-contained live demo (Cheat Guard, Equivalence Gate, verified speedup)
   doctor      Inspect local profilers (Python, Node, Go, perf, sample), RSS, and agent configs
   setup       Register the oa MCP server and SKILL.md for Claude Code, Antigravity, Cursor, Codex, Gemini CLI
@@ -71,7 +76,7 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
             "USAGE:\n  oa ledger [--path <DIR>] [--json]"
         ),
         "report" => println!(
-            "USAGE:\n  oa report [--format md|json|svg] [--theme dark|light] [--out <FILE>] [--path <DIR>]"
+            "USAGE:\n  oa report [--format md|json|svg|html] [--theme dark|light] [--out <FILE>] [--path <DIR>]"
         ),
         "diff" => println!(
             "USAGE:\n  oa diff [--format patch|json|stat] [--out <FILE>] [--stat] [--path <DIR>] [--json]\n\nExports the unified git diff between refs/oa/baseline and refs/oa/best."
@@ -95,7 +100,7 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
             "USAGE:\n  oa status [--path <DIR>] [--json]"
         ),
         "compare" => println!(
-            "USAGE:\n  oa compare <CMD_A> <CMD_B> [OPTIONS]\n  oa compare --git <REV_A>[..<REV_B>] --bench <CMD> [OPTIONS]\n\nOPTIONS:\n  --git <REV[..REV2]>    Compare git revision vs working tree (or REV1..REV2 in detached worktrees)\n  --bench <CMD>          Benchmark command to run in each revision (required with --git)\n  --build <CMD>          Optional build command run once per worktree before timing\n  --copy <PATH>          Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>        Set environment variable for build and benchmark runs (repeatable)\n  --metric <wall|rss|pareto> Metric to compare: wall (ms, default), rss (peak KiB), or pareto\n  --max-rss-regression <R>   Reject if peak RSS exceeds R x reference\n  --max-wall-regression <R>  Reject if wall time exceeds R x reference\n  --pairs <N>            Interleaved A/B pairs (default 10)\n  --warmup <N>           Warmup pairs (default 2)\n  --min-speedup <RATIO>  Minimum 95% CI lower bound (default 1.03)\n  --alpha <P>            Mann-Whitney U alpha (default 0.01)\n  --pin-core <ID>        Pin runs to Linux CPU core via taskset\n  --check-output         Fail if stdout SHA-256 differs between A and B\n  --heap-track           Linux: capture native peak-live heap diff across A and B\n  --fail-on-regression   Exit non-zero (code 2) if verdict is Slower\n  --markdown             Emit a paste-ready GitHub Markdown comparison table\n  --no-footer            Omit the one-line attribution footer from --markdown output\n  --svg <FILE>           Write a dark/light SVG comparison chart to FILE\n  --diff-svg <FILE>      Write a diverging peak-live heap diff SVG to FILE (requires --heap-track)\n  --theme <dark|light>   SVG chart theme when --svg / --diff-svg is set (default dark)\n  --csv <FILE>           Write raw interleaved pair samples as CSV to FILE\n  --path <DIR>           Working directory or git repository path\n  --json                 Emit raw JSON output"
+            "USAGE:\n  oa compare <CMD_A> <CMD_B> [CMD_C ...] [OPTIONS]\n  oa compare --git <REV_A>[..<REV_B>] --bench <CMD> [OPTIONS]\n  oa compare --git-refs <R1,R2,R3,...> --bench <CMD> [OPTIONS]\n\nOPTIONS:\n  --git <REV[..REV2]>        Compare git revision vs working tree (or REV1..REV2 in detached worktrees)\n  --git-refs <R1,R2,...>     Compare 2+ comma-separated git revisions in a balanced round-robin matrix\n  --bench <CMD>              Benchmark command to run in each revision (required with --git / --git-refs)\n  --build <CMD>              Optional build command run once per worktree before timing\n  --copy <PATH>              Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>            Set environment variable for build and benchmark runs (repeatable)\n  --metric <wall|rss|pareto> Metric to compare: wall (ms, default), rss (peak KiB), or pareto\n  --max-rss-regression <R>   Reject if peak RSS exceeds R x reference\n  --max-wall-regression <R>  Reject if wall time exceeds R x reference\n  --pairs <N>                Interleaved A/B pairs or matrix rounds (default 10)\n  --warmup <N>               Warmup pairs or rounds (default 2)\n  --min-speedup <RATIO>      Minimum 95% CI lower bound (default 1.03)\n  --alpha <P>                Mann-Whitney U alpha (default 0.01)\n  --pin-core <ID>            Pin runs to Linux CPU core via taskset\n  --check-output             Fail if stdout SHA-256 differs from baseline\n  --heap-track               Linux: capture native peak-live heap diff across A and B\n  --fail-on-regression       Exit non-zero (code 2) if verdict is Slower\n  --markdown                 Emit a paste-ready GitHub Markdown comparison table\n  --no-footer                Omit the one-line attribution footer from --markdown output\n  --svg <FILE>               Write a dark/light SVG comparison chart to FILE\n  --diff-svg <FILE>          Write a diverging peak-live heap diff SVG to FILE (requires --heap-track)\n  --html <FILE>              Write a self-contained dark/light HTML report to FILE\n  --theme <dark|light>       Color theme for --svg / --diff-svg / --html (default dark)\n  --csv <FILE>               Write raw interleaved samples as CSV to FILE\n  --path <DIR>               Working directory or git repository path\n  --json                     Emit raw JSON output"
         ),
         "demo" => println!(
             "USAGE:\n  oa demo [--json]\n\nRuns a self-contained 4-second demo in a temporary git repository and cleans up on exit."
@@ -843,6 +848,10 @@ fn run_cli() -> Result<ExitCode, String> {
                         format = "svg".to_string();
                         out_path = Some(take_val(rest, &mut i, inline, "--svg")?);
                     }
+                    "--html" => {
+                        format = "html".to_string();
+                        out_path = Some(take_val(rest, &mut i, inline, "--html")?);
+                    }
                     "--out" => out_path = Some(take_val(rest, &mut i, inline, "--out")?),
                     "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
                     _ => return Err(format!("unknown option '{}' for report", rest[i])),
@@ -856,10 +865,11 @@ fn run_cli() -> Result<ExitCode, String> {
                     serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
                 }
                 "svg" => render_svg_report(path.as_deref(), theme)?,
+                "html" => render_html_report(path.as_deref(), theme)?,
                 "md" | "markdown" => render_markdown_report(path.as_deref())?,
                 _ => {
                     return Err(format!(
-                        "invalid --format '{format}' for report: expected md, markdown, json, or svg"
+                        "invalid --format '{format}' for report: expected md, markdown, json, svg, or html"
                     ));
                 }
             };
@@ -1190,6 +1200,7 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut cmd_a_flag = None;
             let mut cmd_b_flag = None;
             let mut git_spec = None;
+            let mut git_refs_spec = None;
             let mut bench_cmd = None;
             let mut build_cmd = None;
             let mut copy_files = Vec::new();
@@ -1209,6 +1220,7 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut no_footer = false;
             let mut svg_path = None;
             let mut diff_svg_path = None;
+            let mut html_path = None;
             let mut theme = SvgTheme::Dark;
             let mut csv_path = None;
             let mut path = None;
@@ -1234,6 +1246,9 @@ fn run_cli() -> Result<ExitCode, String> {
                         cmd_b_flag = Some(take_val(rest, &mut i, inline, "--cmd-b")?)
                     }
                     "--git" => git_spec = Some(take_val(rest, &mut i, inline, "--git")?),
+                    "--git-refs" => {
+                        git_refs_spec = Some(take_val(rest, &mut i, inline, "--git-refs")?)
+                    }
                     "--bench" => bench_cmd = Some(take_val(rest, &mut i, inline, "--bench")?),
                     "--build" => build_cmd = Some(take_val(rest, &mut i, inline, "--build")?),
                     "--copy" => copy_files.push(take_val(rest, &mut i, inline, "--copy")?),
@@ -1314,6 +1329,7 @@ fn run_cli() -> Result<ExitCode, String> {
                     "--diff-svg" => {
                         diff_svg_path = Some(take_val(rest, &mut i, inline, "--diff-svg")?)
                     }
+                    "--html" => html_path = Some(take_val(rest, &mut i, inline, "--html")?),
                     "--theme" => {
                         let v = take_val(rest, &mut i, inline, "--theme")?;
                         theme = SvgTheme::parse_str(&v)?;
@@ -1331,6 +1347,186 @@ fn run_cli() -> Result<ExitCode, String> {
                 }
                 i += 1;
             }
+            if git_spec.is_some() && git_refs_spec.is_some() {
+                return Err("cannot combine --git and --git-refs".to_string());
+            }
+            if (git_spec.is_some() || git_refs_spec.is_some())
+                && (cmd_a_flag.is_some() || cmd_b_flag.is_some())
+            {
+                return Err("cannot combine --git/--git-refs with --cmd-a/--cmd-b".to_string());
+            }
+
+            let is_matrix_mode = git_refs_spec.is_some()
+                || (git_spec.is_none()
+                    && cmd_a_flag.is_none()
+                    && cmd_b_flag.is_none()
+                    && positional.len() >= 3);
+
+            if is_matrix_mode {
+                if diff_svg_path.is_some() {
+                    return Err(
+                        "--diff-svg is only supported for 2-way comparisons (use --svg or --html for matrix mode)"
+                            .to_string(),
+                    );
+                }
+                let res = if let Some(refs_raw) = git_refs_spec {
+                    let git_refs: Vec<String> = refs_raw
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect();
+                    if git_refs.len() < 2 {
+                        return Err(format!(
+                            "invalid --git-refs '{refs_raw}': expected at least 2 comma-separated git revisions (e.g. --git-refs v1,v2,HEAD)"
+                        ));
+                    }
+                    if bench_cmd.is_some() && !positional.is_empty() {
+                        return Err(format!(
+                            "unexpected positional argument '{}' when --bench is already set",
+                            positional[0]
+                        ));
+                    }
+                    let bcmd = bench_cmd
+                        .or_else(|| (positional.len() == 1).then(|| positional[0].clone()))
+                        .ok_or_else(|| {
+                            "compare --git-refs requires --bench <CMD> (e.g. oa compare --git-refs v1,v2,HEAD --bench \"python3 bench.py\")"
+                                .to_string()
+                        })?;
+                    compare_git_matrix(CompareGitMatrixParams {
+                        path,
+                        git_refs,
+                        bench_cmd: bcmd,
+                        build_cmd,
+                        copy_files,
+                        env_vars,
+                        metric,
+                        max_rss_regression,
+                        max_wall_regression,
+                        pairs,
+                        warmup,
+                        min_speedup,
+                        alpha,
+                        pin_core,
+                        check_output,
+                    })?
+                } else {
+                    compare_matrix(CompareMatrixParams {
+                        path,
+                        commands: positional,
+                        env_vars,
+                        metric,
+                        max_rss_regression,
+                        max_wall_regression,
+                        pairs,
+                        warmup,
+                        min_speedup,
+                        alpha,
+                        pin_core,
+                        check_output,
+                    })?
+                };
+
+                if let Some(ref file) = svg_path {
+                    let svg = render_matrix_svg(&res, theme);
+                    fs::write(file, &svg)
+                        .map_err(|e| format!("failed to write SVG chart to '{file}': {e}"))?;
+                }
+                if let Some(ref file) = html_path {
+                    let html = render_matrix_html(&res, theme);
+                    fs::write(file, &html)
+                        .map_err(|e| format!("failed to write HTML report to '{file}': {e}"))?;
+                }
+                if let Some(ref file) = csv_path {
+                    let csv = render_matrix_csv(&res);
+                    fs::write(file, &csv)
+                        .map_err(|e| format!("failed to write CSV samples to '{file}': {e}"))?;
+                }
+
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                    );
+                } else if as_markdown {
+                    print!("{}", render_matrix_markdown_with_footer(&res, !no_footer));
+                } else {
+                    let unit = res.metric.unit();
+                    println!(
+                        "Matrix  : {} candidates, n={} round-robin rounds (metric {:?})",
+                        res.candidates.len(),
+                        res.rounds,
+                        res.metric
+                    );
+                    if let Some(ref bcmd) = res.bench_cmd {
+                        println!("Bench   : {bcmd}");
+                    }
+                    println!("Fastest : {}", res.fastest_label);
+                    for c in &res.candidates {
+                        let rss_part = match (c.peak_rss_kb, c.rss_delta_pct, c.is_baseline) {
+                            (Some(kb), _, true) => format!(" | RSS {kb} KiB"),
+                            (Some(kb), Some(pct), false) => {
+                                format!(" | RSS {kb} KiB ({pct:+.1}%)")
+                            }
+                            (Some(kb), None, false) => format!(" | RSS {kb} KiB"),
+                            _ => String::new(),
+                        };
+                        if c.is_baseline {
+                            println!(
+                                "  #{:<2} {:>8.2} {unit}  baseline (1.00x){rss_part}  [{}]",
+                                c.rank, c.summary.median_ms, c.label
+                            );
+                        } else {
+                            let eq = if c.matches_baseline_output {
+                                "eq"
+                            } else {
+                                "DIFF"
+                            };
+                            println!(
+                                "  #{:<2} {:>8.2} {unit}  {:>5.2}x (95% CI [{:.2}x, {:.2}x], p={:.4}, {:?}, {eq}){rss_part}  [{}]",
+                                c.rank,
+                                c.summary.median_ms,
+                                c.speedup_vs_baseline,
+                                c.ci95_low,
+                                c.ci95_high,
+                                c.mann_whitney_p,
+                                c.verdict,
+                                c.label
+                            );
+                        }
+                    }
+                    println!(
+                        "Output  : {} (baseline SHA-256 {}..)",
+                        if res.all_outputs_identical {
+                            "all identical SHA-256"
+                        } else {
+                            "differs"
+                        },
+                        hash_prefix(&res.baseline_stdout_sha256, 16)
+                    );
+                    if let Some(ref file) = svg_path {
+                        println!("SVG     : {file}");
+                    }
+                    if let Some(ref file) = html_path {
+                        println!("HTML    : {file}");
+                    }
+                    if let Some(ref file) = csv_path {
+                        println!("CSV     : {file}");
+                    }
+                    for w in &res.warnings {
+                        println!("Warning : {w}");
+                    }
+                }
+                let has_regression = res
+                    .candidates
+                    .iter()
+                    .any(|c| !c.is_baseline && c.verdict == BenchVerdict::Slower);
+                if fail_on_regression && has_regression {
+                    return Ok(ExitCode::from(2));
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
             if diff_svg_path.is_some() {
                 heap_track = true;
             }
@@ -1384,7 +1580,7 @@ fn run_cli() -> Result<ExitCode, String> {
                     }
                     _ => {
                         return Err(
-                            "compare requires two commands (oa compare <CMD_A> <CMD_B>) or --git <REV> --bench <CMD>"
+                            "compare requires 2+ commands (oa compare <CMD_A> <CMD_B> [CMD_C ...]), --git <REV> --bench <CMD>, or --git-refs <R1,R2,...> --bench <CMD>"
                                 .to_string(),
                         );
                     }
@@ -1418,6 +1614,11 @@ fn run_cli() -> Result<ExitCode, String> {
                     fs::write(file, &svg)
                         .map_err(|e| format!("failed to write heap diff SVG to '{file}': {e}"))?;
                 }
+            }
+            if let Some(ref file) = html_path {
+                let html = render_compare_html(&res, theme);
+                fs::write(file, &html)
+                    .map_err(|e| format!("failed to write HTML report to '{file}': {e}"))?;
             }
             if let Some(ref file) = csv_path {
                 let csv = render_compare_csv(&res);
@@ -1509,6 +1710,9 @@ fn run_cli() -> Result<ExitCode, String> {
                     if res.heap_diff.is_some() {
                         println!("DiffSVG : {file}");
                     }
+                }
+                if let Some(ref file) = html_path {
+                    println!("HTML    : {file}");
                 }
                 if let Some(ref file) = csv_path {
                     println!("CSV     : {file}");

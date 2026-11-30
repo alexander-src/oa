@@ -350,3 +350,253 @@ fn cli_rejects_bool_values_avoids_help_hijack_and_runs_init_status_clean() {
     assert_eq!(clean_json["removed_oa_dir"], true);
     assert!(!repo.path.join(".oa").exists());
 }
+
+#[test]
+fn cli_compare_matrix_json_markdown_html_and_two_way_html() {
+    let py = python_bin();
+    let tmp = TempDir::new("compare_matrix_html");
+    tmp.write("c0.py", "print('result=42')\n");
+    tmp.write("c1.py", "print('result=42')\n");
+    tmp.write("c2.py", "print('result=42')\n");
+
+    let cmd0 = format!("{py} c0.py");
+    let cmd1 = format!("{py} c1.py");
+    let cmd2 = format!("{py} c2.py");
+    let path_flag = format!("--path={}", tmp.path_str());
+
+    let html_file = tmp.path.join("matrix.html");
+    let svg_file = tmp.path.join("matrix.svg");
+    let csv_file = tmp.path.join("matrix.csv");
+
+    // 3-command matrix with --json, --html, --svg, --csv, --theme=light, --check-output
+    let out = run_oa(&[
+        "compare",
+        "--pairs=3",
+        "--warmup=1",
+        "--theme=light",
+        "--check-output",
+        "--json",
+        &format!("--html={}", html_file.display()),
+        &format!("--svg={}", svg_file.display()),
+        &format!("--csv={}", csv_file.display()),
+        &path_flag,
+        &cmd0,
+        &cmd1,
+        &cmd2,
+    ]);
+    assert!(
+        out.status.success(),
+        "3-way compare matrix --json failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid matrix JSON");
+    assert_eq!(parsed["rounds"], 3);
+    assert_eq!(parsed["all_outputs_identical"], true);
+    let cands = parsed["candidates"].as_array().expect("candidates array");
+    assert_eq!(cands.len(), 3);
+    assert_eq!(cands[0]["rank"], 1);
+    assert_eq!(cands[1]["rank"], 2);
+    assert_eq!(cands[2]["rank"], 3);
+
+    let rounds = parsed["round_samples"]
+        .as_array()
+        .expect("round_samples array");
+    assert_eq!(rounds.len(), 3);
+    assert_eq!(rounds[0]["order"], serde_json::json!([0, 1, 2]));
+    assert_eq!(rounds[1]["order"], serde_json::json!([1, 2, 0]));
+    assert_eq!(rounds[2]["order"], serde_json::json!([2, 0, 1]));
+
+    let html_text = fs::read_to_string(&html_file).expect("read matrix HTML");
+    assert!(html_text.starts_with("<!DOCTYPE html>"));
+    assert!(html_text.contains("data-theme=\"light\""));
+    assert!(html_text.contains("#ffffff"));
+    assert!(html_text.contains("<svg ") && html_text.contains("</svg>"));
+    assert!(html_text.contains("Interleaved Round Samples"));
+    let html_no_ns = html_text.replace("xmlns=\"http://www.w3.org/2000/svg\"", "");
+    assert!(!html_no_ns.contains("http://") && !html_no_ns.contains("https://"));
+
+    let svg_text = fs::read_to_string(&svg_file).expect("read matrix SVG");
+    assert!(svg_text.starts_with("<svg ") && svg_text.contains("</svg>"));
+
+    let csv_text = fs::read_to_string(&csv_file).expect("read matrix CSV");
+    let csv_lines: Vec<&str> = csv_text.lines().collect();
+    assert_eq!(csv_lines.len(), 4);
+    assert_eq!(csv_lines[0], "round,order,cand_0_ms,cand_1_ms,cand_2_ms");
+    assert!(csv_lines[1].starts_with("1,0-1-2,"));
+    assert!(csv_lines[2].starts_with("2,1-2-0,"));
+    assert!(csv_lines[3].starts_with("3,2-0-1,"));
+
+    // 3-command matrix with --markdown --no-footer
+    let md_out = run_oa(&[
+        "compare",
+        "--pairs=3",
+        "--warmup=0",
+        "--markdown",
+        "--no-footer",
+        &path_flag,
+        &cmd0,
+        &cmd1,
+        &cmd2,
+    ]);
+    assert!(
+        md_out.status.success(),
+        "3-way compare matrix --markdown failed: {}",
+        String::from_utf8_lossy(&md_out.stderr)
+    );
+    let md_text = String::from_utf8_lossy(&md_out.stdout);
+    assert!(md_text.contains("### oa compare matrix"));
+    assert!(md_text.contains("| Rank | Candidate |"));
+    assert!(!md_text.contains("Measured with"));
+
+    // 2-way compare also exports self-contained HTML with --html
+    let two_way_html = tmp.path.join("two_way.html");
+    let two_out = run_oa(&[
+        "compare",
+        "--pairs=3",
+        "--warmup=0",
+        "--theme=dark",
+        &format!("--html={}", two_way_html.display()),
+        &path_flag,
+        &cmd0,
+        &cmd1,
+    ]);
+    assert!(
+        two_out.status.success(),
+        "2-way compare --html failed: {}",
+        String::from_utf8_lossy(&two_out.stderr)
+    );
+    let two_html_text = fs::read_to_string(&two_way_html).expect("read 2-way HTML");
+    assert!(two_html_text.starts_with("<!DOCTYPE html>"));
+    assert!(two_html_text.contains("data-theme=\"dark\""));
+    assert!(two_html_text.contains("#0d1117"));
+    assert!(two_html_text.contains("<svg ") && two_html_text.contains("</svg>"));
+    assert!(two_html_text.contains("Interleaved Pair Samples"));
+}
+
+#[test]
+fn cli_report_html_and_git_refs_matrix_cleanup() {
+    let py = python_bin();
+    let repo = TempDir::new("report_html_and_git_refs");
+    repo.init_git_repo();
+
+    // Commit 1
+    repo.write("bench.py", "print('ver=ok')\n");
+    repo.git(&["add", "bench.py"]);
+    repo.git(&["commit", "-m", "v1"]);
+
+    // Commit 2
+    repo.write("bench.py", "x = 1 + 1\nprint('ver=ok')\n");
+    repo.git(&["add", "bench.py"]);
+    repo.git(&["commit", "-m", "v2"]);
+
+    // Commit 3
+    repo.write("bench.py", "x = 2 + 2\nprint('ver=ok')\n");
+    repo.git(&["add", "bench.py"]);
+    repo.git(&["commit", "-m", "v3"]);
+
+    let path_flag = format!("--path={}", repo.path_str());
+    let bench_flag = format!("--bench={py} bench.py");
+    let git_html = repo.path.join("git_matrix.html");
+
+    // Compare 3 git revisions via --git-refs and verify RAII worktree cleanup.
+    let gm_out = run_oa(&[
+        "compare",
+        "--git-refs=HEAD~2,HEAD~1,HEAD",
+        &bench_flag,
+        "--pairs=3",
+        "--warmup=0",
+        "--check-output",
+        "--json",
+        &format!("--html={}", git_html.display()),
+        &path_flag,
+    ]);
+    assert!(
+        gm_out.status.success(),
+        "compare --git-refs failed: {}",
+        String::from_utf8_lossy(&gm_out.stderr)
+    );
+    let gm_json: serde_json::Value =
+        serde_json::from_slice(&gm_out.stdout).expect("valid git-refs matrix JSON");
+    assert_eq!(gm_json["all_outputs_identical"], true);
+    let gm_cands = gm_json["candidates"].as_array().expect("candidates");
+    assert_eq!(gm_cands.len(), 3);
+    let labels: Vec<&str> = gm_cands
+        .iter()
+        .filter_map(|c| c["label"].as_str())
+        .collect();
+    assert!(labels.iter().any(|l| l.starts_with("HEAD~2 ")));
+    assert!(labels.iter().any(|l| l.starts_with("HEAD~1 ")));
+    assert!(labels.iter().any(|l| l.starts_with("HEAD ")));
+
+    let gm_html_txt = fs::read_to_string(&git_html).expect("read git matrix html");
+    assert!(gm_html_txt.starts_with("<!DOCTYPE html>"));
+    assert!(gm_html_txt.contains("<svg ") && gm_html_txt.contains("</svg>"));
+
+    // Remove the generated untracked file before checking worktrees and initializing oa session.
+    let _ = fs::remove_file(&git_html);
+
+    let wt_out = Command::new("git")
+        .args(["worktree", "list", "--porcelain"])
+        .current_dir(&repo.path)
+        .output()
+        .expect("git worktree list");
+    assert!(wt_out.status.success());
+    let wt_count = String::from_utf8_lossy(&wt_out.stdout)
+        .lines()
+        .filter(|l| l.starts_with("worktree "))
+        .count();
+    assert_eq!(
+        wt_count, 1,
+        "all temporary shadow worktrees from --git-refs must be cleaned up via RAII"
+    );
+
+    // Initialize a session and export `oa report --format=html` in dark and light themes.
+    let init_out = run_oa(&[
+        "init",
+        &bench_flag,
+        "--pairs=3",
+        "--warmup=0",
+        &path_flag,
+        "--json",
+    ]);
+    assert!(
+        init_out.status.success(),
+        "oa init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+
+    let dark_report = repo.path.join("report_dark.html");
+    let rep_dark = run_oa(&[
+        "report",
+        "--format=html",
+        "--theme=dark",
+        &format!("--out={}", dark_report.display()),
+        &path_flag,
+    ]);
+    assert!(
+        rep_dark.status.success(),
+        "oa report --format=html --theme=dark failed: {}",
+        String::from_utf8_lossy(&rep_dark.stderr)
+    );
+    let dark_txt = fs::read_to_string(&dark_report).expect("read dark html report");
+    assert!(dark_txt.starts_with("<!DOCTYPE html>"));
+    assert!(dark_txt.contains("data-theme=\"dark\""));
+    assert!(dark_txt.contains("#0d1117"));
+    assert!(dark_txt.contains("<svg ") && dark_txt.contains("</svg>"));
+    assert!(dark_txt.contains("Equivalence SHA-256"));
+    assert!(dark_txt.contains("Experiment Ledger"));
+    let dark_no_ns = dark_txt.replace("xmlns=\"http://www.w3.org/2000/svg\"", "");
+    assert!(!dark_no_ns.contains("http://") && !dark_no_ns.contains("https://"));
+
+    let rep_light = run_oa(&["report", "--format", "html", "--theme", "light", &path_flag]);
+    assert!(
+        rep_light.status.success(),
+        "oa report --format html --theme light failed: {}",
+        String::from_utf8_lossy(&rep_light.stderr)
+    );
+    let light_txt = String::from_utf8_lossy(&rep_light.stdout);
+    assert!(light_txt.starts_with("<!DOCTYPE html>"));
+    assert!(light_txt.contains("data-theme=\"light\""));
+    assert!(light_txt.contains("#ffffff"));
+    assert!(light_txt.contains("<svg ") && light_txt.contains("</svg>"));
+}
