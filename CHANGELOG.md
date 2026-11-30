@@ -2,6 +2,17 @@
 
 All notable changes to `oa` are documented in this file.
 
+## [0.16.0] - 2026-11-30
+
+### Offline `oa snapshot-diff`, MCP tool #20, and `oa suite` CSV export
+- Added `oa snapshot-diff <BASE_SNAPSHOT> <CAND_SNAPSHOT>` (`src/trend.rs`, `src/main.rs`) to compare two saved benchmark snapshot JSON files offline without executing commands, reusing `oa`'s Mann-Whitney U p-value, deterministic 2,000-resample 95% bootstrap CI, Peak RSS delta, stdout SHA-256 verification (`--check-output`), wall and RSS regression guardrails (`--min-speedup`, `--min-effect-pct`, `--max-regression-pct`, `--max-wall-regression`, `--max-rss-pct`, `--max-rss-regression`, `--fail-on-regression` exiting code 2 on `Slower`), and cross-host or differing-command warnings (#41).
+- Supported all nine output formats (`--format text|json|md|markdown|html|junit|sarif|csv|svg`), `--theme auto|dark|light`, `-o|--out <FILE>`, `--no-footer`, and simultaneous sidecars (`--html`, `--junit`, `--sarif`, `--csv`, `--svg`) on `oa snapshot-diff`, and exposed MCP tool #20 (`oa_snapshot_diff`) in `src/mcp.rs` (#41).
+- Added strict RFC 4180 CSV export to `oa suite` (`--format csv` and `--csv <FILE>` sidecar via `render_suite_csv` with `escape_csv_field` and non-finite float sanitization) and wired `"csv"` format into MCP tool `oa_suite`, synced across Bash/Zsh/Fish/PowerShell completions, `oa man`, and `README.md` (#41).
+
+### Offline `oa snapshot-info` and `oa profile-diff` CSV export
+- Added `oa snapshot-info <SNAPSHOT_OR_DIR...>` (`src/trend.rs`, `src/main.rs`) to inspect metadata, sample distributions (median, p95, IQR, CV%), Peak RSS, output SHA-256 hashes (truncated in text, full in JSON and CSV), host CPU metadata, and ISO-8601 timestamps across one or more saved snapshot JSON files or directories of `.json` snapshots offline, with `--sort none|time|name`, `--format text|json|md|markdown|csv`, `-o|--out <FILE>`, `--csv <FILE>`, and `--json` (#42).
+- Added RFC 4180 CSV export to `oa profile-diff` (`--format csv` and `--csv <FILE>` sidecar via `render_profile_diff_csv` emitting `frame,baseline_pct,candidate_pct,delta_pct,baseline_samples,candidate_samples,status`) and wired `"csv"` into MCP tool `oa_profile_diff`, synced across Bash/Zsh/Fish/PowerShell completions, `oa man`, `README.md`, Python `csv.reader` CLI E2E checks, and fuzz invariants (#42).
+
 ## [0.15.0] - 2026-11-30
 
 ### Standards-compliant JUnit XML reports and GitHub Action `junit-path`
