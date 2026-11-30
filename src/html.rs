@@ -10,8 +10,9 @@ use crate::session::{
 use crate::stats::BenchVerdict;
 use crate::svg::{
     render_bisect_svg, render_compare_svg, render_heap_diff_svg, render_matrix_svg,
-    render_session_svg, SvgTheme,
+    render_session_svg, render_trend_sparkline_svg, SvgTheme,
 };
+use crate::trend::TrendReport;
 
 fn write_escaped_html(out: &mut String, s: &str) {
     let bytes = s.as_bytes();
@@ -1456,6 +1457,199 @@ pub fn render_bisect_html(res: &BisectResult, theme: SvgTheme) -> String {
         out.push_str("        </tbody>\n      </table>\n");
     }
     out.push_str("    </div>\n");
+    write_html_footer(&mut out);
+    out
+}
+
+/// Renders a self-contained dark or light HTML report for a longitudinal `oa trend` analysis.
+pub fn render_trend_html(rep: &TrendReport, theme: SvgTheme) -> String {
+    let chart_svg = render_trend_sparkline_svg(rep, theme);
+    let wall_delta = sanitize_signed(rep.latest_vs_baseline_wall_pct);
+    let wall_tone = if rep.regressed {
+        "tone-bad"
+    } else if wall_delta < -0.5 {
+        "tone-good"
+    } else if wall_delta > 0.5 {
+        "tone-bad"
+    } else {
+        "tone-neutral"
+    };
+    let reg_tone = if rep.regressed {
+        "tone-bad"
+    } else {
+        "tone-good"
+    };
+    let (rss_val, rss_sub, rss_tone) = match rep.latest_vs_baseline_rss_pct {
+        Some(pct) => {
+            let p = sanitize_signed(pct);
+            let tone = if p < -0.5 {
+                "tone-good"
+            } else if p > 0.5 {
+                "tone-bad"
+            } else {
+                "tone-neutral"
+            };
+            (
+                format!("{p:+.1}%"),
+                "latest vs baseline peak RSS".to_string(),
+                tone,
+            )
+        }
+        None => (
+            "n/a".to_string(),
+            "peak RSS not recorded in snapshots".to_string(),
+            "tone-neutral",
+        ),
+    };
+
+    let mut out = String::with_capacity(14_336 + chart_svg.len() + rep.points.len() * 340);
+    write_html_header(
+        &mut out,
+        &format!("oa Performance Trend: {} -> {}", rep.baseline_label, rep.latest_label),
+        &format!(
+            "Longitudinal benchmark trend across {} snapshots ({} metric, threshold >+{:.1}%, alpha={:.3})",
+            rep.snapshot_count,
+            metric_label(rep.metric),
+            sanitize_non_negative(rep.threshold_pct),
+            sanitize_prob(rep.alpha)
+        ),
+        theme,
+    );
+
+    out.push_str("    <section class=\"kpi-grid\">\n");
+    let _ = write!(
+        out,
+        "      <div class=\"kpi-card\">\n\
+         <div class=\"kpi-label\">Latest vs Baseline</div>\n\
+         <div class=\"kpi-value {wall_tone}\">{wall_delta:+.1}%</div>\n\
+         <div class=\"kpi-sub\">"
+    );
+    write_escaped_html(&mut out, &rep.baseline_label);
+    out.push_str(" -&gt; ");
+    write_escaped_html(&mut out, &rep.latest_label);
+    out.push_str("</div>\n</div>\n");
+    let _ = write!(
+        out,
+        "      <div class=\"kpi-card\">\n\
+         <div class=\"kpi-label\">Regressions</div>\n\
+         <div class=\"kpi-value {reg_tone}\">{}</div>\n\
+         <div class=\"kpi-sub\">Gate &gt;+{:.1}% at alpha={:.3}</div>\n\
+         </div>\n",
+        rep.regression_count,
+        sanitize_non_negative(rep.threshold_pct),
+        sanitize_prob(rep.alpha)
+    );
+    let _ = write!(
+        out,
+        "      <div class=\"kpi-card\">\n\
+         <div class=\"kpi-label\">Peak RSS Delta</div>\n\
+         <div class=\"kpi-value {rss_tone}\">"
+    );
+    write_escaped_html(&mut out, &rss_val);
+    out.push_str("</div>\n<div class=\"kpi-sub\">");
+    write_escaped_html(&mut out, &rss_sub);
+    out.push_str("</div>\n</div>\n");
+    let _ = write!(
+        out,
+        "      <div class=\"kpi-card\">\n\
+         <div class=\"kpi-label\">Snapshots Analyzed</div>\n\
+         <div class=\"kpi-value\">{}</div>\n\
+         <div class=\"kpi-sub\">Sort: {:?} | Metric: {:?}</div>\n\
+         </div>\n",
+        rep.snapshot_count, rep.sort, rep.metric
+    );
+    out.push_str("    </section>\n");
+
+    out.push_str("    <section class=\"chart-wrap\">\n");
+    out.push_str(&chart_svg);
+    out.push_str("    </section>\n");
+
+    write_warnings_section(&mut out, &rep.warnings);
+
+    out.push_str("    <h2>Snapshot Series</h2>\n    <div class=\"table-wrap\">\n");
+    out.push_str(
+        "      <table>\n        <thead>\n          <tr>\n\
+         <th class=\"num\">#</th>\n\
+         <th>Label</th>\n\
+         <th>Created (UTC)</th>\n\
+         <th class=\"num\">Median (ms)</th>\n\
+         <th class=\"num\">IQR (ms)</th>\n\
+         <th class=\"num\">vs Base</th>\n\
+         <th class=\"num\">vs Prev</th>\n\
+         <th class=\"num\">p (prev)</th>\n\
+         <th class=\"num\">Peak RSS</th>\n\
+         <th>Status</th>\n\
+         </tr>\n        </thead>\n        <tbody>\n",
+    );
+    for p in &rep.points {
+        let med = sanitize_non_negative(p.wall_median_ms);
+        let iqr = sanitize_non_negative(p.wall_iqr_ms);
+        let d_base = sanitize_signed(p.wall_delta_vs_base_pct);
+        let d_prev = sanitize_signed(p.wall_delta_vs_prev_pct);
+        let p_prev = sanitize_prob(p.p_vs_prev);
+        let (badge_class, status_text) = if p.index == 1 {
+            ("badge-accent", "BASELINE")
+        } else if p.regressed {
+            ("badge-bad", "REGRESSION")
+        } else if p.verdict_vs_base == BenchVerdict::Faster
+            || p.verdict_vs_prev == BenchVerdict::Faster
+        {
+            ("badge-good", "FASTER")
+        } else {
+            ("badge-neutral", "STABLE")
+        };
+
+        let _ = write!(
+            out,
+            "          <tr>\n<td class=\"num\">{}</td>\n<td><code>",
+            p.index
+        );
+        write_escaped_html(&mut out, &p.label);
+        out.push_str("</code></td>\n<td>");
+        write_escaped_html(&mut out, &p.created_at);
+        let _ = write!(
+            out,
+            "</td>\n<td class=\"num\">{med:.2}</td>\n<td class=\"num\">{iqr:.2}</td>\n<td class=\"num\">"
+        );
+        if p.index == 1 {
+            out.push_str("baseline");
+        } else {
+            let _ = write!(out, "{d_base:+.1}%");
+        }
+        out.push_str("</td>\n<td class=\"num\">");
+        if p.index == 1 {
+            out.push('-');
+        } else {
+            let _ = write!(out, "{d_prev:+.1}%");
+        }
+        out.push_str("</td>\n<td class=\"num\">");
+        if p.index == 1 {
+            out.push('-');
+        } else {
+            let _ = write!(out, "{p_prev:.4}");
+        }
+        out.push_str("</td>\n<td class=\"num\">");
+        match (p.peak_rss_median_kib, p.rss_delta_vs_base_pct) {
+            (Some(kb), Some(d)) if p.index > 1 => {
+                let _ = write!(out, "{kb} KiB ({:+.1}%)", sanitize_signed(d));
+            }
+            (Some(kb), _) => {
+                let _ = write!(out, "{kb} KiB");
+            }
+            _ => out.push('-'),
+        }
+        let _ = write!(
+            out,
+            "</td>\n<td><span class=\"badge {badge_class}\">{status_text}</span>"
+        );
+        if !p.regression_reasons.is_empty() {
+            out.push_str("<div class=\"kpi-sub\">");
+            write_escaped_html(&mut out, &p.regression_reasons.join("; "));
+            out.push_str("</div>");
+        }
+        out.push_str("</td>\n</tr>\n");
+    }
+    out.push_str("        </tbody>\n      </table>\n    </div>\n");
     write_html_footer(&mut out);
     out
 }

@@ -48,7 +48,7 @@ _oa_completions() {
         prev="${COMP_WORDS[COMP_CWORD-1]}"
     fi
 
-    local subcommands="init discover benchgen run profile evaluate bench checkpoint verify status ledger report diff clean compare bisect demo doctor setup completions man mcp help"
+    local subcommands="init discover benchgen run profile evaluate bench checkpoint verify status ledger report diff clean compare trend bisect demo doctor setup completions man mcp help"
 
     if [ "${COMP_CWORD}" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "${subcommands} --help --version" -- "${cur}") )
@@ -68,9 +68,11 @@ _oa_completions() {
             --theme) choices="dark light" ;;
             --against) choices="best baseline" ;;
             --diff-from) choices="baseline best" ;;
+            --sort) choices="time name none" ;;
             --format)
                 case "${cmd}" in
                     report) choices="md markdown json svg html csv sarif" ;;
+                    trend) choices="text json md markdown csv html" ;;
                     diff) choices="patch json stat" ;;
                 esac
                 ;;
@@ -84,7 +86,7 @@ _oa_completions() {
                 COMPREPLY=( $(compgen -d -P "${flag}=" -- "${val}") )
                 return 0
                 ;;
-            --out|--patch|--svg|--diff-svg|--html|--csv|--sarif|--output-file|--lock|--copy)
+            --out|--patch|--svg|--diff-svg|--html|--csv|--sarif|--output-file|--lock|--copy|--save-snapshot|--baseline-snapshot)
                 COMPREPLY=( $(compgen -f -P "${flag}=" -- "${val}") )
                 return 0
                 ;;
@@ -123,9 +125,14 @@ _oa_completions() {
             COMPREPLY=( $(compgen -W "baseline best" -- "${cur}") )
             return 0
             ;;
+        --sort)
+            COMPREPLY=( $(compgen -W "time name none" -- "${cur}") )
+            return 0
+            ;;
         --format)
             case "${cmd}" in
                 report) COMPREPLY=( $(compgen -W "md markdown json svg html csv sarif" -- "${cur}") ) ;;
+                trend) COMPREPLY=( $(compgen -W "text json md markdown csv html" -- "${cur}") ) ;;
                 diff) COMPREPLY=( $(compgen -W "patch json stat" -- "${cur}") ) ;;
             esac
             return 0
@@ -141,7 +148,7 @@ _oa_completions() {
             COMPREPLY=( $(compgen -d -- "${cur}") )
             return 0
             ;;
-        -o|--out|--patch|--svg|--diff-svg|--html|--csv|--sarif|--output-file|--lock|--copy)
+        -o|--out|--patch|--svg|--diff-svg|--html|--csv|--sarif|--output-file|--lock|--copy|--save-snapshot|--baseline-snapshot)
             COMPREPLY=( $(compgen -f -- "${cur}") )
             return 0
             ;;
@@ -194,7 +201,14 @@ _oa_completions() {
             COMPREPLY=( $(compgen -W "--path --json --help" -- "${cur}") )
             ;;
         compare)
-            COMPREPLY=( $(compgen -W "-a --a --cmd-a -b --b --cmd-b --git --git-refs --bench --build --copy --env --metric --max-rss-regression --max-wall-regression --pairs --warmup --min-speedup --alpha --pin-core --check-output --heap-track --fail-on-regression --markdown --md --no-footer --svg --diff-svg --html --theme --csv --sarif --path --json --help" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "-a --a --cmd-a -b --b --cmd-b --git --git-refs --save-snapshot --baseline-snapshot --label --bench --build --copy --env --metric --max-rss-regression --max-wall-regression --pairs --warmup --min-speedup --alpha --pin-core --check-output --heap-track --fail-on-regression --markdown --md --no-footer --svg --diff-svg --html --theme --csv --sarif --path --json --help" -- "${cur}") )
+            ;;
+        trend)
+            if [[ "${cur}" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--sort --metric --threshold --alpha --fail-on-regression --format --theme -o --out --json --help" -- "${cur}") )
+            else
+                COMPREPLY=( $(compgen -f -- "${cur}") )
+            fi
             ;;
         bisect)
             COMPREPLY=( $(compgen -W "--good --bad --bench --build --runs --warmup --threshold --alpha --max-rss-regression --check-output --pin-core --copy --env --markdown --html --theme --path --json --help" -- "${cur}") )
@@ -247,7 +261,8 @@ _oa() {
         'report:Generate Markdown, JSON, HTML, CSV, SARIF 2.1.0, or dark/light SVG report'
         'diff:Export unified patch between baseline and best'
         'clean:Remove .oa/ shadow worktrees and session state'
-        'compare:Standalone interleaved A/B or matrix comparison of commands or git revisions'
+        'compare:Standalone interleaved A/B, snapshot, or matrix comparison of commands or git revisions'
+        'trend:Analyze longitudinal performance and RSS trends across saved benchmark snapshots'
         'bisect:Statistically bisect a git commit range to find the first regression'
         'demo:Run a self-contained live demo'
         'doctor:Inspect local profilers, RSS support, and agent configs'
@@ -420,7 +435,10 @@ _oa() {
                 '(-b --b --cmd-b)'{-b,--b,--cmd-b}'=[Command B]:command:' \
                 '--git=[Compare git revision or range]:rev:' \
                 '--git-refs=[Compare 2+ comma-separated git revisions]:refs:' \
-                '--bench=[Benchmark command for --git / --git-refs]:command:' \
+                '--save-snapshot=[Save baseline or single-command distribution snapshot]:file:_files' \
+                '--baseline-snapshot=[Compare candidate against saved baseline snapshot]:file:_files' \
+                '--label=[Label for saved snapshot or candidate]:label:' \
+                '--bench=[Benchmark command for --git / --git-refs / snapshot]:command:' \
                 '--build=[Build command per worktree]:command:' \
                 '*--copy=[Copy untracked file into detached worktrees]:file:_files' \
                 '*--env=[Set environment variable KEY=VAL]:env:' \
@@ -446,6 +464,20 @@ _oa() {
                 '--path=[Working directory or git repo path]:directory:_directories' \
                 '--json[Emit raw JSON output]' \
                 '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        trend)
+            _arguments \
+                '--sort=[Snapshot ordering]:sort:(time name none)' \
+                '--metric=[Metric tracked for regressions]:metric:(wall rss pareto)' \
+                '--threshold=[Regression threshold in percent]:pct:' \
+                '--alpha=[Mann-Whitney U alpha threshold]:alpha:' \
+                '--fail-on-regression[Exit code 2 if any snapshot regresses]' \
+                '--format=[Output format]:format:(text json md markdown csv html)' \
+                '--theme=[Color theme for HTML output]:theme:(dark light)' \
+                '(-o --out)'{-o,--out}'=[Write trend report to file]:file:_files' \
+                '--json[Emit raw JSON output]' \
+                '(-h --help)'{-h,--help}'[Show help]' \
+                '*:snapshot:_files'
             ;;
         bisect)
             _arguments \
@@ -512,7 +544,7 @@ fi
 const FISH_COMPLETIONS: &str = r#"# Fish completion for oa (Optimize Anything)
 # Load with: oa completions fish | source
 
-set -l oa_subcommands init discover benchgen run profile evaluate bench checkpoint verify status ledger report diff clean compare bisect demo doctor setup completions man mcp help
+set -l oa_subcommands init discover benchgen run profile evaluate bench checkpoint verify status ledger report diff clean compare trend bisect demo doctor setup completions man mcp help
 
 complete -c oa -f
 
@@ -531,7 +563,8 @@ complete -c oa -n "__fish_use_subcommand" -a ledger -d "Inspect experiment ledge
 complete -c oa -n "__fish_use_subcommand" -a report -d "Generate Markdown, JSON, HTML, CSV, SARIF 2.1.0, or dark/light SVG report"
 complete -c oa -n "__fish_use_subcommand" -a diff -d "Export unified patch between baseline and best"
 complete -c oa -n "__fish_use_subcommand" -a clean -d "Remove .oa/ shadow worktrees and session state"
-complete -c oa -n "__fish_use_subcommand" -a compare -d "Standalone interleaved A/B or matrix comparison of commands or git revisions"
+complete -c oa -n "__fish_use_subcommand" -a compare -d "Standalone interleaved A/B, snapshot, or matrix comparison"
+complete -c oa -n "__fish_use_subcommand" -a trend -d "Analyze longitudinal performance and RSS trends across snapshots"
 complete -c oa -n "__fish_use_subcommand" -a bisect -d "Statistically bisect a git commit range to find the first regression"
 complete -c oa -n "__fish_use_subcommand" -a demo -d "Run a self-contained live demo"
 complete -c oa -n "__fish_use_subcommand" -a doctor -d "Inspect local profilers, RSS support, and agent configs"
@@ -683,7 +716,10 @@ complete -c oa -n "__fish_seen_subcommand_from compare" -s a -l a -l cmd-a -r -d
 complete -c oa -n "__fish_seen_subcommand_from compare" -s b -l b -l cmd-b -r -d "Command B"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l git -r -d "Compare git revision or range"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l git-refs -r -d "Compare 2+ comma-separated git revisions"
-complete -c oa -n "__fish_seen_subcommand_from compare" -l bench -r -d "Benchmark command for --git / --git-refs"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l save-snapshot -r -F -d "Save baseline or single-command distribution snapshot"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l baseline-snapshot -r -F -d "Compare candidate against saved baseline snapshot"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l label -r -d "Label for saved snapshot or candidate"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l bench -r -d "Benchmark command for --git / --git-refs / snapshot"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l build -r -d "Build command per worktree"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l copy -r -F -d "Copy untracked file into detached worktrees"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l env -r -d "Set environment variable KEY=VAL"
@@ -709,6 +745,19 @@ complete -c oa -n "__fish_seen_subcommand_from compare" -l sarif -r -F -d "Write
 complete -c oa -n "__fish_seen_subcommand_from compare" -l path -r -a "(__fish_complete_directories)" -d "Working directory or git repo path"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l json -d "Emit raw JSON output"
 complete -c oa -n "__fish_seen_subcommand_from compare" -s h -l help -d "Show help"
+
+# trend
+complete -c oa -n "__fish_seen_subcommand_from trend" -F
+complete -c oa -n "__fish_seen_subcommand_from trend" -l sort -x -a "time name none" -d "Snapshot ordering"
+complete -c oa -n "__fish_seen_subcommand_from trend" -l metric -x -a "wall rss pareto" -d "Metric tracked for regressions"
+complete -c oa -n "__fish_seen_subcommand_from trend" -l threshold -r -d "Regression threshold in percent"
+complete -c oa -n "__fish_seen_subcommand_from trend" -l alpha -r -d "Mann-Whitney U alpha"
+complete -c oa -n "__fish_seen_subcommand_from trend" -l fail-on-regression -d "Exit code 2 if any snapshot regresses"
+complete -c oa -n "__fish_seen_subcommand_from trend" -l format -x -a "text json md markdown csv html" -d "Output format"
+complete -c oa -n "__fish_seen_subcommand_from trend" -l theme -x -a "dark light" -d "Color theme for HTML output"
+complete -c oa -n "__fish_seen_subcommand_from trend" -s o -l out -r -F -d "Write trend report to file"
+complete -c oa -n "__fish_seen_subcommand_from trend" -l json -d "Emit raw JSON output"
+complete -c oa -n "__fish_seen_subcommand_from trend" -s h -l help -d "Show help"
 
 # bisect
 complete -c oa -n "__fish_seen_subcommand_from bisect" -l good -r -d "Known-good ancestor git revision"
@@ -792,6 +841,7 @@ mod tests {
             "diff",
             "clean",
             "compare",
+            "trend",
             "bisect",
             "demo",
             "doctor",
@@ -838,6 +888,10 @@ mod tests {
             "check-output",
             "fail-on-regression",
             "git-refs",
+            "save-snapshot",
+            "baseline-snapshot",
+            "label",
+            "sort",
             "html",
             "sarif",
             "good",

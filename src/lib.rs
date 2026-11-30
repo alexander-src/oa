@@ -20,3 +20,4 @@ pub mod setup;
 pub mod sha256;
 pub mod stats;
 pub mod svg;
+pub mod trend;

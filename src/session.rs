@@ -370,7 +370,7 @@ fn cumulative_gain(config: &SessionConfig, baseline: &BaselineRecord) -> f64 {
     }
 }
 
-fn validate_min_speedup(v: f64) -> Result<f64, String> {
+pub(crate) fn validate_min_speedup(v: f64) -> Result<f64, String> {
     if !v.is_finite() || v <= 0.0 {
         return Err(format!(
             "invalid min_speedup '{v}': must be a finite number > 0"
@@ -388,7 +388,10 @@ pub(crate) fn validate_alpha(v: f64) -> Result<f64, String> {
     Ok(v.clamp(0.0001, 0.2))
 }
 
-fn validate_regression_guardrail(name: &str, v: Option<f64>) -> Result<Option<f64>, String> {
+pub(crate) fn validate_regression_guardrail(
+    name: &str,
+    v: Option<f64>,
+) -> Result<Option<f64>, String> {
     match v {
         None => Ok(None),
         Some(x) if !x.is_finite() || x <= 0.0 => {
@@ -399,7 +402,7 @@ fn validate_regression_guardrail(name: &str, v: Option<f64>) -> Result<Option<f6
 }
 
 /// Evaluates primary and paired secondary (wall + RSS) stats and applies regression guardrails.
-fn evaluate_joint_verdict(
+pub(crate) fn evaluate_joint_verdict(
     metric: MetricTarget,
     wall_cmp: ComparisonStats,
     rss_cmp: Option<ComparisonStats>,
@@ -2520,7 +2523,7 @@ pub fn verify_session(params: VerifyParams) -> Result<VerifyReport, String> {
     })
 }
 
-fn collect_noise_warnings(cmp: &ComparisonStats, metric: MetricTarget) -> Vec<String> {
+pub(crate) fn collect_noise_warnings(cmp: &ComparisonStats, metric: MetricTarget) -> Vec<String> {
     let mut warnings = Vec::new();
     if metric == MetricTarget::Wall && cmp.candidate.median_ms < 15.0 {
         warnings.push(format!(
@@ -2749,6 +2752,7 @@ fn run_interleaved_compare(
     dir_a: &Path,
     exec_a: &str,
     label_a: String,
+    git_sha_a: Option<String>,
     dir_b: &Path,
     exec_b: &str,
     label_b: String,
@@ -2764,7 +2768,7 @@ fn run_interleaved_compare(
     pin_core: Option<usize>,
     check_output: bool,
     heap_track: bool,
-) -> Result<CompareResult, String> {
+) -> Result<(CompareResult, crate::trend::BenchmarkSnapshot), String> {
     let min_speedup = validate_min_speedup(min_speedup)?;
     let alpha = validate_alpha(alpha)?;
     let max_rss_regression =
@@ -2957,28 +2961,53 @@ fn run_interleaved_compare(
         None
     };
 
-    Ok(CompareResult {
-        cmd_a: label_a,
-        cmd_b: label_b,
-        bench_cmd,
-        metric,
-        verdict,
-        reason: Some(reason),
-        stats: cmp,
-        secondary_stats,
-        peak_rss_a_kb,
-        peak_rss_b_kb,
-        heap_diff,
-        stdout_sha256_a: sha_a,
-        stdout_sha256_b: sha_b,
-        outputs_identical,
-        pair_samples,
-        warnings,
-    })
+    let snap_rss: Vec<u64> = if !pair_rss_a.is_empty() {
+        pair_rss_a.iter().map(|&v| v.round() as u64).collect()
+    } else {
+        rss_a_samples.clone()
+    };
+    let baseline_snapshot = crate::trend::BenchmarkSnapshot::from_samples(
+        label_a.clone(),
+        exec_a.to_string(),
+        git_sha_a.or_else(|| git::head_sha(dir_a).ok()),
+        runner::collect_host_info(),
+        wall_a,
+        snap_rss,
+        Some(sha_a.clone()),
+    )?;
+
+    Ok((
+        CompareResult {
+            cmd_a: label_a,
+            cmd_b: label_b,
+            bench_cmd,
+            metric,
+            verdict,
+            reason: Some(reason),
+            stats: cmp,
+            secondary_stats,
+            peak_rss_a_kb,
+            peak_rss_b_kb,
+            heap_diff,
+            stdout_sha256_a: sha_a,
+            stdout_sha256_b: sha_b,
+            outputs_identical,
+            pair_samples,
+            warnings,
+        },
+        baseline_snapshot,
+    ))
 }
 
 /// Standalone interleaved A/B comparison of any two shell commands (no `oa init` needed).
 pub fn compare_commands(params: CompareParams) -> Result<CompareResult, String> {
+    compare_commands_with_snapshot(params).map(|(res, _)| res)
+}
+
+/// Runs `compare_commands` and also returns a portable `BenchmarkSnapshot` of baseline command A.
+pub fn compare_commands_with_snapshot(
+    params: CompareParams,
+) -> Result<(CompareResult, crate::trend::BenchmarkSnapshot), String> {
     let cwd = match params.path {
         Some(p) => PathBuf::from(p),
         None => std::env::current_dir().map_err(|e| format!("failed to get cwd: {e}"))?,
@@ -2987,6 +3016,7 @@ pub fn compare_commands(params: CompareParams) -> Result<CompareResult, String> 
         &cwd,
         &params.cmd_a,
         params.cmd_a.clone(),
+        None,
         &cwd,
         &params.cmd_b,
         params.cmd_b.clone(),
@@ -3007,6 +3037,13 @@ pub fn compare_commands(params: CompareParams) -> Result<CompareResult, String> 
 
 /// Zero-setup interleaved A/B comparison between two git revisions (or a git revision vs working tree).
 pub fn compare_git_revs(params: CompareGitParams) -> Result<CompareResult, String> {
+    compare_git_revs_with_snapshot(params).map(|(res, _)| res)
+}
+
+/// Runs `compare_git_revs` and also returns a portable `BenchmarkSnapshot` of baseline revision A.
+pub fn compare_git_revs_with_snapshot(
+    params: CompareGitParams,
+) -> Result<(CompareResult, crate::trend::BenchmarkSnapshot), String> {
     let _ = validate_min_speedup(params.min_speedup)?;
     let _ = validate_alpha(params.alpha)?;
     let _ = validate_regression_guardrail("max_rss_regression", params.max_rss_regression)?;
@@ -3064,6 +3101,7 @@ pub fn compare_git_revs(params: CompareGitParams) -> Result<CompareResult, Strin
         &wt_a,
         &params.bench_cmd,
         label_a,
+        Some(sha_a),
         &dir_b,
         &params.bench_cmd,
         label_b,

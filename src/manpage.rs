@@ -19,6 +19,11 @@ oa \- Optimize Anything: cross-language profiling, equivalence-gated benchmarkin
 .RI [ OPTIONS ]
 .br
 .B oa
+.B trend
+.I SNAPSHOT_OR_DIR ...
+.RI [ OPTIONS ]
+.br
+.B oa
 .B bisect
 .B \-\-good
 .I REF
@@ -209,12 +214,25 @@ Run a standalone balanced interleaved A/B comparison of two commands, a multi-ca
 .IR REV[..REV2]
 .B \-\-bench
 .IR CMD ),
-or a multi-revision git matrix
+a multi-revision git matrix
 .RB ( \-\-git\-refs
 .IR R1,R2,R3,...
 .B \-\-bench
+.IR CMD ),
+a single-command portable baseline snapshot capture
+.RB ( \-\-save\-snapshot
+.IR FILE
+.B \-\-
+.IR CMD ),
+or a candidate comparison against a saved baseline JSON snapshot
+.RB ( \-\-baseline\-snapshot
+.IR FILE
+.B \-\-
 .IR CMD ).
 Supports
+.BR \-\-save\-snapshot ,
+.BR \-\-baseline\-snapshot ,
+.BR \-\-label ,
 .BR \-\-build ,
 .BR \-\-copy ,
 .BR \-\-env ,
@@ -238,6 +256,27 @@ Supports
 .BR \-\-csv ,
 .BR \-\-sarif ,
 .BR \-\-path ,
+and
+.BR \-\-json .
+.TP
+.B trend \fISNAPSHOT_OR_DIR\fR ... [OPTIONS]
+Analyze longitudinal wall-time and Peak RSS trends across 2 or more saved benchmark snapshot JSON files (or directories of
+.B \&.json
+snapshots).
+Computes baseline-relative and step-to-step wall/RSS deltas with Mann-Whitney U p-values and 95% bootstrap confidence intervals, detects both step and cumulative regressions exceeding
+.B \-\-threshold
+percent, and exits with code 2 when
+.B \-\-fail\-on\-regression
+is set.
+Supports
+.BR \-\-sort " (" time|name|none ),
+.BR \-\-metric " (" wall|rss|pareto ),
+.BR \-\-threshold ,
+.BR \-\-alpha ,
+.BR \-\-fail\-on\-regression ,
+.BR \-\-format " (" text|json|md|markdown|csv|html ),
+.BR \-\-theme " (" dark|light ),
+.BR \-o / \-\-out ,
 and
 .BR \-\-json .
 .TP
@@ -419,7 +458,10 @@ hit CheatBlocked/BuildFail/TestsFail/EquivalenceFail, or
 .B oa compare \-\-fail\-on\-regression
 observed a statistically significant
 .B Slower
-verdict.
+verdict, or
+.B oa trend \-\-fail\-on\-regression
+detected a regression exceeding
+.BR \-\-threshold .
 .SH EXAMPLES
 .PP
 Compare two commands with Markdown, HTML, and SARIF output:
@@ -432,6 +474,14 @@ Compare three git revisions in a balanced round-robin matrix:
 .PP
 .nf
 oa compare \-\-git\-refs v1.0,v1.1,HEAD \-\-bench "cargo run \-\-release \-\- input.dat" \-\-html matrix.html
+.fi
+.PP
+Save a portable baseline snapshot on main, gate a candidate against it, and plot longitudinal trends:
+.PP
+.nf
+oa compare \-\-save\-snapshot snapshots/v1.json \-\-label v1.0 \-\- "python3 bench.py"
+oa compare \-\-baseline\-snapshot snapshots/v1.json \-\-check\-output \-\-fail\-on\-regression \-\- "python3 bench.py"
+oa trend snapshots/ \-\-sort time \-\-threshold 5 \-\-fail\-on\-regression \-\-format html \-\-out trend.html
 .fi
 .PP
 Bisect a regression between v1.0 and HEAD:
@@ -521,6 +571,7 @@ mod tests {
             "diff",
             "clean",
             "compare",
+            "trend",
             "bisect",
             "demo",
             "doctor",
@@ -548,6 +599,9 @@ mod tests {
             "bootstrap",
             "Pareto",
             "Cheat Guard",
+            "save\\-snapshot",
+            "baseline\\-snapshot",
+            "\\-\\-sort",
         ] {
             assert!(page.contains(item), "manpage missing '{item}'");
         }

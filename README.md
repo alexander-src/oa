@@ -117,6 +117,11 @@ oa compare "./bin_old input.dat" "./bin_new input.dat" --pairs 15 --check-output
 # Statistically bisect a git commit range in O(log N) steps (never touches your working tree)
 oa bisect --good v1.0 --bad HEAD --bench "python3 bench.py" --threshold 5 --markdown bisect.md --html bisect.html
 
+# Save a portable baseline snapshot on main, gate PRs against it, and track trends over time
+oa compare --save-snapshot snapshots/v1.json --label v1.0 -- "python3 bench.py"
+oa compare --baseline-snapshot snapshots/v1.json --check-output --fail-on-regression -- "python3 bench.py"
+oa trend snapshots/ --sort time --threshold 5 --fail-on-regression --format html --out trend.html
+
 # One-shot profile with source snippets and live Linux peak-heap attribution (no oa init required)
 oa profile "python3 bench.py" --top 10
 oa profile "./target/release/app input.dat" --heap-track
@@ -298,11 +303,11 @@ Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`), `mode:
 | `oa_ledger` | `oa ledger` | Inspect experiment history, Pareto frontier IDs, and ruled-out dead ends |
 | `oa_report` | `oa report` | Export Markdown, JSON, dark/light SVG, offline HTML, RFC 4180 CSV, or SARIF 2.1.0 (`--format md\|json\|svg\|html\|csv\|sarif`) |
 | `oa_diff` | `oa diff` | Export the clean unified patch and diff stat between `refs/oa/baseline` and `refs/oa/best` |
-| `oa_compare` | `oa compare` | Standalone interleaved A/B or 3+ round-robin matrix across commands, `--git <rev>[..<rev2>]`, or `--git-refs <r1,r2,...>` (`--markdown`, `--svg`, `--html`, `--csv`, `--sarif`, `--env`, `--check-output`) |
+| `oa_compare` | `oa compare` | Standalone interleaved A/B, portable snapshot (`--save-snapshot`, `--baseline-snapshot`), or 3+ round-robin matrix across commands, `--git <rev>[..<rev2>]`, or `--git-refs <r1,r2,...>` (`--markdown`, `--svg`, `--html`, `--csv`, `--sarif`, `--env`, `--check-output`) |
 | `oa_doctor` | `oa doctor` | Inspect local hardware, profilers (`python`, `node`, `go`, `cargo`, `perf`, `pahole`, `sample`), RSS support, and agent MCP/skill configs |
 | `oa_clean` | `oa clean [--refs]` | Remove `.oa/` shadow worktrees and session state (requires `confirm: true` via MCP, preserves working tree edits) |
 
-Additional CLI commands (all supporting both `--flag value` and `--flag=value`): `oa bisect` (statistical `O(log N)` git regression bisection with `--good`, `--bad`, `--bench`, `--threshold`, `--max-rss-regression`, `--markdown`, `--html`), `oa run` (autonomous `discover -> benchgen -> profile -> agent -> evaluate -> keep/revert` loop with `--agent claude|codex|gemini|opencode|cmd`, `--metric pareto`, and `--heap-track`), `oa completions <bash|zsh|fish>` (shell completions), `oa man [-o <FILE>]` (Unix `man(1)` roff manual page), `oa demo` (self-contained walkthrough), `oa doctor` (local profiler & agent check), `oa setup` (auto-configure MCP + `SKILL.md`), and `oa clean [--refs]`.
+Additional CLI commands (all supporting both `--flag value` and `--flag=value`): `oa trend` (longitudinal wall/RSS trend analysis and HTML sparkline export across saved snapshot JSON files or directories with `--sort`, `--threshold`, `--fail-on-regression`, and `--format text|json|md|csv|html`), `oa bisect` (statistical `O(log N)` git regression bisection with `--good`, `--bad`, `--bench`, `--threshold`, `--max-rss-regression`, `--markdown`, `--html`), `oa run` (autonomous `discover -> benchgen -> profile -> agent -> evaluate -> keep/revert` loop with `--agent claude|codex|gemini|opencode|cmd`, `--metric pareto`, and `--heap-track`), `oa completions <bash|zsh|fish>` (shell completions), `oa man [-o <FILE>]` (Unix `man(1)` roff manual page), `oa demo` (self-contained walkthrough), `oa doctor` (local profiler & agent check), `oa setup` (auto-configure MCP + `SKILL.md`), and `oa clean [--refs]`.
 
 ## FAQ
 
