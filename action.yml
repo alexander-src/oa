@@ -97,6 +97,10 @@ inputs:
     description: "Optional file path to write a self-contained offline HTML report."
     required: false
     default: ""
+  junit-path:
+    description: "Optional file path to write a standards-compliant JUnit XML report (for CI test reporters)."
+    required: false
+    default: ""
   baseline-snapshot:
     description: "Optional path to a saved baseline JSON snapshot file to compare against in 'compare' mode."
     required: false
@@ -165,6 +169,9 @@ outputs:
   html-path:
     description: "Path to the generated offline HTML report file (empty if not generated)."
     value: ${{ steps.run.outputs.html-path }}
+  junit-path:
+    description: "Path to the generated JUnit XML report file (empty if not generated)."
+    value: ${{ steps.run.outputs.junit-path }}
   snapshot-path:
     description: "Path to the saved portable JSON benchmark snapshot file (empty if not generated)."
     value: ${{ steps.run.outputs.snapshot-path }}
@@ -249,6 +256,7 @@ runs:
         OA_FAIL_REGRESSION: ${{ inputs.fail-on-regression }}
         OA_SARIF_PATH: ${{ inputs.sarif-path }}
         OA_HTML_PATH: ${{ inputs.html-path }}
+        OA_JUNIT_PATH: ${{ inputs.junit-path }}
         OA_BASELINE_SNAPSHOT: ${{ inputs.baseline-snapshot }}
         OA_SAVE_SNAPSHOT: ${{ inputs.save-snapshot }}
         OA_LABEL: ${{ inputs.label }}
@@ -266,7 +274,7 @@ runs:
         OUT_JSON="${RUNNER_TEMP}/oa-result.json"
         rm -f "$OUT_JSON"
 
-        for artifact_path in "$OA_SARIF_PATH" "$OA_HTML_PATH" "$OA_SAVE_SNAPSHOT"; do
+        for artifact_path in "$OA_SARIF_PATH" "$OA_HTML_PATH" "$OA_JUNIT_PATH" "$OA_SAVE_SNAPSHOT"; do
           if [ -n "$artifact_path" ]; then
             mkdir -p "$(dirname "$artifact_path")"
           fi
@@ -300,14 +308,18 @@ runs:
           if [ -n "$OA_HTML_PATH" ]; then
             oa report --format html --path "$OA_PATH" --out "$OA_HTML_PATH" || true
           fi
+          if [ -n "$OA_JUNIT_PATH" ]; then
+            oa report --format junit --path "$OA_PATH" --out "$OA_JUNIT_PATH" || true
+          fi
 
-          "$PY_BIN" - "$OUT_JSON" "$STATUS" "$OA_SARIF_PATH" "$OA_HTML_PATH" <<'PY'
+          "$PY_BIN" - "$OUT_JSON" "$STATUS" "$OA_SARIF_PATH" "$OA_HTML_PATH" "$OA_JUNIT_PATH" <<'PY'
         import json, os, sys
 
         path = sys.argv[1]
         status = int(sys.argv[2])
         sarif_path = sys.argv[3].strip()
         html_path = sys.argv[4].strip()
+        junit_path = sys.argv[5].strip()
         if not os.path.isfile(path) or os.path.getsize(path) == 0:
             print(f"::error::oa verify did not produce JSON output (exit {status}).", file=sys.stderr)
             sys.exit(status or 1)
@@ -350,6 +362,7 @@ runs:
 
         out_sarif = sarif_path if (sarif_path and os.path.isfile(sarif_path)) else ""
         out_html = html_path if (html_path and os.path.isfile(html_path)) else ""
+        out_junit = junit_path if (junit_path and os.path.isfile(junit_path)) else ""
 
         gh_out = os.environ.get("GITHUB_OUTPUT")
         if gh_out:
@@ -364,6 +377,7 @@ runs:
                 out.write(f"outputs-identical={outputs_identical}\n")
                 out.write(f"sarif-path={out_sarif}\n")
                 out.write(f"html-path={out_html}\n")
+                out.write(f"junit-path={out_junit}\n")
                 out.write("snapshot-path=\n")
 
         badge = data.get("badge", "")
@@ -376,6 +390,8 @@ runs:
             summary_md += f"- SARIF report: `{out_sarif}`\n"
         if out_html:
             summary_md += f"- HTML report: `{out_html}`\n"
+        if out_junit:
+            summary_md += f"- JUnit XML report: `{out_junit}`\n"
         gh_summary = os.environ.get("GITHUB_STEP_SUMMARY")
         if gh_summary:
             with open(gh_summary, "a", encoding="utf-8") as sm:
@@ -429,20 +445,24 @@ runs:
           if [ -n "$OA_HTML_PATH" ]; then
             SUITE_ARGS+=(--html "$OA_HTML_PATH")
           fi
+          if [ -n "$OA_JUNIT_PATH" ]; then
+            SUITE_ARGS+=(--junit "$OA_JUNIT_PATH")
+          fi
 
           set +e
           oa suite "$SUITE_CFG" "${SUITE_ARGS[@]}" --json > "$OUT_JSON"
           STATUS=$?
           set -e
 
-          "$PY_BIN" - "$OUT_JSON" "$STATUS" "$OA_SARIF_PATH" "$OA_HTML_PATH" "$OA_SAVE_SNAPSHOTS_DIR" <<'PY'
+          "$PY_BIN" - "$OUT_JSON" "$STATUS" "$OA_SARIF_PATH" "$OA_HTML_PATH" "$OA_JUNIT_PATH" "$OA_SAVE_SNAPSHOTS_DIR" <<'PY'
         import json, os, sys
 
         path = sys.argv[1]
         status = int(sys.argv[2])
         sarif_path = sys.argv[3].strip()
         html_path = sys.argv[4].strip()
-        snaps_dir = sys.argv[5].strip()
+        junit_path = sys.argv[5].strip()
+        snaps_dir = sys.argv[6].strip()
         if not os.path.isfile(path) or os.path.getsize(path) == 0:
             print(f"::error::oa suite did not produce JSON output (exit {status}).", file=sys.stderr)
             sys.exit(status or 1)
@@ -466,6 +486,7 @@ runs:
         outputs_identical = "false" if mismatch_count > 0 else "true"
         out_sarif = sarif_path if (sarif_path and os.path.isfile(sarif_path)) else ""
         out_html = html_path if (html_path and os.path.isfile(html_path)) else ""
+        out_junit = junit_path if (junit_path and os.path.isfile(junit_path)) else ""
         out_snap = snaps_dir if (snaps_dir and os.path.isdir(snaps_dir)) else ""
 
         gh_out = os.environ.get("GITHUB_OUTPUT")
@@ -481,6 +502,7 @@ runs:
                 out.write(f"outputs-identical={outputs_identical}\n")
                 out.write(f"sarif-path={out_sarif}\n")
                 out.write(f"html-path={out_html}\n")
+                out.write(f"junit-path={out_junit}\n")
                 out.write(f"snapshot-path={out_snap}\n")
 
         rows = []
@@ -517,6 +539,8 @@ runs:
             artifacts.append(f"SARIF: `{out_sarif}`")
         if out_html:
             artifacts.append(f"HTML: `{out_html}`")
+        if out_junit:
+            artifacts.append(f"JUnit: `{out_junit}`")
         if out_snap:
             artifacts.append(f"Snapshots: `{out_snap}`")
         if artifacts:
@@ -613,6 +637,7 @@ runs:
                 out.write("outputs-identical=true\n")
                 out.write("sarif-path=\n")
                 out.write("html-path=\n")
+                out.write("junit-path=\n")
                 out.write(f"snapshot-path={out_snap}\n")
 
         md = (
@@ -636,6 +661,9 @@ runs:
         fi
         if [ -n "$OA_HTML_PATH" ]; then
           EXTRA_ARGS+=(--html "$OA_HTML_PATH")
+        fi
+        if [ -n "$OA_JUNIT_PATH" ]; then
+          EXTRA_ARGS+=(--junit "$OA_JUNIT_PATH")
         fi
         if [ -n "$OA_SAVE_SNAPSHOT" ]; then
           EXTRA_ARGS+=(--save-snapshot "$OA_SAVE_SNAPSHOT")
@@ -720,7 +748,7 @@ runs:
           exit "$STATUS"
         fi
 
-        "$PY_BIN" - "$OUT_JSON" "$OA_FAIL_REGRESSION" "$OA_MODE" "$OA_LABEL_A" "$OA_LABEL_B" "$OA_BASE_REF" "$OA_HEAD_REF" "$OA_SARIF_PATH" "$OA_HTML_PATH" "$OA_SAVE_SNAPSHOT" <<'PY'
+        "$PY_BIN" - "$OUT_JSON" "$OA_FAIL_REGRESSION" "$OA_MODE" "$OA_LABEL_A" "$OA_LABEL_B" "$OA_BASE_REF" "$OA_HEAD_REF" "$OA_SARIF_PATH" "$OA_HTML_PATH" "$OA_JUNIT_PATH" "$OA_SAVE_SNAPSHOT" <<'PY'
         import json, os, sys
 
         path = sys.argv[1]
@@ -732,7 +760,8 @@ runs:
         head_ref = sys.argv[7].strip()
         sarif_path = sys.argv[8].strip()
         html_path = sys.argv[9].strip()
-        save_snapshot = sys.argv[10].strip()
+        junit_path = sys.argv[10].strip()
+        save_snapshot = sys.argv[11].strip()
 
         if not os.path.isfile(path) or os.path.getsize(path) == 0:
             print("::error::oa compare did not produce JSON output.", file=sys.stderr)
@@ -785,6 +814,7 @@ runs:
 
         out_sarif = sarif_path if (sarif_path and os.path.isfile(sarif_path)) else ""
         out_html = html_path if (html_path and os.path.isfile(html_path)) else ""
+        out_junit = junit_path if (junit_path and os.path.isfile(junit_path)) else ""
         out_snap = save_snapshot if (save_snapshot and os.path.isfile(save_snapshot)) else ""
 
         gh_out = os.environ.get("GITHUB_OUTPUT")
@@ -800,6 +830,7 @@ runs:
                 out.write(f"outputs-identical={'true' if outputs_identical else 'false'}\n")
                 out.write(f"sarif-path={out_sarif}\n")
                 out.write(f"html-path={out_html}\n")
+                out.write(f"junit-path={out_junit}\n")
                 out.write(f"snapshot-path={out_snap}\n")
 
         rows = [
@@ -826,6 +857,8 @@ runs:
             artifacts.append(f"SARIF: `{out_sarif}`")
         if out_html:
             artifacts.append(f"HTML: `{out_html}`")
+        if out_junit:
+            artifacts.append(f"JUnit: `{out_junit}`")
         if out_snap:
             artifacts.append(f"Snapshot: `{out_snap}`")
         if artifacts:

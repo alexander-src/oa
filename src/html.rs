@@ -2747,6 +2747,7 @@ mod tests {
                 warnings: Vec::new(),
                 snapshot_path: None,
             }],
+            filtered_out_benches: Vec::new(),
             env_warnings: vec![format!("env {xss}")],
         };
 

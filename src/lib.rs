@@ -12,6 +12,7 @@ pub mod git;
 pub mod guard;
 pub mod heaptrack;
 pub mod html;
+pub mod junit;
 pub mod manpage;
 pub mod mcp;
 pub mod profile_diff;

@@ -199,8 +199,10 @@ self-contained offline HTML
 .RB ( html ),
 RFC 4180 CSV
 .RB ( csv ),
-or SARIF 2.1.0 JSON
-.RB ( sarif ).
+SARIF 2.1.0 JSON
+.RB ( sarif ),
+or JUnit XML
+.RB ( junit ).
 Supports
 .BR \-\-format ,
 .BR \-\-theme " (" dark|light ),
@@ -208,7 +210,8 @@ Supports
 .BR \-\-html ,
 .BR \-\-csv ,
 .BR \-\-sarif ,
-.BR \-\-out ,
+.BR \-\-junit ,
+.BR \-o / \-\-out ,
 and
 .BR \-\-path .
 .TP
@@ -250,6 +253,7 @@ or a candidate comparison against a saved baseline JSON snapshot
 .B \-\-
 .IR CMD ).
 Supports
+.BR \-\-matrix ,
 .BR \-\-save\-snapshot ,
 .BR \-\-baseline\-snapshot ,
 .BR \-\-label ,
@@ -267,6 +271,8 @@ Supports
 .BR \-\-check\-output ,
 .BR \-\-heap\-track ,
 .BR \-\-fail\-on\-regression ,
+.BR \-\-format " (" text|json|md|markdown|sarif|junit ),
+.BR \-o / \-\-out ,
 .BR \-\-markdown ,
 .BR \-\-no\-footer ,
 .BR \-\-svg ,
@@ -275,6 +281,7 @@ Supports
 .BR \-\-theme ,
 .BR \-\-csv ,
 .BR \-\-sarif ,
+.BR \-\-junit ,
 .BR \-\-path ,
 and
 .BR \-\-json .
@@ -305,9 +312,10 @@ Supports
 .BR \-\-dry\-run ,
 .BR \-\-fail\-fast ,
 .BR \-\-save\-snapshots ,
-.BR \-\-format " (" text|json|md|markdown|html|sarif ),
+.BR \-\-format " (" text|json|md|markdown|html|sarif|junit ),
 .BR \-\-html ,
 .BR \-\-sarif ,
+.BR \-\-junit ,
 .BR \-\-theme " (" dark|light ),
 .BR \-o / \-\-out ,
 and
@@ -328,7 +336,8 @@ Supports
 .BR \-\-threshold ,
 .BR \-\-alpha ,
 .BR \-\-fail\-on\-regression ,
-.BR \-\-format " (" text|json|md|markdown|csv|html ),
+.BR \-\-format " (" text|json|md|markdown|csv|html|junit ),
+.BR \-\-junit ,
 .BR \-\-theme " (" dark|light ),
 .BR \-o / \-\-out ,
 and
@@ -410,7 +419,7 @@ and
 Print top-level or subcommand usage help.
 .SH REPORT FORMATS
 .B oa report \-\-format
-supports six output formats:
+supports seven output formats:
 .TP
 .B md, markdown
 PR-ready GitHub-flavored Markdown with host metadata, equivalence SHA-256, summary table, experiment ledger, dead ends, and reproduction commands.
@@ -461,6 +470,25 @@ Cheat Guard violation (locked test, benchmark, or oracle file modified or delete
 Absolute wall-time or peak RSS performance budget exceeded in
 .BR "oa suite" .
 .RE
+.TP
+.B junit
+Standards-compliant XML 1.0 JUnit report
+.RB ( <testsuites> / <testsuite> / <testcase> )
+consumable by GitHub Actions test reporters, GitLab CI, Jenkins, and Azure DevOps.
+Also supported via
+.B \-\-format junit
+and
+.B \-\-junit
+.I FILE
+across
+.BR "oa compare" ,
+.BR "oa suite" ,
+and
+.BR "oa trend" ,
+recording speedup, RSS delta, 95% confidence interval, and Mann-Whitney p-value in
+.B <properties>
+and mapping gate failures to rule types
+.BR OA001 .. OA005 .
 .SH STATISTICAL METHODOLOGY
 .IP \(bu 2
 .B Balanced Interleaved A/B Pairs:
@@ -692,6 +720,9 @@ mod tests {
             "\\-\\-inclusive",
             "\\-\\-init",
             "powershell",
+            "junit",
+            "\\-\\-junit",
+            "\\-\\-matrix",
         ] {
             assert!(page.contains(item), "manpage missing '{item}'");
         }

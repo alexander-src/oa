@@ -12,7 +12,7 @@
 
 Ask a coding agent to "make this faster" and it usually does one of four things: edits a test assertion, keeps a change inside run-to-run noise, breaks an edge case, or buys 10% less wall time at the cost of +40% RAM.
 
-`oa` is a single Rust binary (`1.6 MB`, `#![forbid(unsafe_code)]`, 2 direct dependencies) that runs as a local CLI, a stdio MCP server, and a reusable GitHub Action. It locks tests and benchmark scripts with SHA-256 hashes (Cheat Guard), verifies exact stdout/file output equivalence, profiles Python (scripts, `-m`, and inline `-c`), Node.js, Go, Linux `perf` (with ELF `file:line` snippets and live `LD_PRELOAD` peak-heap attribution via `--heap-track`), and macOS `sample`, runs balanced interleaved A/B pairs and cyclic round-robin matrices against detached git shadow worktrees, bisects git performance regressions in `O(log N)` steps (`oa bisect`), gates wall time and peak RSS jointly (`--metric pareto`), and exports Markdown tables, dark/light SVG charts, offline HTML reports, RFC 4180 CSV, SARIF 2.1.0, and git patches.
+`oa` is a single Rust binary (`1.6 MB`, `#![forbid(unsafe_code)]`, 2 direct dependencies) that runs as a local CLI, a stdio MCP server, and a reusable GitHub Action. It locks tests and benchmark scripts with SHA-256 hashes (Cheat Guard), verifies exact stdout/file output equivalence, profiles Python (scripts, `-m`, and inline `-c`), Node.js, Go, Linux `perf` (with ELF `file:line` snippets and live `LD_PRELOAD` peak-heap attribution via `--heap-track`), and macOS `sample`, runs balanced interleaved A/B pairs and cyclic round-robin matrices against detached git shadow worktrees, bisects git performance regressions in `O(log N)` steps (`oa bisect`), gates wall time and peak RSS jointly (`--metric pareto`), and exports Markdown tables, dark/light SVG charts, offline HTML reports, RFC 4180 CSV, SARIF 2.1.0, JUnit XML, and git patches.
 
 ## Quick start
 
@@ -81,12 +81,13 @@ oa checkpoint --revert --hypothesis "switch lexer to finditer" --dead-end "0.96x
 # End-to-end verification gate (exits non-zero on tamper, test failure, or noise)
 oa verify --pairs 20
 
-# Export Markdown, SVG, offline HTML, RFC 4180 CSV, SARIF 2.1.0, and a clean git patch
+# Export Markdown, SVG, offline HTML, RFC 4180 CSV, SARIF 2.1.0, JUnit XML, and a clean git patch
 oa report --out REPORT.md
 oa report --format svg --theme dark --out bench.svg
 oa report --format html --theme light --out report.html
 oa report --format csv --out ledger.csv
 oa report --format sarif --out oa.sarif
+oa report --format junit --out junit.xml
 oa diff --out optimization.patch
 
 # Remove .oa/ worktrees and refs once your patch is committed (preserves working tree edits)
@@ -105,7 +106,7 @@ Need a quick interleaved comparison, git regression bisect, or hotspot profile w
 
 ```bash
 # Compare your working tree (or a branch) against main in detached worktrees
-oa compare --git main --bench "cargo run --release" --build "cargo build --release" --pairs 15 --check-output --markdown --svg compare.svg --html compare.html --csv pairs.csv --sarif gate.sarif
+oa compare --git main --bench "cargo run --release" --build "cargo build --release" --pairs 15 --check-output --markdown --svg compare.svg --html compare.html --csv pairs.csv --sarif gate.sarif --junit junit.xml
 
 # Compare 3+ commands or git revisions in a cyclic round-robin matrix (cancels host drift)
 oa compare "python3 v1.py" "python3 v2.py" "python3 v3.py" --pairs 12 --check-output --markdown --html matrix.html
@@ -124,7 +125,7 @@ oa trend snapshots/ --sort time --threshold 5 --fail-on-regression --format html
 
 # Gate a multi-benchmark suite and absolute wall/RSS budgets from oa.toml
 oa suite --init
-oa suite oa.toml --save-snapshots snapshots/ --format html --out suite.html
+oa suite oa.toml --save-snapshots snapshots/ --format html --out suite.html --junit suite-junit.xml
 oa suite oa.toml --tag critical --format sarif --out suite.sarif
 
 # One-shot profile with source snippets and live Linux peak-heap attribution (no oa init required)
@@ -259,7 +260,7 @@ Running `oa report --format svg --theme dark` on a multi-step session (such as `
 | Native Linux peak-live heap attribution (`--heap-track`) | Yes | No | No | No |
 | Stdio MCP server + `SKILL.md` for coding agents | Yes (19 tools) | No | No | No |
 | Statistical git regression bisection (`oa bisect`) | Yes (`O(log N)`) | No | No | No |
-| Markdown, SVG, offline HTML, CSV, SARIF 2.1.0, and git patch export | Yes | Markdown / CSV | HTML / JSON | No |
+| Markdown, SVG, offline HTML, CSV, SARIF 2.1.0, JUnit XML, and git patch export | Yes | Markdown / CSV | HTML / JSON | No |
 
 ### Supported profiler backends
 
@@ -290,7 +291,7 @@ Drop `uses: alexander-src/oa@v0.14.0` into any workflow to gate pull requests ag
     fail-on-regression: true
 ```
 
-Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`, single-command baseline capture via `save-snapshot`, or candidate gating against `baseline-snapshot`), `mode: verify` (verifies an active `.oa/` session against `refs/oa/baseline`), and `mode: suite` (runs an `oa.toml` benchmark suite via `suite-config`, `suite-filter`, `suite-tag`, `suite-fail-fast`, and `save-snapshots-dir`), plus optional `sarif-path`, `html-path`, `baseline-snapshot`, `save-snapshot`, `label`, `copy-files`, `env`, `label-a`, and `label-b` inputs. See [`action.yml`](action.yml) for all inputs and outputs (`verdict`, `ratio`, `p-value`, `wall-change-pct`, `rss-change-pct`, `peak-rss-a-kb`, `peak-rss-b-kb`, `outputs-identical`, `sarif-path`, `html-path`, `snapshot-path`).
+Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`, single-command baseline capture via `save-snapshot`, or candidate gating against `baseline-snapshot`), `mode: verify` (verifies an active `.oa/` session against `refs/oa/baseline`), and `mode: suite` (runs an `oa.toml` benchmark suite via `suite-config`, `suite-filter`, `suite-tag`, `suite-fail-fast`, and `save-snapshots-dir`), plus optional `sarif-path`, `html-path`, `junit-path`, `baseline-snapshot`, `save-snapshot`, `label`, `copy-files`, `env`, `label-a`, and `label-b` inputs. See [`action.yml`](action.yml) for all inputs and outputs (`verdict`, `ratio`, `p-value`, `wall-change-pct`, `rss-change-pct`, `peak-rss-a-kb`, `peak-rss-b-kb`, `outputs-identical`, `sarif-path`, `html-path`, `junit-path`, `snapshot-path`).
 
 ## MCP & CLI
 
@@ -307,18 +308,18 @@ Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`, single-
 | `oa_verify` | `oa verify` | Fresh end-to-end verification of `HEAD` vs `refs/oa/baseline` with CI exit code and badge |
 | `oa_status` | `oa status` | Live session metric, cumulative gain, Cheat Guard lock health, dirty files, diff stat |
 | `oa_ledger` | `oa ledger` | Inspect experiment history, Pareto frontier IDs, and ruled-out dead ends |
-| `oa_report` | `oa report` | Export Markdown, JSON, dark/light SVG, offline HTML, RFC 4180 CSV, or SARIF 2.1.0 (`--format md\|json\|svg\|html\|csv\|sarif`) |
+| `oa_report` | `oa report` | Export Markdown, JSON, dark/light SVG, offline HTML, RFC 4180 CSV, SARIF 2.1.0, or JUnit XML (`--format md\|json\|svg\|html\|csv\|sarif\|junit`) |
 | `oa_diff` | `oa diff` | Export the clean unified patch and diff stat between `refs/oa/baseline` and `refs/oa/best` |
 | `oa_compare` | `oa compare` | Standalone interleaved A/B across two commands, `--git <rev>[..<rev2>]`, or portable snapshots (`--save-snapshot`, `--baseline-snapshot`, `--label`) |
 | `oa_compare_matrix` | `oa compare` (3+ / `--git-refs`) | Multi-candidate cyclic round-robin matrix across 2+ commands or git revisions with statistical ranking |
 | `oa_bisect` | `oa bisect` | Statistical `O(log N)` git regression bisection across `good..bad` using detached shadow worktrees |
 | `oa_trend` | `oa trend` | Longitudinal wall-time and Peak RSS trend analysis and regression gating across 2+ saved snapshots |
 | `oa_profile_diff` | `oa profile-diff` | Side-by-side hotspot diff across two `oa profile` JSON reports or folded stack files (text, JSON, Markdown, HTML) |
-| `oa_suite` | `oa suite` | Run a declarative multi-benchmark suite and absolute wall/RSS budgets from `oa.toml` (text, JSON, Markdown, HTML, SARIF) |
+| `oa_suite` | `oa suite` | Run a declarative multi-benchmark suite and absolute wall/RSS budgets from `oa.toml` (text, JSON, Markdown, HTML, SARIF, JUnit XML) |
 | `oa_doctor` | `oa doctor` | Inspect local hardware, profilers (`python`, `node`, `go`, `cargo`, `perf`, `pahole`, `sample`), RSS support, host stability audit, and agent MCP/skill configs |
 | `oa_clean` | `oa clean [--refs]` | Remove `.oa/` shadow worktrees and session state (requires `confirm: true` via MCP, preserves working tree edits) |
 
-Additional CLI commands (all supporting both `--flag value` and `--flag=value`): `oa trend` (longitudinal wall/RSS trend analysis and HTML sparkline export across saved snapshot JSON files or directories with `--sort`, `--threshold`, `--fail-on-regression`, and `--format text|json|md|csv|html`), `oa bisect` (statistical `O(log N)` git regression bisection with `--good`, `--bad`, `--bench`, `--threshold`, `--max-rss-regression`, `--markdown`, `--html`), `oa run` (autonomous `discover -> benchgen -> profile -> agent -> evaluate -> keep/revert` loop with `--agent claude|codex|gemini|opencode|cmd`, `--metric pareto`, and `--heap-track`), `oa completions <bash|zsh|fish|powershell>` (shell completions), `oa man [-o <FILE>]` (Unix `man(1)` roff manual page), `oa demo` (self-contained walkthrough), `oa doctor` (local profiler & agent check), `oa setup` (auto-configure MCP + `SKILL.md`), and `oa clean [--refs]`.
+Additional CLI commands (all supporting both `--flag value` and `--flag=value`): `oa trend` (longitudinal wall/RSS trend analysis and HTML/JUnit export across saved snapshot JSON files or directories with `--sort`, `--threshold`, `--fail-on-regression`, and `--format text|json|md|csv|html|junit`), `oa bisect` (statistical `O(log N)` git regression bisection with `--good`, `--bad`, `--bench`, `--threshold`, `--max-rss-regression`, `--markdown`, `--html`), `oa run` (autonomous `discover -> benchgen -> profile -> agent -> evaluate -> keep/revert` loop with `--agent claude|codex|gemini|opencode|cmd`, `--metric pareto`, and `--heap-track`), `oa completions <bash|zsh|fish|powershell>` (shell completions), `oa man [-o <FILE>]` (Unix `man(1)` roff manual page), `oa demo` (self-contained walkthrough), `oa doctor` (local profiler & agent check), `oa setup` (auto-configure MCP + `SKILL.md`), and `oa clean [--refs]`.
 
 ## FAQ
 

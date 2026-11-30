@@ -30,6 +30,7 @@ pub enum SuiteFormat {
     Markdown,
     Html,
     Sarif,
+    Junit,
 }
 
 impl SuiteFormat {
@@ -40,8 +41,9 @@ impl SuiteFormat {
             "md" | "markdown" => Ok(Self::Markdown),
             "html" => Ok(Self::Html),
             "sarif" => Ok(Self::Sarif),
+            "junit" => Ok(Self::Junit),
             other => Err(format!(
-                "invalid --format '{other}' for suite: expected text, json, md, markdown, html, or sarif"
+                "invalid --format '{other}' for suite: expected text, json, md, markdown, html, sarif, or junit"
             )),
         }
     }
@@ -239,6 +241,8 @@ pub struct SuiteReport {
     pub error_count: usize,
     pub skipped_count: usize,
     pub results: Vec<SuiteBenchResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filtered_out_benches: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_warnings: Vec<String>,
 }
@@ -1235,11 +1239,15 @@ pub fn run_suite(params: SuiteRunParams) -> Result<SuiteReport, String> {
         .to_path_buf();
 
     let total_benches = config.benches.len();
-    let selected: Vec<&SuiteBenchConfig> = config
-        .benches
-        .iter()
-        .filter(|b| bench_matches_filters(b, &params.filters, &params.tags))
-        .collect();
+    let mut selected: Vec<&SuiteBenchConfig> = Vec::with_capacity(total_benches);
+    let mut filtered_out_benches: Vec<String> = Vec::new();
+    for b in &config.benches {
+        if bench_matches_filters(b, &params.filters, &params.tags) {
+            selected.push(b);
+        } else {
+            filtered_out_benches.push(b.name.clone());
+        }
+    }
     if selected.is_empty() {
         return Err(format!(
             "no benchmarks matched filters={:?} tags={:?} in '{}'",
@@ -1598,6 +1606,7 @@ pub fn run_suite(params: SuiteRunParams) -> Result<SuiteReport, String> {
         error_count,
         skipped_count,
         results,
+        filtered_out_benches,
         env_warnings,
     })
 }
