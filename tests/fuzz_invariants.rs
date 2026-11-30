@@ -8,7 +8,7 @@ use oa::guard::{EquivalencePolicy, OutputSnapshot, TamperViolation};
 use oa::heaptrack::{parse_addr2line_line, parse_heaptrack_tsv};
 use oa::html::{
     escape_html, render_bisect_html, render_compare_html, render_matrix_html,
-    render_profile_diff_html, render_session_html, render_trend_html,
+    render_profile_diff_html, render_session_html, render_suite_html, render_trend_html,
 };
 use oa::mcp::serve_rpc;
 use oa::profile_diff::{
@@ -30,9 +30,14 @@ use oa::stats::{
     bootstrap_speedup_ci, compare_samples, mann_whitney_u_pvalue, summarize, BenchVerdict,
     ComparisonStats, SampleSummary,
 };
+use oa::suite::{
+    parse_suite_toml, render_suite_markdown, render_suite_sarif, render_suite_text,
+    SuiteBenchResult, SuiteBenchStatus, SuiteReport,
+};
 use oa::svg::{
     render_bisect_svg, render_compare_svg, render_matrix_svg, render_profile_hotspot_diff_svg,
-    render_session_svg, render_trend_sparkline_svg, SvgChartData, SvgStep, SvgTheme,
+    render_session_svg, render_suite_svg, render_trend_sparkline_svg, SvgChartData, SvgStep,
+    SvgTheme,
 };
 use oa::trend::{
     parse_snapshot_str, render_trend_csv, render_trend_markdown, render_trend_text, TrendPoint,
@@ -1256,5 +1261,159 @@ fn fuzz_profile_diff_and_env_audit_over_1500_cases() {
         };
         let audit = evaluate_env_audit(&inputs);
         assert_eq!(audit.stable, audit.warnings.is_empty());
+    }
+}
+
+#[test]
+fn fuzz_suite_toml_and_renders_over_1500_cases() {
+    let mut rng = Rng::new(0x5017_E703_9999_BEEF);
+
+    // 1. 1,500 malformed, truncated, mutated, and adversarial oa.toml inputs must never panic.
+    let templates = [
+        "",
+        "[defaults]\nruns = 5\n",
+        "[[bench]]\nname = \"a\"\nbaseline = \"echo 1\"\ncandidate = \"echo 1\"\n",
+        "[defaults]\nenv = { A = \"1\", B = '2' }\n[[bench]]\nname = \"x\"\nbaseline = \"a\"\ncandidate = \"b\"\ntags = [\"t1\", \"t2\"]\n",
+        "[[bench]]\nname = \"unclosed\nbaseline = \"a\"\n",
+        "[defaults]\nruns = 999999999999999999999999999\n",
+        "[defaults]\nalpha = NaN\nthreshold = inf\n",
+        "[unknown.section]\nkey = [1, 2, 3\n",
+        "[[bench]]\nname = \"dup\"\nbaseline = \"a\"\ncandidate = \"b\"\n[[bench]]\nname = \"dup\"\nbaseline = \"a\"\ncandidate = \"b\"\n",
+        "[[bench]]\nname = \"deep\"\nenv = { a = { b = { c = { d = { e = { f = { g = { h = { i = \"x\" } } } } } } } } }\n",
+    ];
+
+    for iter in 0..1500usize {
+        let base = templates[iter % templates.len()];
+        let payload = match iter % 6 {
+            0 => base.to_string(),
+            1 => {
+                let chars: Vec<char> = base.chars().collect();
+                let cut = if chars.is_empty() {
+                    0
+                } else {
+                    rng.next_usize(chars.len() + 1)
+                };
+                chars[..cut].iter().collect()
+            }
+            2 => gen_adversarial_string(&mut rng, 4),
+            3 => format!(
+                "[defaults]\nruns = {}\nthreshold = {}\nalpha = {}\n[[bench]]\nname = {:?}\nbaseline = {:?}\ncandidate = {:?}\n",
+                rng.next_usize(20),
+                if iter % 7 == 0 { "-2.0".to_string() } else { format!("{}.5", rng.next_usize(50)) },
+                if iter % 5 == 0 { "0.0".to_string() } else { "0.05".to_string() },
+                gen_adversarial_string(&mut rng, 1).replace(['\n', '\r'], "_"),
+                gen_adversarial_string(&mut rng, 1).replace(['\n', '\r'], "_"),
+                gen_adversarial_string(&mut rng, 1).replace(['\n', '\r'], "_"),
+            ),
+            4 => format!("{base}\n{}", gen_adversarial_string(&mut rng, 2)),
+            _ => base.replace('"', "'"),
+        };
+
+        if let Ok(cfg) = parse_suite_toml(&payload) {
+            assert!(!cfg.benches.is_empty());
+            assert!(cfg.defaults.runs >= 3);
+            assert!(cfg.defaults.threshold.is_finite() && cfg.defaults.threshold >= 0.0);
+            assert!(
+                cfg.defaults.alpha.is_finite()
+                    && cfg.defaults.alpha > 0.0
+                    && cfg.defaults.alpha < 1.0
+            );
+            let mut names = BTreeSet::new();
+            for b in &cfg.benches {
+                assert!(!b.name.trim().is_empty());
+                assert!(names.insert(b.name.clone()));
+                assert!(b.baseline.is_some() ^ b.baseline_snapshot.is_some());
+            }
+        }
+    }
+
+    // 2. 100 adversarial SuiteReport renders across text, Markdown, SVG, HTML, and SARIF 2.1.0.
+    for iter in 0..100usize {
+        let adv_a = gen_adversarial_string(&mut rng, 2);
+        let adv_b = gen_adversarial_string(&mut rng, 2);
+        let f1 = gen_adversarial_float(&mut rng);
+        let f2 = gen_adversarial_float(&mut rng);
+        let theme = if iter % 2 == 0 {
+            SvgTheme::Dark
+        } else {
+            SvgTheme::Light
+        };
+        let rep = SuiteReport {
+            config_path: adv_a.clone(),
+            host: HostInfo {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                cpu_model: adv_b.clone(),
+                logical_cpus: 4,
+            },
+            dry_run: false,
+            passed: false,
+            total_benches: 1,
+            selected_benches: 1,
+            executed_benches: 1,
+            improved_count: 0,
+            passed_count: 0,
+            regressed_count: 1,
+            budget_exceeded_count: 1,
+            output_mismatch_count: 1,
+            error_count: 0,
+            skipped_count: 0,
+            results: vec![SuiteBenchResult {
+                name: adv_a.clone(),
+                status: SuiteBenchStatus::BudgetExceeded,
+                passed: false,
+                metric: MetricTarget::Pareto,
+                runs: 5,
+                warmup: 1,
+                threshold: f1,
+                alpha: f2,
+                check_output: true,
+                baseline: Some(adv_a.clone()),
+                baseline_snapshot: None,
+                candidate: adv_b.clone(),
+                tags: vec![adv_b.clone()],
+                max_wall_ms: Some(f1),
+                max_rss_kib: Some(1024),
+                verdict: Some(BenchVerdict::Slower),
+                baseline_median_ms: Some(f1),
+                candidate_median_ms: Some(f2),
+                wall_delta_pct: Some(f1),
+                speedup_ratio: Some(f2),
+                ci95_low: Some(f1),
+                ci95_high: Some(f2),
+                mann_whitney_p: Some(f1),
+                baseline_peak_rss_kib: Some(2048),
+                candidate_peak_rss_kib: Some(4096),
+                rss_delta_pct: Some(f2),
+                outputs_identical: Some(false),
+                stdout_sha256_a: Some(adv_a.clone()),
+                stdout_sha256_b: Some(adv_b.clone()),
+                wall_regressed: true,
+                rss_regressed: true,
+                wall_budget_exceeded: true,
+                rss_budget_exceeded: true,
+                output_mismatch: true,
+                failure_reasons: vec![adv_b.clone()],
+                warnings: vec![adv_a.clone()],
+                snapshot_path: None,
+            }],
+            env_warnings: vec![adv_a.clone()],
+        };
+
+        let txt = render_suite_text(&rep);
+        let md = render_suite_markdown(&rep);
+        let svg = render_suite_svg(&rep, theme);
+        let html = render_suite_html(&rep, theme);
+        let sarif = render_suite_sarif(&rep);
+
+        assert!(txt.starts_with("oa suite"));
+        assert!(md.starts_with("# oa Suite Report"));
+        assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>\n"));
+        assert!(!svg.contains("<script>"));
+        assert!(html.starts_with("<!DOCTYPE html>") && !html.contains("<script>"));
+        assert!(!html.contains("NaN ms") && !html.contains("inf%"));
+        let sarif_json: serde_json::Value =
+            serde_json::from_str(&sarif).expect("valid suite SARIF JSON");
+        assert_eq!(sarif_json["version"], "2.1.0");
     }
 }

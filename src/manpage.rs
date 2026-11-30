@@ -279,6 +279,36 @@ Supports
 and
 .BR \-\-json .
 .TP
+.B suite [\fICONFIG\fR] [OPTIONS]
+Run a declarative multi-benchmark suite from
+.I CONFIG
+(defaults to
+.BR oa.toml ).
+Supports a
+.B [defaults]
+table and repeatable
+.B [[bench]]
+entries with baseline commands or
+.B baseline_snapshot
+files, per-benchmark regression thresholds, output-equivalence checks, and absolute
+.B max_wall_ms
+/
+.B max_rss_kib
+performance budgets.
+Exits with code 0 when all gates pass or code 2 when any benchmark fails regression, budget, or output-equivalence checks.
+Supports
+.BR \-\-config ,
+.BR \-\-filter ,
+.BR \-\-tag ,
+.BR \-\-dry\-run ,
+.BR \-\-fail\-fast ,
+.BR \-\-save\-snapshots ,
+.BR \-\-format " (" text|json|md|markdown|html|sarif ),
+.BR \-\-theme " (" dark|light ),
+.BR \-o / \-\-out ,
+and
+.BR \-\-json .
+.TP
 .B trend \fISNAPSHOT_OR_DIR\fR ... [OPTIONS]
 Analyze longitudinal wall-time and Peak RSS trends across 2 or more saved benchmark snapshot JSON files (or directories of
 .B \&.json
@@ -350,7 +380,7 @@ roff manual page and write it to stdout or to
 .IR FILE .
 .TP
 .B mcp
-Run the stdio JSON-RPC 2.0 Model Context Protocol (MCP) server supporting both Content-Length and NDJSON framing (18 tools:
+Run the stdio JSON-RPC 2.0 Model Context Protocol (MCP) server supporting both Content-Length and NDJSON framing (19 tools:
 .IR oa_init ,
 .IR oa_profile ,
 .IR oa_evaluate ,
@@ -363,6 +393,7 @@ Run the stdio JSON-RPC 2.0 Model Context Protocol (MCP) server supporting both C
 .IR oa_bisect ,
 .IR oa_trend ,
 .IR oa_profile_diff ,
+.IR oa_suite ,
 .IR oa_verify ,
 .IR oa_diff ,
 .IR oa_discover ,
@@ -421,6 +452,10 @@ Behavioral equivalence check failure (stdout or output file SHA-256 mismatch).
 .TP
 .B OA004
 Cheat Guard violation (locked test, benchmark, or oracle file modified or deleted).
+.TP
+.B OA005
+Absolute wall-time or peak RSS performance budget exceeded in
+.BR "oa suite" .
 .RE
 .SH STATISTICAL METHODOLOGY
 .IP \(bu 2
@@ -610,6 +645,7 @@ mod tests {
             "diff",
             "clean",
             "compare",
+            "suite",
             "trend",
             "bisect",
             "demo",
@@ -634,6 +670,7 @@ mod tests {
             "OA002",
             "OA003",
             "OA004",
+            "OA005",
             "Mann-Whitney U",
             "bootstrap",
             "Pareto",
@@ -645,6 +682,7 @@ mod tests {
             "oa_bisect",
             "oa_trend",
             "oa_profile_diff",
+            "oa_suite",
             "profile\\-diff",
             "\\-\\-min\\-delta",
             "\\-\\-inclusive",

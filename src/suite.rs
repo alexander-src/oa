@@ -1,0 +1,2107 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::env_audit::collect_env_audit;
+use crate::guard::hash_prefix;
+use crate::runner::{collect_host_info, HostInfo};
+use crate::session::{
+    compare_commands_with_candidate_snapshot, escape_md_table_cell, format_md_code_span,
+    CompareParams, CompareResult, MetricTarget,
+};
+use crate::stats::BenchVerdict;
+use crate::trend::{compare_against_snapshot, save_snapshot, CompareSnapshotParams};
+
+/// Maximum lines accepted in an `oa.toml` file to bound parsing on adversarial inputs.
+const MAX_TOML_LINES: usize = 100_000;
+
+/// Maximum `[[bench]]` entries accepted in a single `oa.toml` file.
+const MAX_SUITE_BENCHES: usize = 2_000;
+
+/// Output format for `oa suite`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SuiteFormat {
+    #[default]
+    Text,
+    Json,
+    Markdown,
+    Html,
+    Sarif,
+}
+
+impl SuiteFormat {
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "text" | "table" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            "md" | "markdown" => Ok(Self::Markdown),
+            "html" => Ok(Self::Html),
+            "sarif" => Ok(Self::Sarif),
+            other => Err(format!(
+                "invalid --format '{other}' for suite: expected text, json, md, markdown, html, or sarif"
+            )),
+        }
+    }
+}
+
+/// Top-level `[defaults]` table in `oa.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuiteDefaults {
+    pub runs: usize,
+    pub warmup: usize,
+    pub metric: MetricTarget,
+    pub threshold: f64,
+    pub alpha: f64,
+    pub check_output: bool,
+    pub fail_on_regression: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_core: Option<usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+impl Default for SuiteDefaults {
+    fn default() -> Self {
+        Self {
+            runs: 10,
+            warmup: 2,
+            metric: MetricTarget::Wall,
+            threshold: 5.0,
+            alpha: 0.01,
+            check_output: true,
+            fail_on_regression: true,
+            pin_core: None,
+            env: BTreeMap::new(),
+        }
+    }
+}
+
+/// Raw `[[bench]]` entry parsed from `oa.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuiteBenchConfig {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_snapshot: Option<String>,
+    pub candidate: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric: Option<MetricTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_output: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_on_regression: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_core: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wall_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rss_kib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+/// Validated `oa.toml` suite configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuiteConfig {
+    pub defaults: SuiteDefaults,
+    pub benches: Vec<SuiteBenchConfig>,
+}
+
+/// Gate outcome for one benchmark in an `oa suite` run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuiteBenchStatus {
+    Improved,
+    Passed,
+    Regressed,
+    BudgetExceeded,
+    OutputMismatch,
+    Error,
+    Skipped,
+}
+
+impl SuiteBenchStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Improved => "IMPROVED",
+            Self::Passed => "PASSED",
+            Self::Regressed => "REGRESSED",
+            Self::BudgetExceeded => "BUDGET",
+            Self::OutputMismatch => "MISMATCH",
+            Self::Error => "ERROR",
+            Self::Skipped => "SKIPPED",
+        }
+    }
+
+    pub fn is_failure(self) -> bool {
+        matches!(
+            self,
+            Self::Regressed | Self::BudgetExceeded | Self::OutputMismatch | Self::Error
+        )
+    }
+}
+
+/// Detailed execution result for a single `[[bench]]` entry in `oa suite`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuiteBenchResult {
+    pub name: String,
+    pub status: SuiteBenchStatus,
+    pub passed: bool,
+    pub metric: MetricTarget,
+    pub runs: usize,
+    pub warmup: usize,
+    pub threshold: f64,
+    pub alpha: f64,
+    pub check_output: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_snapshot: Option<String>,
+    pub candidate: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wall_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rss_kib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<BenchVerdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_median_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_median_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_delta_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speedup_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci95_low: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci95_high: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mann_whitney_p: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_peak_rss_kib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_peak_rss_kib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rss_delta_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outputs_identical: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_sha256_a: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_sha256_b: Option<String>,
+    pub wall_regressed: bool,
+    pub rss_regressed: bool,
+    pub wall_budget_exceeded: bool,
+    pub rss_budget_exceeded: bool,
+    pub output_mismatch: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failure_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_path: Option<String>,
+}
+
+/// Complete aggregated report produced by `oa suite`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuiteReport {
+    pub config_path: String,
+    pub host: HostInfo,
+    pub dry_run: bool,
+    pub passed: bool,
+    pub total_benches: usize,
+    pub selected_benches: usize,
+    pub executed_benches: usize,
+    pub improved_count: usize,
+    pub passed_count: usize,
+    pub regressed_count: usize,
+    pub budget_exceeded_count: usize,
+    pub output_mismatch_count: usize,
+    pub error_count: usize,
+    pub skipped_count: usize,
+    pub results: Vec<SuiteBenchResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_warnings: Vec<String>,
+}
+
+/// Parameters controlling an `oa suite` execution.
+#[derive(Debug, Clone, Default)]
+pub struct SuiteRunParams {
+    pub config_path: String,
+    pub filters: Vec<String>,
+    pub tags: Vec<String>,
+    pub dry_run: bool,
+    pub fail_fast: bool,
+    pub save_snapshots_dir: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Zero-dependency strict TOML subset parser
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum TomlValue {
+    Str(String),
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Array(Vec<TomlValue>),
+    InlineTable(BTreeMap<String, TomlValue>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    None,
+    Defaults,
+    DefaultsEnv,
+    Bench(usize),
+    BenchEnv(usize),
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_basic = false;
+    let mut in_literal = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_basic {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_basic = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_literal {
+            if b == b'\'' {
+                in_literal = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_basic = true,
+            b'\'' => in_literal = true,
+            b'#' => return &line[..i],
+            _ => {}
+        }
+        i += 1;
+    }
+    line
+}
+
+fn delimiter_balance(s: &str) -> (isize, isize, bool) {
+    let bytes = s.as_bytes();
+    let mut in_basic = false;
+    let mut in_literal = false;
+    let mut brackets: isize = 0;
+    let mut braces: isize = 0;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_basic {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_basic = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_literal {
+            if b == b'\'' {
+                in_literal = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_basic = true,
+            b'\'' => in_literal = true,
+            b'[' => brackets += 1,
+            b']' => brackets -= 1,
+            b'{' => braces += 1,
+            b'}' => braces -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    (brackets, braces, in_basic || in_literal)
+}
+
+fn parse_toml_key(input: &str, line_no: usize) -> Result<(String, &str), String> {
+    let s = input.trim_start();
+    if s.starts_with('"') {
+        return parse_basic_string(s, line_no);
+    }
+    if s.starts_with('\'') {
+        return parse_literal_string(s, line_no);
+    }
+    let end = s
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .unwrap_or(s.len());
+    if end == 0 {
+        return Err(format!("line {line_no}: expected key name"));
+    }
+    Ok((s[..end].to_string(), &s[end..]))
+}
+
+fn parse_basic_string(input: &str, line_no: usize) -> Result<(String, &str), String> {
+    let rest = input
+        .strip_prefix('"')
+        .ok_or_else(|| format!("line {line_no}: expected '\"'"))?;
+    let mut out = String::new();
+    let mut chars = rest.char_indices();
+    while let Some((idx, c)) = chars.next() {
+        match c {
+            '"' => return Ok((out, &rest[idx + 1..])),
+            '\\' => {
+                let Some((_, esc)) = chars.next() else {
+                    return Err(format!("line {line_no}: unterminated escape in string"));
+                };
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000c}'),
+                    other => {
+                        return Err(format!(
+                            "line {line_no}: unsupported escape sequence '\\{other}' in string"
+                        ));
+                    }
+                }
+            }
+            '\n' | '\r' => {
+                return Err(format!("line {line_no}: unescaped newline in basic string"));
+            }
+            _ => out.push(c),
+        }
+    }
+    Err(format!("line {line_no}: unterminated double-quoted string"))
+}
+
+fn parse_literal_string(input: &str, line_no: usize) -> Result<(String, &str), String> {
+    let rest = input
+        .strip_prefix('\'')
+        .ok_or_else(|| format!("line {line_no}: expected '\\''"))?;
+    if let Some(end) = rest.find('\'') {
+        let content = &rest[..end];
+        if content.contains('\n') || content.contains('\r') {
+            return Err(format!("line {line_no}: newline in literal string"));
+        }
+        return Ok((content.to_string(), &rest[end + 1..]));
+    }
+    Err(format!("line {line_no}: unterminated single-quoted string"))
+}
+
+fn parse_toml_value(
+    input: &str,
+    line_no: usize,
+    depth: usize,
+) -> Result<(TomlValue, &str), String> {
+    if depth > 8 {
+        return Err(format!("line {line_no}: nesting depth exceeded"));
+    }
+    let s = input.trim_start();
+    if s.is_empty() {
+        return Err(format!("line {line_no}: missing value"));
+    }
+    if s.starts_with('"') {
+        let (v, rest) = parse_basic_string(s, line_no)?;
+        return Ok((TomlValue::Str(v), rest));
+    }
+    if s.starts_with('\'') {
+        let (v, rest) = parse_literal_string(s, line_no)?;
+        return Ok((TomlValue::Str(v), rest));
+    }
+    if let Some(mut rest) = s.strip_prefix('[') {
+        let mut items = Vec::new();
+        loop {
+            rest = rest.trim_start();
+            if let Some(after) = rest.strip_prefix(']') {
+                return Ok((TomlValue::Array(items), after));
+            }
+            let (item, after) = parse_toml_value(rest, line_no, depth + 1)?;
+            items.push(item);
+            rest = after.trim_start();
+            if let Some(after_comma) = rest.strip_prefix(',') {
+                rest = after_comma;
+            } else if let Some(after_end) = rest.strip_prefix(']') {
+                return Ok((TomlValue::Array(items), after_end));
+            } else {
+                return Err(format!(
+                    "line {line_no}: expected ',' or ']' in array literal"
+                ));
+            }
+        }
+    }
+    if let Some(mut rest) = s.strip_prefix('{') {
+        let mut map = BTreeMap::new();
+        loop {
+            rest = rest.trim_start();
+            if let Some(after) = rest.strip_prefix('}') {
+                return Ok((TomlValue::InlineTable(map), after));
+            }
+            let (k, after_key) = parse_toml_key(rest, line_no)?;
+            let after_eq = after_key.trim_start().strip_prefix('=').ok_or_else(|| {
+                format!("line {line_no}: expected '=' after key '{k}' in inline table")
+            })?;
+            let (v, after_val) = parse_toml_value(after_eq, line_no, depth + 1)?;
+            if map.insert(k.clone(), v).is_some() {
+                return Err(format!(
+                    "line {line_no}: duplicate key '{k}' in inline table"
+                ));
+            }
+            rest = after_val.trim_start();
+            if let Some(after_comma) = rest.strip_prefix(',') {
+                rest = after_comma;
+            } else if let Some(after_end) = rest.strip_prefix('}') {
+                return Ok((TomlValue::InlineTable(map), after_end));
+            } else {
+                return Err(format!(
+                    "line {line_no}: expected ',' or '}}' in inline table"
+                ));
+            }
+        }
+    }
+
+    // Bare scalar: bool, integer, or float
+    let end = s
+        .find(|c: char| c.is_whitespace() || matches!(c, ',' | ']' | '}'))
+        .unwrap_or(s.len());
+    let token = &s[..end];
+    let rest = &s[end..];
+    if token == "true" {
+        return Ok((TomlValue::Bool(true), rest));
+    }
+    if token == "false" {
+        return Ok((TomlValue::Bool(false), rest));
+    }
+
+    let cleaned = token.replace('_', "");
+    let lower = cleaned.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "nan" | "+nan" | "-nan" | "inf" | "+inf" | "-inf"
+    ) {
+        return Err(format!(
+            "line {line_no}: non-finite float '{token}' is not allowed"
+        ));
+    }
+
+    if !cleaned.contains('.') && !cleaned.contains('e') && !cleaned.contains('E') {
+        if let Ok(iv) = cleaned.parse::<i64>() {
+            return Ok((TomlValue::Int(iv), rest));
+        }
+    }
+    if let Ok(fv) = cleaned.parse::<f64>() {
+        if !fv.is_finite() {
+            return Err(format!(
+                "line {line_no}: non-finite float '{token}' is not allowed"
+            ));
+        }
+        return Ok((TomlValue::Float(fv), rest));
+    }
+
+    Err(format!("line {line_no}: invalid value '{token}'"))
+}
+
+fn expect_str(val: TomlValue, key: &str, line_no: usize) -> Result<String, String> {
+    match val {
+        TomlValue::Str(s) => Ok(s),
+        _ => Err(format!("line {line_no}: '{key}' must be a string")),
+    }
+}
+
+fn expect_non_empty_str(val: TomlValue, key: &str, line_no: usize) -> Result<String, String> {
+    let s = expect_str(val, key, line_no)?;
+    if s.trim().is_empty() {
+        return Err(format!("line {line_no}: '{key}' must not be empty"));
+    }
+    Ok(s)
+}
+
+fn expect_bool(val: TomlValue, key: &str, line_no: usize) -> Result<bool, String> {
+    match val {
+        TomlValue::Bool(b) => Ok(b),
+        _ => Err(format!("line {line_no}: '{key}' must be a boolean")),
+    }
+}
+
+fn expect_usize(val: TomlValue, key: &str, line_no: usize) -> Result<usize, String> {
+    match val {
+        TomlValue::Int(i) if i >= 0 => {
+            usize::try_from(i).map_err(|_| format!("line {line_no}: '{key}' integer out of range"))
+        }
+        _ => Err(format!(
+            "line {line_no}: '{key}' must be a non-negative integer"
+        )),
+    }
+}
+
+fn expect_u64_positive(val: TomlValue, key: &str, line_no: usize) -> Result<u64, String> {
+    match val {
+        TomlValue::Int(i) if i > 0 => Ok(i as u64),
+        _ => Err(format!(
+            "line {line_no}: '{key}' must be a positive integer"
+        )),
+    }
+}
+
+fn expect_f64(val: TomlValue, key: &str, line_no: usize) -> Result<f64, String> {
+    let f = match val {
+        TomlValue::Float(f) => f,
+        TomlValue::Int(i) => i as f64,
+        _ => return Err(format!("line {line_no}: '{key}' must be a number")),
+    };
+    if !f.is_finite() {
+        return Err(format!("line {line_no}: '{key}' must be a finite number"));
+    }
+    Ok(f)
+}
+
+fn expect_string_array(val: TomlValue, key: &str, line_no: usize) -> Result<Vec<String>, String> {
+    let TomlValue::Array(items) = val else {
+        return Err(format!(
+            "line {line_no}: '{key}' must be an array of strings"
+        ));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let s = expect_non_empty_str(item, key, line_no)?;
+        out.push(s);
+    }
+    Ok(out)
+}
+
+fn expect_env_table(
+    val: TomlValue,
+    key: &str,
+    line_no: usize,
+) -> Result<BTreeMap<String, String>, String> {
+    let TomlValue::InlineTable(tbl) = val else {
+        return Err(format!(
+            "line {line_no}: '{key}' must be an inline table of KEY = \"VALUE\" strings"
+        ));
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in tbl {
+        let sv = expect_str(v, &format!("{key}.{k}"), line_no)?;
+        out.insert(k, sv);
+    }
+    Ok(out)
+}
+
+fn validate_runs(runs: usize, line_no: usize) -> Result<usize, String> {
+    if runs < 3 {
+        return Err(format!(
+            "line {line_no}: 'runs' must be at least 3 (got {runs})"
+        ));
+    }
+    Ok(runs)
+}
+
+fn validate_threshold(threshold: f64, line_no: usize) -> Result<f64, String> {
+    if !threshold.is_finite() || threshold < 0.0 {
+        return Err(format!(
+            "line {line_no}: 'threshold' must be a finite number >= 0 (got {threshold})"
+        ));
+    }
+    Ok(threshold)
+}
+
+fn validate_suite_alpha(alpha: f64, line_no: usize) -> Result<f64, String> {
+    if !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
+        return Err(format!(
+            "line {line_no}: 'alpha' must be a finite number in (0, 1) (got {alpha})"
+        ));
+    }
+    Ok(alpha)
+}
+
+struct PendingBench {
+    header_line: usize,
+    name: Option<String>,
+    baseline: Option<String>,
+    baseline_snapshot: Option<String>,
+    candidate: Option<String>,
+    runs: Option<usize>,
+    warmup: Option<usize>,
+    metric: Option<MetricTarget>,
+    threshold: Option<f64>,
+    alpha: Option<f64>,
+    check_output: Option<bool>,
+    fail_on_regression: Option<bool>,
+    pin_core: Option<usize>,
+    max_wall_ms: Option<f64>,
+    max_rss_kib: Option<u64>,
+    cwd: Option<String>,
+    tags: Vec<String>,
+    env: BTreeMap<String, String>,
+    seen_keys: BTreeSet<String>,
+}
+
+impl PendingBench {
+    fn new(header_line: usize) -> Self {
+        Self {
+            header_line,
+            name: None,
+            baseline: None,
+            baseline_snapshot: None,
+            candidate: None,
+            runs: None,
+            warmup: None,
+            metric: None,
+            threshold: None,
+            alpha: None,
+            check_output: None,
+            fail_on_regression: None,
+            pin_core: None,
+            max_wall_ms: None,
+            max_rss_kib: None,
+            cwd: None,
+            tags: Vec::new(),
+            env: BTreeMap::new(),
+            seen_keys: BTreeSet::new(),
+        }
+    }
+}
+
+/// Parses and strictly validates an `oa.toml` benchmark suite configuration string.
+pub fn parse_suite_toml(raw: &str) -> Result<SuiteConfig, String> {
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let raw_lines: Vec<&str> = text.lines().collect();
+    if raw_lines.len() > MAX_TOML_LINES {
+        return Err(format!(
+            "oa.toml exceeds maximum line limit ({MAX_TOML_LINES})"
+        ));
+    }
+
+    let mut defaults = SuiteDefaults::default();
+    let mut saw_defaults = false;
+    let mut defaults_keys: BTreeSet<String> = BTreeSet::new();
+    let mut pending_benches: Vec<PendingBench> = Vec::new();
+    let mut section = Section::None;
+
+    let mut idx = 0usize;
+    while idx < raw_lines.len() {
+        let start_line = idx + 1;
+        let stripped = strip_toml_comment(raw_lines[idx]).trim();
+        if stripped.is_empty() {
+            idx += 1;
+            continue;
+        }
+
+        // Section headers
+        if stripped.starts_with('[') {
+            if stripped.starts_with("[[") {
+                let Some(inner) = stripped
+                    .strip_prefix("[[")
+                    .and_then(|s| s.strip_suffix("]]"))
+                else {
+                    return Err(format!(
+                        "line {start_line}: malformed array-of-tables header '{stripped}'"
+                    ));
+                };
+                match inner.trim() {
+                    "bench" => {
+                        if pending_benches.len() >= MAX_SUITE_BENCHES {
+                            return Err(format!(
+                                "line {start_line}: too many [[bench]] entries (limit {MAX_SUITE_BENCHES})"
+                            ));
+                        }
+                        let bench_idx = pending_benches.len();
+                        pending_benches.push(PendingBench::new(start_line));
+                        section = Section::Bench(bench_idx);
+                    }
+                    other => {
+                        return Err(format!(
+                            "line {start_line}: unknown table array '[[{other}]]' (expected [[bench]])"
+                        ));
+                    }
+                }
+            } else {
+                let Some(inner) = stripped.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                else {
+                    return Err(format!(
+                        "line {start_line}: malformed section header '{stripped}'"
+                    ));
+                };
+                match inner.trim() {
+                    "defaults" => {
+                        if saw_defaults {
+                            return Err(format!("line {start_line}: duplicate [defaults] section"));
+                        }
+                        saw_defaults = true;
+                        section = Section::Defaults;
+                    }
+                    "defaults.env" => {
+                        section = Section::DefaultsEnv;
+                    }
+                    "bench.env" => {
+                        let Some(last) = pending_benches.len().checked_sub(1) else {
+                            return Err(format!(
+                                "line {start_line}: [bench.env] must follow a [[bench]] section"
+                            ));
+                        };
+                        section = Section::BenchEnv(last);
+                    }
+                    other => {
+                        return Err(format!(
+                            "line {start_line}: unknown section '[{other}]' (supported: [defaults], [defaults.env], [[bench]], [bench.env])"
+                        ));
+                    }
+                }
+            }
+            idx += 1;
+            continue;
+        }
+
+        // Key = Value statement (join continuation lines for multi-line arrays / inline tables)
+        let mut combined = stripped.to_string();
+        let (mut brackets, mut braces, mut unclosed_quote) = delimiter_balance(&combined);
+        while (brackets > 0 || braces > 0) && !unclosed_quote {
+            idx += 1;
+            if idx >= raw_lines.len() {
+                return Err(format!(
+                    "line {start_line}: unterminated multi-line array or inline table"
+                ));
+            }
+            let next_part = strip_toml_comment(raw_lines[idx]).trim();
+            if !next_part.is_empty() {
+                combined.push(' ');
+                combined.push_str(next_part);
+                let (b, br, q) = delimiter_balance(&combined);
+                brackets = b;
+                braces = br;
+                unclosed_quote = q;
+            }
+        }
+        if brackets < 0 || braces < 0 {
+            return Err(format!("line {start_line}: unmatched closing ']' or '}}'"));
+        }
+
+        let (key, after_key) = parse_toml_key(&combined, start_line)?;
+        let after_eq = after_key
+            .trim_start()
+            .strip_prefix('=')
+            .ok_or_else(|| format!("line {start_line}: expected '=' after key '{key}'"))?;
+        let (val, trailing) = parse_toml_value(after_eq, start_line, 0)?;
+        if !trailing.trim().is_empty() {
+            return Err(format!(
+                "line {start_line}: unexpected trailing tokens '{}'",
+                trailing.trim()
+            ));
+        }
+
+        match section {
+            Section::None => {
+                return Err(format!(
+                    "line {start_line}: key '{key}' must appear inside [defaults] or [[bench]]"
+                ));
+            }
+            Section::Defaults => {
+                if !defaults_keys.insert(key.clone()) {
+                    return Err(format!(
+                        "line {start_line}: duplicate key '{key}' in [defaults]"
+                    ));
+                }
+                match key.as_str() {
+                    "runs" => {
+                        defaults.runs =
+                            validate_runs(expect_usize(val, "runs", start_line)?, start_line)?
+                    }
+                    "warmup" => defaults.warmup = expect_usize(val, "warmup", start_line)?,
+                    "metric" => {
+                        let m = expect_non_empty_str(val, "metric", start_line)?;
+                        defaults.metric = MetricTarget::parse_str(&m)
+                            .map_err(|e| format!("line {start_line}: {e}"))?;
+                    }
+                    "threshold" => {
+                        defaults.threshold = validate_threshold(
+                            expect_f64(val, "threshold", start_line)?,
+                            start_line,
+                        )?;
+                    }
+                    "alpha" => {
+                        defaults.alpha = validate_suite_alpha(
+                            expect_f64(val, "alpha", start_line)?,
+                            start_line,
+                        )?;
+                    }
+                    "check_output" => {
+                        defaults.check_output = expect_bool(val, "check_output", start_line)?;
+                    }
+                    "fail_on_regression" => {
+                        defaults.fail_on_regression =
+                            expect_bool(val, "fail_on_regression", start_line)?;
+                    }
+                    "pin_core" => {
+                        defaults.pin_core = Some(expect_usize(val, "pin_core", start_line)?);
+                    }
+                    "env" => {
+                        let tbl = expect_env_table(val, "env", start_line)?;
+                        for (ek, ev) in tbl {
+                            defaults.env.insert(ek, ev);
+                        }
+                    }
+                    other => {
+                        return Err(format!(
+                            "line {start_line}: unknown key '{other}' in [defaults]"
+                        ));
+                    }
+                }
+            }
+            Section::DefaultsEnv => {
+                let sv = expect_str(val, &key, start_line)?;
+                defaults.env.insert(key, sv);
+            }
+            Section::Bench(bidx) => {
+                let bench = &mut pending_benches[bidx];
+                if !bench.seen_keys.insert(key.clone()) {
+                    return Err(format!(
+                        "line {start_line}: duplicate key '{key}' in [[bench]]"
+                    ));
+                }
+                match key.as_str() {
+                    "name" => bench.name = Some(expect_non_empty_str(val, "name", start_line)?),
+                    "baseline" => {
+                        bench.baseline = Some(expect_non_empty_str(val, "baseline", start_line)?);
+                    }
+                    "baseline_snapshot" => {
+                        bench.baseline_snapshot =
+                            Some(expect_non_empty_str(val, "baseline_snapshot", start_line)?);
+                    }
+                    "candidate" => {
+                        bench.candidate = Some(expect_non_empty_str(val, "candidate", start_line)?);
+                    }
+                    "runs" => {
+                        bench.runs = Some(validate_runs(
+                            expect_usize(val, "runs", start_line)?,
+                            start_line,
+                        )?);
+                    }
+                    "warmup" => bench.warmup = Some(expect_usize(val, "warmup", start_line)?),
+                    "metric" => {
+                        let m = expect_non_empty_str(val, "metric", start_line)?;
+                        bench.metric = Some(
+                            MetricTarget::parse_str(&m)
+                                .map_err(|e| format!("line {start_line}: {e}"))?,
+                        );
+                    }
+                    "threshold" => {
+                        bench.threshold = Some(validate_threshold(
+                            expect_f64(val, "threshold", start_line)?,
+                            start_line,
+                        )?);
+                    }
+                    "alpha" => {
+                        bench.alpha = Some(validate_suite_alpha(
+                            expect_f64(val, "alpha", start_line)?,
+                            start_line,
+                        )?);
+                    }
+                    "check_output" => {
+                        bench.check_output = Some(expect_bool(val, "check_output", start_line)?);
+                    }
+                    "fail_on_regression" => {
+                        bench.fail_on_regression =
+                            Some(expect_bool(val, "fail_on_regression", start_line)?);
+                    }
+                    "pin_core" => {
+                        bench.pin_core = Some(expect_usize(val, "pin_core", start_line)?);
+                    }
+                    "max_wall_ms" => {
+                        let v = expect_f64(val, "max_wall_ms", start_line)?;
+                        if v <= 0.0 {
+                            return Err(format!(
+                                "line {start_line}: 'max_wall_ms' must be > 0 (got {v})"
+                            ));
+                        }
+                        bench.max_wall_ms = Some(v);
+                    }
+                    "max_rss_kib" => {
+                        bench.max_rss_kib =
+                            Some(expect_u64_positive(val, "max_rss_kib", start_line)?);
+                    }
+                    "cwd" => bench.cwd = Some(expect_non_empty_str(val, "cwd", start_line)?),
+                    "tags" => bench.tags = expect_string_array(val, "tags", start_line)?,
+                    "env" => {
+                        let tbl = expect_env_table(val, "env", start_line)?;
+                        for (ek, ev) in tbl {
+                            bench.env.insert(ek, ev);
+                        }
+                    }
+                    other => {
+                        return Err(format!(
+                            "line {start_line}: unknown key '{other}' in [[bench]]"
+                        ));
+                    }
+                }
+            }
+            Section::BenchEnv(bidx) => {
+                let sv = expect_str(val, &key, start_line)?;
+                pending_benches[bidx].env.insert(key, sv);
+            }
+        }
+
+        idx += 1;
+    }
+
+    if pending_benches.is_empty() {
+        return Err("oa.toml must define at least one [[bench]] entry".to_string());
+    }
+
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+    let mut benches = Vec::with_capacity(pending_benches.len());
+    for pb in pending_benches {
+        let line = pb.header_line;
+        let name = pb
+            .name
+            .ok_or_else(|| format!("line {line}: [[bench]] missing required field 'name'"))?;
+        if !seen_names.insert(name.clone()) {
+            return Err(format!("line {line}: duplicate benchmark name '{name}'"));
+        }
+        let candidate = pb.candidate.ok_or_else(|| {
+            format!("line {line}: [[bench]] '{name}' missing required field 'candidate'")
+        })?;
+        match (&pb.baseline, &pb.baseline_snapshot) {
+            (None, None) => {
+                return Err(format!(
+                    "line {line}: [[bench]] '{name}' requires either 'baseline' or 'baseline_snapshot'"
+                ));
+            }
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "line {line}: [[bench]] '{name}' cannot specify both 'baseline' and 'baseline_snapshot'"
+                ));
+            }
+            _ => {}
+        }
+        benches.push(SuiteBenchConfig {
+            name,
+            baseline: pb.baseline,
+            baseline_snapshot: pb.baseline_snapshot,
+            candidate,
+            runs: pb.runs,
+            warmup: pb.warmup,
+            metric: pb.metric,
+            threshold: pb.threshold,
+            alpha: pb.alpha,
+            check_output: pb.check_output,
+            fail_on_regression: pb.fail_on_regression,
+            pin_core: pb.pin_core,
+            max_wall_ms: pb.max_wall_ms,
+            max_rss_kib: pb.max_rss_kib,
+            cwd: pb.cwd,
+            tags: pb.tags,
+            env: pb.env,
+        });
+    }
+
+    Ok(SuiteConfig { defaults, benches })
+}
+
+/// Loads and validates an `oa.toml` configuration file from disk.
+pub fn load_suite_config(path: &Path) -> Result<SuiteConfig, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read suite config '{}': {e}", path.display()))?;
+    parse_suite_toml(&raw).map_err(|e| format!("{}:{e}", path.display()))
+}
+
+// ---------------------------------------------------------------------------
+// Glob matching & selection helpers
+// ---------------------------------------------------------------------------
+
+/// Iterative wildcard matcher supporting `*` (0+ chars) and `?` (single char).
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn bench_matches_filters(bench: &SuiteBenchConfig, filters: &[String], tags: &[String]) -> bool {
+    if !filters.is_empty() {
+        let matched = filters.iter().any(|f| {
+            if f.contains('*') || f.contains('?') {
+                glob_match(f, &bench.name)
+            } else {
+                bench.name == *f || bench.name.contains(f.as_str())
+            }
+        });
+        if !matched {
+            return false;
+        }
+    }
+    if !tags.is_empty() {
+        let matched = tags.iter().any(|t| bench.tags.iter().any(|bt| bt == t));
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+/// Converts a benchmark name into a cross-platform Windows/Unix-safe snapshot filename stem.
+pub fn safe_snapshot_stem(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        "bench".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn resolve_relative_path(base_dir: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
+    }
+}
+
+fn wall_stats_from_compare(res: &CompareResult) -> (f64, f64, f64) {
+    let wall_st = if res.metric == MetricTarget::Rss {
+        res.secondary_stats.as_ref().unwrap_or(&res.stats)
+    } else {
+        &res.stats
+    };
+    let base_ms = wall_st.baseline.median_ms;
+    let cand_ms = wall_st.candidate.median_ms;
+    let delta_pct = if base_ms.is_finite() && cand_ms.is_finite() && base_ms > 0.0 {
+        ((cand_ms - base_ms) / base_ms) * 100.0
+    } else {
+        0.0
+    };
+    (base_ms, cand_ms, delta_pct)
+}
+
+fn rss_delta_from_compare(res: &CompareResult) -> Option<f64> {
+    match (res.peak_rss_a_kb, res.peak_rss_b_kb) {
+        (Some(a), Some(b)) if a > 0 => Some(((b as f64 - a as f64) / a as f64) * 100.0),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite runner
+// ---------------------------------------------------------------------------
+
+/// Loads `oa.toml`, applies filters/tags, runs interleaved comparisons and budgets, and returns a `SuiteReport`.
+pub fn run_suite(params: SuiteRunParams) -> Result<SuiteReport, String> {
+    let cfg_path_str = if params.config_path.trim().is_empty() {
+        "oa.toml".to_string()
+    } else {
+        params.config_path.clone()
+    };
+    let cfg_path = Path::new(&cfg_path_str);
+    let config = load_suite_config(cfg_path)?;
+    let cfg_dir = cfg_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+
+    let total_benches = config.benches.len();
+    let selected: Vec<&SuiteBenchConfig> = config
+        .benches
+        .iter()
+        .filter(|b| bench_matches_filters(b, &params.filters, &params.tags))
+        .collect();
+    if selected.is_empty() {
+        return Err(format!(
+            "no benchmarks matched filters={:?} tags={:?} in '{}'",
+            params.filters, params.tags, cfg_path_str
+        ));
+    }
+
+    let host = collect_host_info();
+    let env_warnings = collect_env_audit().warnings;
+    let defaults = &config.defaults;
+
+    let mut results = Vec::with_capacity(selected.len());
+    let mut stop_remaining = false;
+
+    let mut improved_count = 0usize;
+    let mut passed_count = 0usize;
+    let mut regressed_count = 0usize;
+    let mut budget_exceeded_count = 0usize;
+    let mut output_mismatch_count = 0usize;
+    let mut error_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut executed_benches = 0usize;
+
+    for bench in &selected {
+        let runs = bench.runs.unwrap_or(defaults.runs);
+        let warmup = bench.warmup.unwrap_or(defaults.warmup);
+        let metric = bench.metric.unwrap_or(defaults.metric);
+        let threshold = bench.threshold.unwrap_or(defaults.threshold);
+        let alpha = bench.alpha.unwrap_or(defaults.alpha);
+        let check_output = bench.check_output.unwrap_or(defaults.check_output);
+        let fail_on_regression = bench
+            .fail_on_regression
+            .unwrap_or(defaults.fail_on_regression);
+        let pin_core = bench.pin_core.or(defaults.pin_core);
+
+        if params.dry_run || stop_remaining {
+            skipped_count += 1;
+            results.push(SuiteBenchResult {
+                name: bench.name.clone(),
+                status: SuiteBenchStatus::Skipped,
+                passed: true,
+                metric,
+                runs,
+                warmup,
+                threshold,
+                alpha,
+                check_output,
+                baseline: bench.baseline.clone(),
+                baseline_snapshot: bench.baseline_snapshot.clone(),
+                candidate: bench.candidate.clone(),
+                tags: bench.tags.clone(),
+                max_wall_ms: bench.max_wall_ms,
+                max_rss_kib: bench.max_rss_kib,
+                verdict: None,
+                baseline_median_ms: None,
+                candidate_median_ms: None,
+                wall_delta_pct: None,
+                speedup_ratio: None,
+                ci95_low: None,
+                ci95_high: None,
+                mann_whitney_p: None,
+                baseline_peak_rss_kib: None,
+                candidate_peak_rss_kib: None,
+                rss_delta_pct: None,
+                outputs_identical: None,
+                stdout_sha256_a: None,
+                stdout_sha256_b: None,
+                wall_regressed: false,
+                rss_regressed: false,
+                wall_budget_exceeded: false,
+                rss_budget_exceeded: false,
+                output_mismatch: false,
+                failure_reasons: Vec::new(),
+                warnings: Vec::new(),
+                snapshot_path: None,
+            });
+            continue;
+        }
+
+        let work_dir = match bench.cwd {
+            Some(ref rel) => resolve_relative_path(&cfg_dir, rel),
+            None => cfg_dir.clone(),
+        };
+        let work_dir_str = work_dir.to_string_lossy().into_owned();
+
+        let mut merged_env = defaults.env.clone();
+        for (k, v) in &bench.env {
+            merged_env.insert(k.clone(), v.clone());
+        }
+        let env_vars: Vec<(String, String)> = merged_env.into_iter().collect();
+
+        let min_speedup = (1.0 + threshold / 100.0).max(1.001);
+        let guardrail = (metric == MetricTarget::Pareto).then_some(1.0 + threshold / 100.0);
+
+        let cmp_outcome = if let Some(ref snap_rel) = bench.baseline_snapshot {
+            let snap_path = resolve_relative_path(&cfg_dir, snap_rel);
+            compare_against_snapshot(CompareSnapshotParams {
+                path: Some(work_dir_str),
+                baseline_snapshot: snap_path.to_string_lossy().into_owned(),
+                cmd: bench.candidate.clone(),
+                label: Some(bench.name.clone()),
+                env_vars,
+                metric,
+                max_rss_regression: guardrail,
+                max_wall_regression: guardrail,
+                pairs: runs,
+                warmup,
+                min_speedup,
+                alpha,
+                pin_core,
+                check_output: false,
+            })
+        } else {
+            let base_cmd = bench.baseline.clone().unwrap_or_default();
+            compare_commands_with_candidate_snapshot(
+                CompareParams {
+                    path: Some(work_dir_str),
+                    cmd_a: base_cmd,
+                    cmd_b: bench.candidate.clone(),
+                    env_vars,
+                    metric,
+                    max_rss_regression: guardrail,
+                    max_wall_regression: guardrail,
+                    pairs: runs,
+                    warmup,
+                    min_speedup,
+                    alpha,
+                    pin_core,
+                    check_output: false,
+                    heap_track: false,
+                },
+                bench.name.clone(),
+            )
+        };
+
+        executed_benches += 1;
+
+        match cmp_outcome {
+            Err(err) => {
+                error_count += 1;
+                results.push(SuiteBenchResult {
+                    name: bench.name.clone(),
+                    status: SuiteBenchStatus::Error,
+                    passed: false,
+                    metric,
+                    runs,
+                    warmup,
+                    threshold,
+                    alpha,
+                    check_output,
+                    baseline: bench.baseline.clone(),
+                    baseline_snapshot: bench.baseline_snapshot.clone(),
+                    candidate: bench.candidate.clone(),
+                    tags: bench.tags.clone(),
+                    max_wall_ms: bench.max_wall_ms,
+                    max_rss_kib: bench.max_rss_kib,
+                    verdict: None,
+                    baseline_median_ms: None,
+                    candidate_median_ms: None,
+                    wall_delta_pct: None,
+                    speedup_ratio: None,
+                    ci95_low: None,
+                    ci95_high: None,
+                    mann_whitney_p: None,
+                    baseline_peak_rss_kib: None,
+                    candidate_peak_rss_kib: None,
+                    rss_delta_pct: None,
+                    outputs_identical: None,
+                    stdout_sha256_a: None,
+                    stdout_sha256_b: None,
+                    wall_regressed: false,
+                    rss_regressed: false,
+                    wall_budget_exceeded: false,
+                    rss_budget_exceeded: false,
+                    output_mismatch: false,
+                    failure_reasons: vec![err],
+                    warnings: Vec::new(),
+                    snapshot_path: None,
+                });
+                if params.fail_fast {
+                    stop_remaining = true;
+                }
+            }
+            Ok((res, cand_snap)) => {
+                let mut saved_path: Option<String> = None;
+                let mut warnings = res.warnings.clone();
+                if let Some(ref snap_dir) = params.save_snapshots_dir {
+                    let target = Path::new(snap_dir)
+                        .join(format!("{}.json", safe_snapshot_stem(&bench.name)));
+                    save_snapshot(&target, &cand_snap)?;
+                    saved_path = Some(target.to_string_lossy().into_owned());
+                }
+
+                let (base_ms, cand_ms, wall_delta_pct) = wall_stats_from_compare(&res);
+                let rss_delta_pct = rss_delta_from_compare(&res);
+
+                let output_mismatch = check_output && !res.outputs_identical;
+                let wall_budget_exceeded = bench
+                    .max_wall_ms
+                    .map(|limit| cand_ms.is_finite() && cand_ms > limit)
+                    .unwrap_or(false);
+                let rss_budget_exceeded = match (bench.max_rss_kib, res.peak_rss_b_kb) {
+                    (Some(limit), Some(actual)) => actual > limit,
+                    (Some(_), None) => {
+                        warnings.push(
+                            "max_rss_kib budget configured but Peak RSS was unavailable on this host"
+                                .to_string(),
+                        );
+                        false
+                    }
+                    _ => false,
+                };
+
+                let mut wall_regressed = false;
+                let mut rss_regressed = false;
+                if fail_on_regression && res.verdict == BenchVerdict::Slower {
+                    match metric {
+                        MetricTarget::Wall => wall_regressed = true,
+                        MetricTarget::Rss => rss_regressed = true,
+                        MetricTarget::Pareto => {
+                            if res.stats.verdict == BenchVerdict::Slower
+                                || wall_delta_pct > threshold
+                            {
+                                wall_regressed = true;
+                            }
+                            if res
+                                .secondary_stats
+                                .as_ref()
+                                .map(|s| s.verdict == BenchVerdict::Slower)
+                                .unwrap_or(false)
+                                || rss_delta_pct.map(|d| d > threshold).unwrap_or(false)
+                            {
+                                rss_regressed = true;
+                            }
+                            if !wall_regressed && !rss_regressed {
+                                wall_regressed = true;
+                            }
+                        }
+                    }
+                }
+
+                let mut failure_reasons = Vec::new();
+                if output_mismatch {
+                    failure_reasons.push(format!(
+                        "stdout SHA-256 mismatch (baseline {}.. vs candidate {}..)",
+                        hash_prefix(&res.stdout_sha256_a, 16),
+                        hash_prefix(&res.stdout_sha256_b, 16)
+                    ));
+                }
+                if wall_budget_exceeded {
+                    if let Some(limit) = bench.max_wall_ms {
+                        failure_reasons.push(format!(
+                            "candidate median wall time {cand_ms:.2} ms exceeds max_wall_ms budget {limit:.2} ms"
+                        ));
+                    }
+                }
+                if rss_budget_exceeded {
+                    if let (Some(limit), Some(actual)) = (bench.max_rss_kib, res.peak_rss_b_kb) {
+                        failure_reasons.push(format!(
+                            "candidate peak RSS {actual} KiB exceeds max_rss_kib budget {limit} KiB"
+                        ));
+                    }
+                }
+                if wall_regressed || rss_regressed {
+                    failure_reasons.push(res.reason.clone().unwrap_or_else(|| {
+                        format!(
+                            "statistically significant regression ({:.2}x, p={:.4})",
+                            res.stats.paired_ratio_median, res.stats.mann_whitney_p
+                        )
+                    }));
+                }
+
+                let status = if output_mismatch {
+                    output_mismatch_count += 1;
+                    SuiteBenchStatus::OutputMismatch
+                } else if wall_budget_exceeded || rss_budget_exceeded {
+                    budget_exceeded_count += 1;
+                    SuiteBenchStatus::BudgetExceeded
+                } else if wall_regressed || rss_regressed {
+                    regressed_count += 1;
+                    SuiteBenchStatus::Regressed
+                } else if res.verdict == BenchVerdict::Faster {
+                    improved_count += 1;
+                    SuiteBenchStatus::Improved
+                } else {
+                    passed_count += 1;
+                    SuiteBenchStatus::Passed
+                };
+                let passed = !status.is_failure();
+
+                results.push(SuiteBenchResult {
+                    name: bench.name.clone(),
+                    status,
+                    passed,
+                    metric,
+                    runs,
+                    warmup,
+                    threshold,
+                    alpha,
+                    check_output,
+                    baseline: bench.baseline.clone(),
+                    baseline_snapshot: bench.baseline_snapshot.clone(),
+                    candidate: bench.candidate.clone(),
+                    tags: bench.tags.clone(),
+                    max_wall_ms: bench.max_wall_ms,
+                    max_rss_kib: bench.max_rss_kib,
+                    verdict: Some(res.verdict),
+                    baseline_median_ms: Some(base_ms),
+                    candidate_median_ms: Some(cand_ms),
+                    wall_delta_pct: Some(wall_delta_pct),
+                    speedup_ratio: Some(res.stats.paired_ratio_median),
+                    ci95_low: Some(res.stats.ci95_low),
+                    ci95_high: Some(res.stats.ci95_high),
+                    mann_whitney_p: Some(res.stats.mann_whitney_p),
+                    baseline_peak_rss_kib: res.peak_rss_a_kb,
+                    candidate_peak_rss_kib: res.peak_rss_b_kb,
+                    rss_delta_pct,
+                    outputs_identical: Some(res.outputs_identical),
+                    stdout_sha256_a: Some(res.stdout_sha256_a),
+                    stdout_sha256_b: Some(res.stdout_sha256_b),
+                    wall_regressed,
+                    rss_regressed,
+                    wall_budget_exceeded,
+                    rss_budget_exceeded,
+                    output_mismatch,
+                    failure_reasons,
+                    warnings,
+                    snapshot_path: saved_path,
+                });
+
+                if !passed && params.fail_fast {
+                    stop_remaining = true;
+                }
+            }
+        }
+    }
+
+    let overall_passed = regressed_count == 0
+        && budget_exceeded_count == 0
+        && output_mismatch_count == 0
+        && error_count == 0;
+
+    Ok(SuiteReport {
+        config_path: cfg_path_str,
+        host,
+        dry_run: params.dry_run,
+        passed: overall_passed,
+        total_benches,
+        selected_benches: selected.len(),
+        executed_benches,
+        improved_count,
+        passed_count,
+        regressed_count,
+        budget_exceeded_count,
+        output_mismatch_count,
+        error_count,
+        skipped_count,
+        results,
+        env_warnings,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Text, Markdown, and SARIF 2.1.0 renderers
+// ---------------------------------------------------------------------------
+
+/// Renders a human-readable terminal table for `oa suite`.
+pub fn render_suite_text(rep: &SuiteReport) -> String {
+    let mut out = String::with_capacity(768 + rep.results.len() * 140);
+    let mode_tag = if rep.dry_run {
+        "DRY RUN"
+    } else if rep.passed {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    let _ = writeln!(
+        out,
+        "oa suite [{mode_tag}] {} ({}/{} benchmarks selected)",
+        rep.config_path, rep.selected_benches, rep.total_benches
+    );
+    let _ = writeln!(
+        out,
+        "Host   : {} {} | {}, {} CPUs",
+        rep.host.os, rep.host.arch, rep.host.cpu_model, rep.host.logical_cpus
+    );
+    let _ = writeln!(
+        out,
+        "Summary: {} improved | {} passed | {} regressed | {} budget | {} mismatch | {} error | {} skipped",
+        rep.improved_count,
+        rep.passed_count,
+        rep.regressed_count,
+        rep.budget_exceeded_count,
+        rep.output_mismatch_count,
+        rep.error_count,
+        rep.skipped_count
+    );
+
+    if rep.dry_run {
+        let _ = writeln!(out, "\nExecution plan ({} benchmarks):", rep.results.len());
+        for (i, r) in rep.results.iter().enumerate() {
+            let src = r
+                .baseline_snapshot
+                .as_ref()
+                .map(|s| format!("snapshot:{s}"))
+                .or_else(|| r.baseline.clone())
+                .unwrap_or_default();
+            let mut budgets = Vec::new();
+            if let Some(w) = r.max_wall_ms {
+                budgets.push(format!("max_wall<={w:.1}ms"));
+            }
+            if let Some(m) = r.max_rss_kib {
+                budgets.push(format!("max_rss<={m}KiB"));
+            }
+            let budget_str = if budgets.is_empty() {
+                String::new()
+            } else {
+                format!(" | budgets: {}", budgets.join(", "))
+            };
+            let _ = writeln!(
+                out,
+                "  {}. {} [metric={:?}, runs={}, warmup={}, threshold={:.1}%, check_output={}]{}",
+                i + 1,
+                r.name,
+                r.metric,
+                r.runs,
+                r.warmup,
+                r.threshold,
+                r.check_output,
+                budget_str
+            );
+            let _ = writeln!(out, "     base: {src}");
+            let _ = writeln!(out, "     cand: {}", r.candidate);
+        }
+        return out;
+    }
+
+    let _ = writeln!(
+        out,
+        "\n{:<10} {:<24} {:>10} {:>10} {:>8} {:>8} {:>10}  Output",
+        "Status", "Benchmark", "Base ms", "Cand ms", "Ratio", "p-val", "Peak RSS"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(94));
+    for r in &rep.results {
+        let base_s = r
+            .baseline_median_ms
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_else(|| "-".to_string());
+        let cand_s = r
+            .candidate_median_ms
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_else(|| "-".to_string());
+        let ratio_s = r
+            .speedup_ratio
+            .map(|v| format!("{v:.2}x"))
+            .unwrap_or_else(|| "-".to_string());
+        let p_s = r
+            .mann_whitney_p
+            .map(|v| format!("{v:.4}"))
+            .unwrap_or_else(|| "-".to_string());
+        let rss_s = r
+            .candidate_peak_rss_kib
+            .map(|kb| format!("{kb} KiB"))
+            .unwrap_or_else(|| "-".to_string());
+        let eq_s = match r.outputs_identical {
+            Some(true) => "match",
+            Some(false) => "DIFFERS",
+            None => "-",
+        };
+        let _ = writeln!(
+            out,
+            "{:<10} {:<24} {:>10} {:>10} {:>8} {:>8} {:>10}  {}",
+            r.status.label(),
+            r.name,
+            base_s,
+            cand_s,
+            ratio_s,
+            p_s,
+            rss_s,
+            eq_s
+        );
+        for reason in &r.failure_reasons {
+            let _ = writeln!(out, "  -> {reason}");
+        }
+        if let Some(ref snap) = r.snapshot_path {
+            let _ = writeln!(out, "  snapshot: {snap}");
+        }
+    }
+    for w in &rep.env_warnings {
+        let _ = writeln!(out, "EnvWarn: {w}");
+    }
+    out
+}
+
+/// Renders a GitHub-flavored Markdown dashboard table for `oa suite --format md`.
+pub fn render_suite_markdown(rep: &SuiteReport) -> String {
+    let mut out = String::with_capacity(768 + rep.results.len() * 140);
+    let badge = if rep.dry_run {
+        "DRY RUN"
+    } else if rep.passed {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    let _ = writeln!(out, "# oa Suite Report (`{badge}`)\n");
+    let _ = writeln!(
+        out,
+        "- Config: {} ({}/{} benchmarks selected)",
+        format_md_code_span(&rep.config_path, false),
+        rep.selected_benches,
+        rep.total_benches
+    );
+    let _ = writeln!(
+        out,
+        "- Host: {} {} ({}, {} CPUs)",
+        rep.host.os, rep.host.arch, rep.host.cpu_model, rep.host.logical_cpus
+    );
+    let _ = writeln!(
+        out,
+        "- Summary: **{} improved**, **{} passed**, **{} regressed**, **{} budget exceeded**, **{} output mismatch**, {} error, {} skipped\n",
+        rep.improved_count,
+        rep.passed_count,
+        rep.regressed_count,
+        rep.budget_exceeded_count,
+        rep.output_mismatch_count,
+        rep.error_count,
+        rep.skipped_count
+    );
+
+    let _ = writeln!(
+        out,
+        "| Status | Benchmark | Metric | Base (ms) | Cand (ms) | Ratio | p-value | Peak RSS | Output |"
+    );
+    let _ = writeln!(
+        out,
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |"
+    );
+    for r in &rep.results {
+        let base_s = r
+            .baseline_median_ms
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_else(|| "-".to_string());
+        let cand_s = r
+            .candidate_median_ms
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_else(|| "-".to_string());
+        let ratio_s = r
+            .speedup_ratio
+            .map(|v| format!("**{v:.2}x**"))
+            .unwrap_or_else(|| "-".to_string());
+        let p_s = r
+            .mann_whitney_p
+            .map(|v| format!("{v:.4}"))
+            .unwrap_or_else(|| "-".to_string());
+        let rss_s = r
+            .candidate_peak_rss_kib
+            .map(|kb| format!("{kb} KiB"))
+            .unwrap_or_else(|| "-".to_string());
+        let eq_s = match r.outputs_identical {
+            Some(true) => "identical",
+            Some(false) => "differs",
+            None => "-",
+        };
+        let _ = writeln!(
+            out,
+            "| {} | {} | {:?} | {} | {} | {} | {} | {} | {} |",
+            r.status.label(),
+            format_md_code_span(&r.name, true),
+            r.metric,
+            base_s,
+            cand_s,
+            ratio_s,
+            p_s,
+            rss_s,
+            eq_s
+        );
+    }
+
+    let failures: Vec<&SuiteBenchResult> = rep
+        .results
+        .iter()
+        .filter(|r| !r.failure_reasons.is_empty())
+        .collect();
+    if !failures.is_empty() {
+        let _ = writeln!(out, "\n### Gate Failures\n");
+        for f in failures {
+            for reason in &f.failure_reasons {
+                let _ = writeln!(
+                    out,
+                    "- **{}** ({}): {}",
+                    escape_md_table_cell(&f.name),
+                    f.status.label(),
+                    escape_md_table_cell(reason)
+                );
+            }
+        }
+    }
+    out
+}
+
+fn suite_sarif_rules_json() -> serde_json::Value {
+    serde_json::json!([
+        {
+            "id": "OA001",
+            "name": "WallTimeRegression",
+            "shortDescription": {
+                "text": "Statistically significant wall-time performance regression"
+            },
+            "defaultConfiguration": { "level": "error" },
+            "properties": { "tags": ["performance", "regression"] }
+        },
+        {
+            "id": "OA002",
+            "name": "PeakRssRegression",
+            "shortDescription": {
+                "text": "Peak RSS memory regression exceeded threshold"
+            },
+            "defaultConfiguration": { "level": "error" },
+            "properties": { "tags": ["performance", "memory", "regression"] }
+        },
+        {
+            "id": "OA003",
+            "name": "EquivalenceMismatch",
+            "shortDescription": {
+                "text": "Behavioral equivalence check failed (stdout SHA-256 mismatch)"
+            },
+            "defaultConfiguration": { "level": "error" },
+            "properties": { "tags": ["correctness", "equivalence"] }
+        },
+        {
+            "id": "OA004",
+            "name": "CheatGuardViolation",
+            "shortDescription": {
+                "text": "Cheat Guard or benchmark execution integrity failure"
+            },
+            "defaultConfiguration": { "level": "error" },
+            "properties": { "tags": ["integrity", "cheat-guard"] }
+        },
+        {
+            "id": "OA005",
+            "name": "BudgetExceeded",
+            "shortDescription": {
+                "text": "Absolute wall-time or peak RSS performance budget exceeded"
+            },
+            "defaultConfiguration": { "level": "error" },
+            "properties": { "tags": ["performance", "budget"] }
+        }
+    ])
+}
+
+/// Renders a SARIF 2.1.0 JSON report for `oa suite --format sarif` using rules `OA001..OA005`.
+pub fn render_suite_sarif(rep: &SuiteReport) -> String {
+    let uri = if rep.config_path.trim().is_empty() {
+        "oa.toml"
+    } else {
+        rep.config_path.as_str()
+    };
+
+    let mut sarif_results = Vec::new();
+    let push_entry =
+        |out: &mut Vec<serde_json::Value>, rule_id: &str, bench: &SuiteBenchResult, msg: String| {
+            out.push(serde_json::json!({
+                "ruleId": rule_id,
+                "level": "error",
+                "message": { "text": msg },
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": { "uri": uri }
+                        }
+                    }
+                ],
+                "properties": {
+                    "benchmark": bench.name,
+                    "status": bench.status,
+                    "metric": bench.metric,
+                    "baseline_median_ms": bench.baseline_median_ms,
+                    "candidate_median_ms": bench.candidate_median_ms,
+                    "speedup_ratio": bench.speedup_ratio,
+                    "mann_whitney_p": bench.mann_whitney_p,
+                    "candidate_peak_rss_kib": bench.candidate_peak_rss_kib,
+                    "max_wall_ms": bench.max_wall_ms,
+                    "max_rss_kib": bench.max_rss_kib
+                }
+            }));
+        };
+
+    for r in &rep.results {
+        if r.output_mismatch {
+            push_entry(
+                &mut sarif_results,
+                "OA003",
+                r,
+                format!(
+                    "Benchmark '{}' failed stdout SHA-256 equivalence check (A={}.. vs B={}..).",
+                    r.name,
+                    hash_prefix(r.stdout_sha256_a.as_deref().unwrap_or(""), 16),
+                    hash_prefix(r.stdout_sha256_b.as_deref().unwrap_or(""), 16)
+                ),
+            );
+        }
+        if r.wall_budget_exceeded {
+            push_entry(
+                &mut sarif_results,
+                "OA005",
+                r,
+                format!(
+                    "Benchmark '{}' exceeded max_wall_ms budget: candidate {:.2} ms > {:.2} ms.",
+                    r.name,
+                    r.candidate_median_ms.unwrap_or(0.0),
+                    r.max_wall_ms.unwrap_or(0.0)
+                ),
+            );
+        }
+        if r.rss_budget_exceeded {
+            push_entry(
+                &mut sarif_results,
+                "OA005",
+                r,
+                format!(
+                    "Benchmark '{}' exceeded max_rss_kib budget: candidate {} KiB > {} KiB.",
+                    r.name,
+                    r.candidate_peak_rss_kib.unwrap_or(0),
+                    r.max_rss_kib.unwrap_or(0)
+                ),
+            );
+        }
+        if r.wall_regressed {
+            push_entry(
+                &mut sarif_results,
+                "OA001",
+                r,
+                format!(
+                    "Benchmark '{}' regressed in wall time ({:.2} ms -> {:.2} ms, {:.2}x, p={:.4}).",
+                    r.name,
+                    r.baseline_median_ms.unwrap_or(0.0),
+                    r.candidate_median_ms.unwrap_or(0.0),
+                    r.speedup_ratio.unwrap_or(1.0),
+                    r.mann_whitney_p.unwrap_or(1.0)
+                ),
+            );
+        }
+        if r.rss_regressed {
+            push_entry(
+                &mut sarif_results,
+                "OA002",
+                r,
+                format!(
+                    "Benchmark '{}' regressed in peak RSS ({:?} KiB -> {:?} KiB).",
+                    r.name, r.baseline_peak_rss_kib, r.candidate_peak_rss_kib
+                ),
+            );
+        }
+        if r.status == SuiteBenchStatus::Error {
+            let detail = r
+                .failure_reasons
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "execution error".to_string());
+            push_entry(
+                &mut sarif_results,
+                "OA004",
+                r,
+                format!("Benchmark '{}' failed to execute: {detail}", r.name),
+            );
+        }
+    }
+
+    let doc = serde_json::json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "oa",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "informationUri": "https://github.com/alexander-src/oa",
+                        "rules": suite_sarif_rules_json()
+                    }
+                },
+                "results": sarif_results
+            }
+        ]
+    });
+    serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string()) + "\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_oa_toml_with_defaults_env_multiline_tags_and_overrides() {
+        let raw = r#"
+# Suite config for CI gating
+[defaults]
+runs = 8
+warmup = 1
+metric = "pareto"
+threshold = 4.5
+alpha = 0.05
+check_output = true
+fail_on_regression = true
+env = { RAYON_NUM_THREADS = "1", MODE = 'strict' }
+
+[defaults.env]
+EXTRA_FLAG = "enabled"
+
+[[bench]]
+name = "parser_fast"
+baseline = "python3 -c \"print(1)\""
+candidate = 'python3 -c "print(1)"'
+max_wall_ms = 250.5
+max_rss_kib = 65_536
+tags = [
+    "parser", # inline comment inside multiline array
+    "critical",
+]
+
+[bench.env]
+BENCH_ITEM = "parser"
+
+[[bench]]
+name = "snapshot_gate"
+baseline_snapshot = "snapshots/main.json"
+candidate = "python3 bench.py"
+metric = "wall"
+runs = 5
+threshold = 0.0
+check_output = false
+cwd = "sub/dir"
+"#;
+
+        let cfg = parse_suite_toml(raw).expect("valid oa.toml");
+        assert_eq!(cfg.defaults.runs, 8);
+        assert_eq!(cfg.defaults.warmup, 1);
+        assert_eq!(cfg.defaults.metric, MetricTarget::Pareto);
+        assert!((cfg.defaults.threshold - 4.5).abs() < 1e-9);
+        assert!((cfg.defaults.alpha - 0.05).abs() < 1e-9);
+        assert_eq!(
+            cfg.defaults
+                .env
+                .get("RAYON_NUM_THREADS")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            cfg.defaults.env.get("EXTRA_FLAG").map(String::as_str),
+            Some("enabled")
+        );
+        assert_eq!(cfg.benches.len(), 2);
+
+        let b0 = &cfg.benches[0];
+        assert_eq!(b0.name, "parser_fast");
+        assert_eq!(b0.max_wall_ms, Some(250.5));
+        assert_eq!(b0.max_rss_kib, Some(65536));
+        assert_eq!(b0.tags, vec!["parser", "critical"]);
+        assert_eq!(b0.env.get("BENCH_ITEM").map(String::as_str), Some("parser"));
+
+        let b1 = &cfg.benches[1];
+        assert_eq!(b1.name, "snapshot_gate");
+        assert_eq!(b1.baseline_snapshot.as_deref(), Some("snapshots/main.json"));
+        assert_eq!(b1.metric, Some(MetricTarget::Wall));
+        assert_eq!(b1.runs, Some(5));
+        assert_eq!(b1.check_output, Some(false));
+        assert_eq!(b1.cwd.as_deref(), Some("sub/dir"));
+    }
+
+    #[test]
+    fn rejects_invalid_oa_toml_with_1_based_line_numbers() {
+        let cases = [
+            ("", "at least one [[bench]]"),
+            ("foo = 1\n", "line 1:"),
+            ("[unknown]\nfoo = 1\n", "line 1:"),
+            ("[defaults]\nbogus = 1\n", "line 2:"),
+            ("[defaults]\nruns = 2\n", "line 2:"),
+            ("[defaults]\nalpha = 1.5\n", "line 2:"),
+            ("[defaults]\nthreshold = -1.0\n", "line 2:"),
+            ("[defaults]\nthreshold = NaN\n", "line 2:"),
+            (
+                "[[bench]]\nname = \"a\"\nbaseline = \"echo 1\"\ncandidate = \"echo 1\"\n[[bench]]\nname = \"a\"\nbaseline = \"echo 1\"\ncandidate = \"echo 1\"\n",
+                "line 5:",
+            ),
+            (
+                "[[bench]]\nname = \"both\"\nbaseline = \"a\"\nbaseline_snapshot = \"b.json\"\ncandidate = \"c\"\n",
+                "line 1:",
+            ),
+            (
+                "[[bench]]\nname = \"missing_cand\"\nbaseline = \"a\"\n",
+                "line 1:",
+            ),
+            (
+                "[[bench]]\nname = \"bad_budget\"\nbaseline = \"a\"\ncandidate = \"b\"\nmax_wall_ms = 0\n",
+                "line 5:",
+            ),
+            (
+                "[[bench]]\nname = \"bad_rss\"\nbaseline = \"a\"\ncandidate = \"b\"\nmax_rss_kib = 0\n",
+                "line 5:",
+            ),
+            (
+                "[[bench]]\nname = \"unclosed\nbaseline = \"a\"\n",
+                "line 2:",
+            ),
+            (
+                "[[bench]]\nname = \"dup\"\nname = \"dup2\"\n",
+                "line 3:",
+            ),
+        ];
+
+        for (raw, expected) in cases {
+            let err = parse_suite_toml(raw).expect_err(&format!("must reject: {raw:?}"));
+            assert!(
+                err.contains(expected),
+                "expected '{expected}' in error for {raw:?}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn glob_match_handles_wildcards_and_pathological_stars() {
+        assert!(glob_match("parse*", "parser_fast"));
+        assert!(glob_match("*_fast", "parser_fast"));
+        assert!(glob_match("p?rser_*", "parser_fast"));
+        assert!(!glob_match("p?rser_*", "prser_fast"));
+        assert!(glob_match("****a****b****", "xxa123byy"));
+        assert!(!glob_match("****a****c", "aaaaaaaaaaaaaaaaaaaaaaaaaab"));
+    }
+
+    #[test]
+    fn safe_snapshot_stem_sanitizes_windows_unsafe_chars() {
+        assert_eq!(safe_snapshot_stem("parser/fast:v1*"), "parser_fast_v1");
+        assert_eq!(safe_snapshot_stem(".."), "bench");
+        assert_eq!(safe_snapshot_stem("json_decode-2"), "json_decode-2");
+    }
+}

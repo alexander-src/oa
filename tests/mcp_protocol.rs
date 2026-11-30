@@ -174,6 +174,7 @@ fn mcp_ndjson_roundtrip_and_tools() {
             "oa_bisect",
             "oa_trend",
             "oa_profile_diff",
+            "oa_suite",
             "oa_verify",
             "oa_diff",
             "oa_discover",
@@ -182,7 +183,7 @@ fn mcp_ndjson_roundtrip_and_tools() {
             "oa_clean",
         ]
     );
-    assert_eq!(tools.len(), 18);
+    assert_eq!(tools.len(), 19);
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
         assert!(
@@ -270,6 +271,24 @@ fn mcp_ndjson_roundtrip_and_tools() {
         assert!(
             pdiff_props.contains_key(key),
             "oa_profile_diff schema missing '{key}'"
+        );
+    }
+    let suite_props = find_tool("oa_suite")["inputSchema"]["properties"]
+        .as_object()
+        .unwrap();
+    for key in [
+        "config",
+        "filters",
+        "tags",
+        "dry_run",
+        "fail_fast",
+        "save_snapshots",
+        "format",
+        "theme",
+    ] {
+        assert!(
+            suite_props.contains_key(key),
+            "oa_suite schema missing '{key}'"
         );
     }
 
@@ -737,6 +756,7 @@ fn cli_mcp_help_and_strict_format_validation() {
         "oa_bisect",
         "oa_trend",
         "oa_profile_diff",
+        "oa_suite",
         "oa_verify",
         "oa_diff",
         "oa_discover",
@@ -1062,6 +1082,59 @@ fn mcp_matrix_bisect_trend_and_snapshots() {
     assert_eq!(pdiff_json["regressed_count"], 1);
     assert_eq!(pdiff_json["improved_count"], 1);
     assert_eq!(pdiff_json["added_count"], 1);
+
+    // 4c. Live oa_suite via MCP (dry_run and live execution)
+    let suite_cfg = dir.join("oa.toml");
+    fs::write(
+        &suite_cfg,
+        format!(
+            "[defaults]\nruns = 3\nwarmup = 0\n\n\
+             [[bench]]\nname = \"mcp_smoke\"\nbaseline = '{py} app.py'\ncandidate = '{py} app.py'\n"
+        ),
+    )
+    .unwrap();
+    let suite_dry = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 76,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_suite",
+                "arguments": {
+                    "config": suite_cfg.to_string_lossy(),
+                    "dry_run": true
+                }
+            }
+        }),
+    );
+    assert_eq!(suite_dry["result"]["isError"], false);
+    let suite_dry_json: Value =
+        serde_json::from_str(suite_dry["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(suite_dry_json["dry_run"], true);
+    assert_eq!(suite_dry_json["selected_benches"], 1);
+
+    let suite_live = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_suite",
+                "arguments": {
+                    "config": suite_cfg.to_string_lossy()
+                }
+            }
+        }),
+    );
+    assert_eq!(suite_live["result"]["isError"], false);
+    let suite_live_json: Value =
+        serde_json::from_str(suite_live["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(suite_live_json["passed"], true);
+    assert_eq!(suite_live_json["executed_benches"], 1);
 
     // 5. Invalid-argument JSON-RPC tool error checks
     for (id, tool_name, arguments, expected_substr) in [

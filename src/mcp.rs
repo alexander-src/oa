@@ -8,7 +8,7 @@ use crate::bisect::{bisect_regression, BisectParams};
 use crate::discover::discover_repo;
 use crate::doctor::run_doctor;
 use crate::guard::EquivalencePolicy;
-use crate::html::render_profile_diff_html;
+use crate::html::{render_profile_diff_html, render_suite_html};
 use crate::profile_diff::{
     render_profile_diff_markdown, render_profile_diff_text, run_profile_diff, ProfileDiffFormat,
     ProfileDiffParams,
@@ -20,6 +20,10 @@ use crate::session::{
     verify_session, CheckpointAction, CheckpointParams, CompareGitMatrixParams, CompareGitParams,
     CompareMatrixParams, CompareParams, EvaluateParams, InitParams, MetricTarget, ProfileParams,
     VerifyParams,
+};
+use crate::suite::{
+    render_suite_markdown, render_suite_sarif, render_suite_text, run_suite, SuiteFormat,
+    SuiteRunParams,
 };
 use crate::svg::SvgTheme;
 use crate::trend::{
@@ -397,6 +401,23 @@ fn tool_schemas() -> Value {
                     "theme": { "type": "string", "enum": ["dark", "light"], "description": "HTML color theme when format is 'html' (default dark)." }
                 },
                 "required": ["base", "cand"]
+            }
+        }),
+        json!({
+            "name": "oa_suite",
+            "description": "Run a declarative multi-benchmark suite from oa.toml with per-benchmark regression thresholds, absolute max_wall_ms / max_rss_kib budgets, stdout SHA-256 equivalence gates, optional snapshot export, and unified JSON/text/Markdown/HTML/SARIF output.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "config": { "type": "string", "description": "Path to oa.toml suite configuration (defaults to 'oa.toml')." },
+                    "filters": { "type": "array", "items": { "type": "string" }, "description": "Optional benchmark name or glob filters." },
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional benchmark tags to select." },
+                    "dry_run": { "type": "boolean", "description": "Validate oa.toml and return execution plan without running benchmarks." },
+                    "fail_fast": { "type": "boolean", "description": "Stop executing remaining benchmarks after the first failure." },
+                    "save_snapshots": { "type": "string", "description": "Optional directory path to save candidate snapshots (<dir>/<name>.json) for oa trend." },
+                    "format": { "type": "string", "enum": ["json", "text", "md", "html", "sarif"], "description": "Output format (default json)." },
+                    "theme": { "type": "string", "enum": ["dark", "light"], "description": "HTML color theme when format is 'html' (default dark)." }
+                }
             }
         }),
         json!({
@@ -1066,6 +1087,52 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 ProfileDiffFormat::Html => Ok(render_profile_diff_html(&rep, theme)),
             }
         }
+        "oa_suite" => {
+            let config_path = str_arg(args, "config")
+                .or_else(|| str_arg(args, "path"))
+                .unwrap_or_else(|| "oa.toml".to_string());
+            let mut filters = str_vec_arg(args, "filters");
+            if let Some(single) = str_arg(args, "filter") {
+                filters.push(single);
+            }
+            let mut tags = str_vec_arg(args, "tags");
+            if let Some(single) = str_arg(args, "tag") {
+                tags.push(single);
+            }
+            let dry_run = args
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let fail_fast = args
+                .get("fail_fast")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let save_snapshots_dir = str_arg(args, "save_snapshots");
+            let format = match str_arg(args, "format") {
+                Some(f) => SuiteFormat::parse_str(&f)?,
+                None => SuiteFormat::Json,
+            };
+            let theme = match str_arg(args, "theme") {
+                Some(t) => SvgTheme::parse_str(&t)?,
+                None => SvgTheme::Dark,
+            };
+
+            let rep = run_suite(SuiteRunParams {
+                config_path,
+                filters,
+                tags,
+                dry_run,
+                fail_fast,
+                save_snapshots_dir,
+            })?;
+            match format {
+                SuiteFormat::Json => serde_json::to_string_pretty(&rep).map_err(|e| e.to_string()),
+                SuiteFormat::Text => Ok(render_suite_text(&rep)),
+                SuiteFormat::Markdown => Ok(render_suite_markdown(&rep)),
+                SuiteFormat::Html => Ok(render_suite_html(&rep, theme)),
+                SuiteFormat::Sarif => Ok(render_suite_sarif(&rep)),
+            }
+        }
         "oa_verify" => {
             let metric = match str_arg(args, "metric") {
                 Some(m) => Some(MetricTarget::parse_str(&m)?),
@@ -1584,6 +1651,18 @@ mod tests {
                 "oa_profile_diff",
                 json!({ "base": "a.folded", "cand": "b.folded", "format": "pdf" }),
                 "invalid --format",
+            ),
+            (
+                32,
+                "oa_suite",
+                json!({ "config": "nonexistent_suite_file.toml", "format": "pdf" }),
+                "invalid --format",
+            ),
+            (
+                33,
+                "oa_suite",
+                json!({ "config": "nonexistent_suite_file_xyz.toml" }),
+                "failed to read suite config",
             ),
         ];
 
