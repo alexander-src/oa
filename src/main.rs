@@ -38,8 +38,8 @@ use oa::session::{
 use oa::setup;
 use oa::stats::BenchVerdict;
 use oa::suite::{
-    render_suite_markdown, render_suite_sarif, render_suite_text, run_suite, SuiteFormat,
-    SuiteRunParams,
+    init_suite_config, render_suite_markdown, render_suite_sarif, render_suite_text, run_suite,
+    SuiteFormat, SuiteRunParams,
 };
 use oa::svg::{
     render_compare_svg, render_heap_diff_svg, render_matrix_svg, render_profile_diff_svg, SvgTheme,
@@ -78,7 +78,7 @@ COMMANDS:
   demo        Run a 4-second self-contained live demo (Cheat Guard, Equivalence Gate, verified speedup)
   doctor      Inspect local profilers (Python, Node, Go, perf, sample), RSS, and agent configs
   setup       Register the oa MCP server and SKILL.md for Claude Code, Antigravity, Cursor, Codex, Gemini CLI
-  completions Generate bash, zsh, or fish shell completions
+  completions Generate bash, zsh, fish, or powershell shell completions
   man         Generate a Unix man(1) roff manual page for oa
   mcp         Run the stdio JSON-RPC 2.0 MCP server
 
@@ -133,7 +133,7 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
             "USAGE:\n  oa compare <CMD_A> <CMD_B> [CMD_C ...] [OPTIONS]\n  oa compare --git <REV_A>[..<REV_B>] --bench <CMD> [OPTIONS]\n  oa compare --git-refs <R1,R2,R3,...> --bench <CMD> [OPTIONS]\n  oa compare --save-snapshot <FILE> [OPTIONS] -- <CMD>\n  oa compare --baseline-snapshot <FILE> [OPTIONS] -- <CMD>\n\nOPTIONS:\n  --git <REV[..REV2]>          Compare git revision vs working tree (or REV1..REV2 in detached worktrees)\n  --git-refs <R1,R2,...>       Compare 2+ comma-separated git revisions in a balanced round-robin matrix\n  --save-snapshot <FILE>       Save baseline (or single-command) benchmark distribution as portable JSON\n  --baseline-snapshot <FILE>   Compare candidate command against a saved baseline JSON snapshot\n  --label <TEXT>               Label recorded in saved snapshot or candidate output\n  --bench <CMD>                Benchmark command to run in each revision or snapshot mode\n  --build <CMD>                Optional build command run once per worktree before timing\n  --copy <PATH>                Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>              Set environment variable for build and benchmark runs (repeatable)\n  --metric <wall|rss|pareto>   Metric to compare: wall (ms, default), rss (peak KiB), or pareto\n  --max-rss-regression <R>     Reject if peak RSS exceeds R x reference\n  --max-wall-regression <R>    Reject if wall time exceeds R x reference\n  --pairs <N>                  Interleaved A/B pairs, snapshot runs, or matrix rounds (default 10)\n  --warmup <N>                 Warmup runs/pairs/rounds (default 2)\n  --min-speedup <RATIO>        Minimum 95% CI lower bound (default 1.03)\n  --alpha <P>                  Mann-Whitney U alpha (default 0.01)\n  --pin-core <ID>              Pin runs to Linux CPU core via taskset\n  --check-output               Fail if stdout SHA-256 differs from baseline or stored snapshot hash\n  --heap-track                 Linux: capture native peak-live heap diff across A and B\n  --fail-on-regression         Exit non-zero (code 2) if verdict is Slower\n  --markdown                   Emit a paste-ready GitHub Markdown comparison table\n  --no-footer                  Omit the one-line attribution footer from --markdown output\n  --svg <FILE>                 Write a dark/light SVG comparison chart to FILE\n  --diff-svg <FILE>            Write a diverging peak-live heap diff SVG to FILE (requires --heap-track)\n  --html <FILE>                Write a self-contained dark/light HTML report to FILE\n  --theme <dark|light>         Color theme for --svg / --diff-svg / --html (default dark)\n  --csv <FILE>                 Write raw samples as CSV to FILE\n  --sarif <FILE>               Write SARIF 2.1.0 regression/equivalence report to FILE\n  --path <DIR>                 Working directory or git repository path\n  --json                       Emit raw JSON output"
         ),
         "suite" => println!(
-            "USAGE:\n  oa suite [CONFIG] [OPTIONS]\n\nRuns a declarative multi-benchmark suite defined in CONFIG (defaults to oa.toml).\nExits 0 when all gates pass or 2 when any benchmark fails regression, budget, or output-equivalence checks.\n\nOPTIONS:\n  --config <FILE>                           Path to oa.toml suite config (alternative to positional CONFIG)\n  --filter <NAME_OR_GLOB>                   Run only benchmarks matching name or glob (repeatable)\n  --tag <TAG>                               Run only benchmarks with TAG (repeatable)\n  --dry-run                                 Validate oa.toml and print execution plan without running commands\n  --fail-fast                               Stop after the first failing benchmark\n  --save-snapshots <DIR>                    Save each candidate snapshot to <DIR>/<name>.json for oa trend\n  --format <text|json|md|html|sarif>        Output format (default text; md/markdown accepted)\n  --theme <dark|light>                      Color theme for --format html (default dark)\n  -o, --out <FILE>                          Write suite report to FILE instead of stdout\n  --json                                    Shorthand for --format json"
+            "USAGE:\n  oa suite [CONFIG] [OPTIONS]\n  oa suite --init [PATH] [--force]\n\nRuns a declarative multi-benchmark suite defined in CONFIG (defaults to oa.toml).\nExits 0 when all gates pass or 2 when any benchmark fails regression, budget, or output-equivalence checks.\n\nOPTIONS:\n  --init                                    Write a documented starter oa.toml (refuses to overwrite without --force)\n  --force                                   Overwrite an existing config file when used with --init\n  --config <FILE>                           Path to oa.toml suite config (alternative to positional CONFIG)\n  --filter <NAME_OR_GLOB>                   Run only benchmarks matching name or glob (repeatable)\n  --tag <TAG>                               Run only benchmarks with TAG (repeatable)\n  --dry-run                                 Validate oa.toml and print execution plan without running commands\n  --fail-fast                               Stop after the first failing benchmark\n  --save-snapshots <DIR>                    Save each candidate snapshot to <DIR>/<name>.json for oa trend\n  --format <text|json|md|html|sarif>        Output format (default text; md/markdown accepted)\n  --html <FILE>                             Also write a self-contained dark/light HTML dashboard to FILE\n  --sarif <FILE>                            Also write a SARIF 2.1.0 report to FILE\n  --theme <dark|light>                      Color theme for HTML output (default dark)\n  -o, --out <FILE>                          Write suite report to FILE instead of stdout\n  --json                                    Shorthand for --format json"
         ),
         "trend" => println!(
             "USAGE:\n  oa trend <SNAPSHOT_OR_DIR...> [OPTIONS]\n\nOPTIONS:\n  --sort <time|name|none>              Snapshot ordering: time (default), name, or none (CLI order)\n  --metric <wall|rss|pareto>           Metric tracked for regressions: wall (default), rss, or pareto\n  --threshold <PCT>                    Regression threshold in percent (default 5.0)\n  --alpha <P>                          Mann-Whitney U two-sided alpha threshold (default 0.05)\n  --fail-on-regression                 Exit non-zero (code 2) if any snapshot regresses past threshold\n  --format <text|json|md|csv|html>     Output format (default text; md/markdown accepted)\n  --theme <dark|light>                 Color theme for --format html (default dark)\n  -o, --out <FILE>                     Write trend report to FILE instead of stdout\n  --json                               Shorthand for --format json"
@@ -151,7 +151,7 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
             "USAGE:\n  oa setup [--agent all|claude|antigravity|cursor|gemini|codex] [--dry-run] [--json]"
         ),
         "completions" => println!(
-            "USAGE:\n  oa completions <bash|zsh|fish> [--out <FILE>]\n\nGenerates a self-contained shell completion script for bash, zsh, or fish."
+            "USAGE:\n  oa completions <bash|zsh|fish|powershell> [--out <FILE>]\n\nGenerates a self-contained shell completion script for bash, zsh, fish, or powershell (alias: pwsh)."
         ),
         "man" => println!(
             "USAGE:\n  oa man [-o|--out <FILE>]\n\nGenerates a groff-clean Unix man(1) roff manual page for oa and writes it to stdout or FILE."
@@ -2237,12 +2237,16 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut config_path: Option<String> = None;
             let mut filters: Vec<String> = Vec::new();
             let mut tags: Vec<String> = Vec::new();
+            let mut init_mode = false;
+            let mut force = false;
             let mut dry_run = false;
             let mut fail_fast = false;
             let mut save_snapshots_dir: Option<String> = None;
             let mut format = SuiteFormat::Text;
             let mut theme = SvgTheme::Dark;
             let mut out_path: Option<String> = None;
+            let mut html_out_path: Option<String> = None;
+            let mut sarif_out_path: Option<String> = None;
 
             let mut i = 0;
             let mut after_dd = false;
@@ -2270,6 +2274,14 @@ fn run_cli() -> Result<ExitCode, String> {
                         print_subcommand_help(cmd);
                         return Ok(ExitCode::SUCCESS);
                     }
+                    "--init" => {
+                        reject_bool_value(flag, inline)?;
+                        init_mode = true;
+                    }
+                    "--force" => {
+                        reject_bool_value(flag, inline)?;
+                        force = true;
+                    }
                     "--config" => {
                         config_path = Some(take_val(rest, &mut i, inline, "--config")?);
                     }
@@ -2294,6 +2306,12 @@ fn run_cli() -> Result<ExitCode, String> {
                     "--format" => {
                         let v = take_val(rest, &mut i, inline, "--format")?;
                         format = SuiteFormat::parse_str(&v)?;
+                    }
+                    "--html" => {
+                        html_out_path = Some(take_val(rest, &mut i, inline, "--html")?);
+                    }
+                    "--sarif" => {
+                        sarif_out_path = Some(take_val(rest, &mut i, inline, "--sarif")?);
                     }
                     "--theme" => {
                         let v = take_val(rest, &mut i, inline, "--theme")?;
@@ -2322,6 +2340,27 @@ fn run_cli() -> Result<ExitCode, String> {
                 i += 1;
             }
 
+            if init_mode {
+                let target = config_path
+                    .or(out_path)
+                    .unwrap_or_else(|| "oa.toml".to_string());
+                let overwritten = init_suite_config(std::path::Path::new(&target), force)?;
+                if format == SuiteFormat::Json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "path": target,
+                            "overwritten": overwritten,
+                        }))
+                        .map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!("Wrote starter suite config to {target}");
+                    println!("Validate with: oa suite {target} --dry-run");
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
             let rep = run_suite(SuiteRunParams {
                 config_path: config_path.unwrap_or_else(|| "oa.toml".to_string()),
                 filters,
@@ -2330,6 +2369,28 @@ fn run_cli() -> Result<ExitCode, String> {
                 fail_fast,
                 save_snapshots_dir,
             })?;
+
+            let write_suite_file = |file: &str, body: &str| -> Result<(), String> {
+                if let Some(parent) = std::path::Path::new(file).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            format!(
+                                "failed to create directory '{}' for suite output: {e}",
+                                parent.display()
+                            )
+                        })?;
+                    }
+                }
+                fs::write(file, body)
+                    .map_err(|e| format!("failed to write suite report to '{file}': {e}"))
+            };
+
+            if let Some(ref file) = html_out_path {
+                write_suite_file(file, &render_suite_html(&rep, theme))?;
+            }
+            if let Some(ref file) = sarif_out_path {
+                write_suite_file(file, &render_suite_sarif(&rep))?;
+            }
 
             let rendered = match format {
                 SuiteFormat::Text => render_suite_text(&rep),
@@ -2343,18 +2404,7 @@ fn run_cli() -> Result<ExitCode, String> {
             };
 
             if let Some(ref file) = out_path {
-                if let Some(parent) = std::path::Path::new(file).parent() {
-                    if !parent.as_os_str().is_empty() {
-                        fs::create_dir_all(parent).map_err(|e| {
-                            format!(
-                                "failed to create directory '{}' for suite output: {e}",
-                                parent.display()
-                            )
-                        })?;
-                    }
-                }
-                fs::write(file, &rendered)
-                    .map_err(|e| format!("failed to write suite report to '{file}': {e}"))?;
+                write_suite_file(file, &rendered)?;
                 println!("Wrote suite report to {file}");
             } else {
                 print!("{rendered}");

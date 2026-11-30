@@ -101,7 +101,8 @@ fn cli_version_help_subcommand_doctor_and_completions() {
     // `oa help completions` prints completions help
     let help_comp = run_oa(&["help", "completions"]);
     assert!(help_comp.status.success());
-    assert!(String::from_utf8_lossy(&help_comp.stdout).contains("oa completions <bash|zsh|fish>"));
+    assert!(String::from_utf8_lossy(&help_comp.stdout)
+        .contains("oa completions <bash|zsh|fish|powershell>"));
 
     // `oa help unknown` fails cleanly
     let help_bad = run_oa(&["help", "nonexistent-subcmd"]);
@@ -121,8 +122,8 @@ fn cli_version_help_subcommand_doctor_and_completions() {
     assert!(doc_json["checks"].is_array());
     assert!(doc_json["agents"].is_array());
 
-    // `oa completions bash|zsh|fish` + `--out=<file>`
-    for shell in ["bash", "zsh", "fish"] {
+    // `oa completions bash|zsh|fish|powershell` + `--out=<file>`
+    for shell in ["bash", "zsh", "fish", "powershell"] {
         let out = run_oa(&["completions", shell]);
         assert!(
             out.status.success(),
@@ -1562,4 +1563,173 @@ fn cli_suite_toml_dry_run_filters_budgets_snapshots_and_all_formats() {
     let txt_out = run_oa(&["suite", &pass_toml.to_string_lossy(), "--filter=parse_fast"]);
     assert!(txt_out.status.success());
     assert!(String::from_utf8_lossy(&txt_out.stdout).contains("oa suite [PASS]"));
+}
+
+#[test]
+fn cli_powershell_completions_suite_init_and_action_yml_invariants() {
+    let tmp = TempDir::new("ps_init_action");
+
+    // 1. PowerShell completions (both `powershell` and `pwsh` alias).
+    for shell_arg in ["powershell", "pwsh"] {
+        let out = run_oa(&["completions", shell_arg]);
+        assert!(
+            out.status.success(),
+            "oa completions {shell_arg} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let script = String::from_utf8_lossy(&out.stdout);
+        assert!(script.contains("Register-ArgumentCompleter -Native -CommandName oa"));
+        assert!(script.contains("CompletionResult"));
+        for sub in [
+            "'run'",
+            "'compare'",
+            "'profile'",
+            "'profile-diff'",
+            "'suite'",
+            "'trend'",
+            "'bisect'",
+            "'report'",
+            "'init'",
+            "'benchgen'",
+            "'completions'",
+            "'man'",
+            "'mcp'",
+        ] {
+            assert!(
+                script.contains(sub),
+                "PowerShell completions missing subcommand {sub}"
+            );
+        }
+        for flag in ["--init", "--force", "--html", "--sarif", "--save-snapshots"] {
+            assert!(
+                script.contains(flag),
+                "PowerShell completions missing flag {flag}"
+            );
+        }
+    }
+
+    // 2. `oa suite --init` fresh creation, refuse overwrite without --force, --force overwrite,
+    //    and round-trip `oa suite --dry-run` on the generated starter oa.toml.
+    let starter = tmp.path.join("starter_oa.toml");
+    let starter_str = starter.to_string_lossy().into_owned();
+
+    let init_ok = run_oa(&["suite", "--init", &starter_str]);
+    assert!(
+        init_ok.status.success(),
+        "oa suite --init failed: {}",
+        String::from_utf8_lossy(&init_ok.stderr)
+    );
+    assert!(starter.is_file(), "starter oa.toml should be created");
+
+    let init_dup = run_oa(&["suite", "--init", &starter_str]);
+    assert!(
+        !init_dup.status.success(),
+        "oa suite --init without --force must refuse to clobber existing file"
+    );
+    let dup_err = String::from_utf8_lossy(&init_dup.stderr);
+    assert!(
+        dup_err.contains("refusing to overwrite") && dup_err.contains("--force"),
+        "unexpected overwrite error: {dup_err}"
+    );
+
+    // Overwrite sentinel content with --force and confirm starter template is restored cleanly.
+    fs::write(&starter, "# modified sentinel\n").unwrap();
+    let init_force = run_oa(&["suite", "--init", "--force", &starter_str, "--json"]);
+    assert!(
+        init_force.status.success(),
+        "oa suite --init --force failed: {}",
+        String::from_utf8_lossy(&init_force.stderr)
+    );
+    let init_json: serde_json::Value =
+        serde_json::from_slice(&init_force.stdout).expect("valid --init --json");
+    assert_eq!(init_json["overwritten"], true);
+
+    let dry = run_oa(&["suite", &starter_str, "--dry-run", "--json"]);
+    assert!(
+        dry.status.success(),
+        "generated starter oa.toml failed --dry-run: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_json: serde_json::Value =
+        serde_json::from_slice(&dry.stdout).expect("valid dry-run JSON");
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["passed"], true);
+    assert_eq!(dry_json["selected_benches"], 2);
+
+    // Also test sidecar --html and --sarif alongside --json on --dry-run.
+    let side_html = tmp.path.join("sidecar.html");
+    let side_sarif = tmp.path.join("sidecar.sarif");
+    let side_out = run_oa(&[
+        "suite",
+        &starter_str,
+        "--dry-run",
+        "--json",
+        &format!("--html={}", side_html.display()),
+        &format!("--sarif={}", side_sarif.display()),
+    ]);
+    assert!(
+        side_out.status.success(),
+        "suite sidecar --html/--sarif failed: {}",
+        String::from_utf8_lossy(&side_out.stderr)
+    );
+    assert!(fs::read_to_string(&side_html)
+        .unwrap()
+        .starts_with("<!DOCTYPE html>"));
+    let side_sarif_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&side_sarif).unwrap()).expect("valid SARIF");
+    assert_eq!(side_sarif_json["version"], "2.1.0");
+
+    // 3. Static security & schema invariants on repo-root `action.yml`:
+    //    zero `${{` template interpolations inside any `run:` block, and all suite inputs present.
+    let action_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("action.yml");
+    let action_raw = fs::read_to_string(&action_path).expect("read action.yml");
+    for required in [
+        "suite-config:",
+        "suite-filter:",
+        "suite-tag:",
+        "suite-fail-fast:",
+        "save-snapshots-dir:",
+        "OA_SUITE_CONFIG:",
+        "OA_SUITE_FILTER:",
+        "OA_SUITE_TAG:",
+        "OA_SUITE_FAIL_FAST:",
+        "OA_SAVE_SNAPSHOTS_DIR:",
+        "SHA256SUMS.txt",
+    ] {
+        assert!(
+            action_raw.contains(required),
+            "action.yml missing '{required}'"
+        );
+    }
+
+    // Verify no `${{` appears inside any `run: |` block (strict zero-injection guarantee).
+    let mut in_run_block = false;
+    let mut run_indent = 0usize;
+    let mut run_block_count = 0usize;
+    for (idx, line) in action_raw.lines().enumerate() {
+        let trimmed = line.trim();
+        let indent = line.len() - line.trim_start().len();
+        if in_run_block {
+            if !trimmed.is_empty() && indent <= run_indent {
+                in_run_block = false;
+            } else {
+                assert!(
+                    !line.contains("${{"),
+                    "action.yml line {} contains shell-injection template interpolation inside run block: {}",
+                    idx + 1,
+                    line
+                );
+                continue;
+            }
+        }
+        if trimmed == "run: |" || trimmed.starts_with("run: |") {
+            in_run_block = true;
+            run_indent = indent;
+            run_block_count += 1;
+        }
+    }
+    assert!(
+        run_block_count >= 2,
+        "expected at least 2 composite run blocks in action.yml, found {run_block_count}"
+    );
 }

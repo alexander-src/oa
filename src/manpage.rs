@@ -297,6 +297,8 @@ files, per-benchmark regression thresholds, output-equivalence checks, and absol
 performance budgets.
 Exits with code 0 when all gates pass or code 2 when any benchmark fails regression, budget, or output-equivalence checks.
 Supports
+.BR \-\-init ,
+.BR \-\-force ,
 .BR \-\-config ,
 .BR \-\-filter ,
 .BR \-\-tag ,
@@ -304,6 +306,8 @@ Supports
 .BR \-\-fail\-fast ,
 .BR \-\-save\-snapshots ,
 .BR \-\-format " (" text|json|md|markdown|html|sarif ),
+.BR \-\-html ,
+.BR \-\-sarif ,
 .BR \-\-theme " (" dark|light ),
 .BR \-o / \-\-out ,
 and
@@ -370,8 +374,8 @@ MCP server and install
 .B SKILL.md
 for supported coding agents.
 .TP
-.B completions \fIbash|zsh|fish\fR [\-\-out \fIFILE\fR]
-Generate a self-contained shell completion script for Bash, Zsh, or Fish.
+.B completions \fIbash|zsh|fish|powershell\fR [\-\-out \fIFILE\fR]
+Generate a self-contained shell completion script for Bash, Zsh, Fish, or PowerShell.
 .TP
 .B man [\-o|\-\-out \fIFILE\fR]
 Generate this Unix
@@ -686,6 +690,8 @@ mod tests {
             "profile\\-diff",
             "\\-\\-min\\-delta",
             "\\-\\-inclusive",
+            "\\-\\-init",
+            "powershell",
         ] {
             assert!(page.contains(item), "manpage missing '{item}'");
         }

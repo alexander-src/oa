@@ -4,17 +4,19 @@ pub enum Shell {
     Bash,
     Zsh,
     Fish,
+    PowerShell,
 }
 
 impl Shell {
-    /// Parses a shell name (`bash`, `zsh`, or `fish`, case-insensitive).
+    /// Parses a shell name (`bash`, `zsh`, `fish`, or `powershell`/`pwsh`, case-insensitive).
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "bash" => Ok(Self::Bash),
             "zsh" => Ok(Self::Zsh),
             "fish" => Ok(Self::Fish),
+            "powershell" | "pwsh" => Ok(Self::PowerShell),
             other => Err(format!(
-                "unsupported shell '{other}': expected bash, zsh, or fish"
+                "unsupported shell '{other}': expected bash, zsh, fish, or powershell"
             )),
         }
     }
@@ -24,6 +26,7 @@ impl Shell {
             Self::Bash => "bash",
             Self::Zsh => "zsh",
             Self::Fish => "fish",
+            Self::PowerShell => "powershell",
         }
     }
 }
@@ -34,6 +37,7 @@ pub fn generate_completions(shell: Shell) -> String {
         Shell::Bash => BASH_COMPLETIONS.to_string(),
         Shell::Zsh => ZSH_COMPLETIONS.to_string(),
         Shell::Fish => FISH_COMPLETIONS.to_string(),
+        Shell::PowerShell => POWERSHELL_COMPLETIONS.to_string(),
     }
 }
 
@@ -216,7 +220,7 @@ _oa_completions() {
             ;;
         suite)
             if [[ "${cur}" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--config --filter --tag --dry-run --fail-fast --save-snapshots --format --theme -o --out --json --help" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "--init --force --config --filter --tag --dry-run --fail-fast --save-snapshots --format --html --sarif --theme -o --out --json --help" -- "${cur}") )
             else
                 COMPREPLY=( $(compgen -f -- "${cur}") )
             fi
@@ -241,7 +245,7 @@ _oa_completions() {
             COMPREPLY=( $(compgen -W "--agent --dry-run --json --yes --help" -- "${cur}") )
             ;;
         completions)
-            COMPREPLY=( $(compgen -W "bash zsh fish --out --help" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "bash zsh fish powershell --out --help" -- "${cur}") )
             ;;
         man)
             COMPREPLY=( $(compgen -W "-o --out --help" -- "${cur}") )
@@ -287,7 +291,7 @@ _oa() {
         'demo:Run a self-contained live demo'
         'doctor:Inspect local profilers, RSS support, and agent configs'
         'setup:Register oa MCP server and SKILL.md for supported coding agents'
-        'completions:Generate bash, zsh, or fish shell completions'
+        'completions:Generate bash, zsh, fish, or powershell shell completions'
         'man:Generate a Unix man(1) roff manual page'
         'mcp:Run the stdio JSON-RPC 2.0 MCP server'
         'help:Print top-level or subcommand help'
@@ -487,6 +491,8 @@ _oa() {
             ;;
         suite)
             _arguments \
+                '--init[Write a starter oa.toml configuration file]' \
+                '--force[Overwrite existing oa.toml when used with --init]' \
                 '--config=[Path to oa.toml suite config]:file:_files' \
                 '*--filter=[Filter benchmarks by name or glob]:pattern:' \
                 '*--tag=[Filter benchmarks by tag]:tag:' \
@@ -494,6 +500,8 @@ _oa() {
                 '--fail-fast[Stop after first failing benchmark]' \
                 '--save-snapshots=[Directory to save candidate snapshots]:directory:_directories' \
                 '--format=[Output format]:format:(text json md markdown html sarif)' \
+                '--html=[Also write offline HTML dashboard]:file:_files' \
+                '--sarif=[Also write SARIF 2.1.0 report]:file:_files' \
                 '--theme=[Color theme for HTML output]:theme:(dark light)' \
                 '(-o --out)'{-o,--out}'=[Write suite report to file]:file:_files' \
                 '--json[Emit raw JSON output]' \
@@ -564,7 +572,7 @@ _oa() {
             ;;
         completions)
             _arguments \
-                '1:shell:(bash zsh fish)' \
+                '1:shell:(bash zsh fish powershell)' \
                 '--out=[Write completion script to file]:file:_files' \
                 '(-h --help)'{-h,--help}'[Show help]'
             ;;
@@ -619,7 +627,7 @@ complete -c oa -n "__fish_use_subcommand" -a bisect -d "Statistically bisect a g
 complete -c oa -n "__fish_use_subcommand" -a demo -d "Run a self-contained live demo"
 complete -c oa -n "__fish_use_subcommand" -a doctor -d "Inspect local profilers, RSS support, and agent configs"
 complete -c oa -n "__fish_use_subcommand" -a setup -d "Register oa MCP server and SKILL.md for coding agents"
-complete -c oa -n "__fish_use_subcommand" -a completions -d "Generate bash, zsh, or fish shell completions"
+complete -c oa -n "__fish_use_subcommand" -a completions -d "Generate bash, zsh, fish, or powershell shell completions"
 complete -c oa -n "__fish_use_subcommand" -a man -d "Generate a Unix man(1) roff manual page"
 complete -c oa -n "__fish_use_subcommand" -a mcp -d "Run the stdio JSON-RPC 2.0 MCP server"
 complete -c oa -n "__fish_use_subcommand" -a help -d "Print top-level or subcommand help"
@@ -798,6 +806,8 @@ complete -c oa -n "__fish_seen_subcommand_from compare" -s h -l help -d "Show he
 
 # suite
 complete -c oa -n "__fish_seen_subcommand_from suite" -F
+complete -c oa -n "__fish_seen_subcommand_from suite" -l init -d "Write a starter oa.toml configuration file"
+complete -c oa -n "__fish_seen_subcommand_from suite" -l force -d "Overwrite existing oa.toml when used with --init"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l config -r -F -d "Path to oa.toml config"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l filter -r -d "Filter benchmarks by name or glob"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l tag -r -d "Filter benchmarks by tag"
@@ -805,6 +815,8 @@ complete -c oa -n "__fish_seen_subcommand_from suite" -l dry-run -d "Validate oa
 complete -c oa -n "__fish_seen_subcommand_from suite" -l fail-fast -d "Stop after first failing benchmark"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l save-snapshots -r -d "Directory to save candidate snapshots"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l format -x -a "text json md markdown html sarif" -d "Output format"
+complete -c oa -n "__fish_seen_subcommand_from suite" -l html -r -F -d "Also write offline HTML dashboard"
+complete -c oa -n "__fish_seen_subcommand_from suite" -l sarif -r -F -d "Also write SARIF 2.1.0 report"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l theme -x -a "dark light" -d "Color theme for HTML output"
 complete -c oa -n "__fish_seen_subcommand_from suite" -s o -l out -r -F -d "Write suite report to file"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l json -d "Emit raw JSON output"
@@ -867,7 +879,7 @@ complete -c oa -n "__fish_seen_subcommand_from setup" -l yes -d "Accept defaults
 complete -c oa -n "__fish_seen_subcommand_from setup" -s h -l help -d "Show help"
 
 # completions
-complete -c oa -n "__fish_seen_subcommand_from completions" -a "bash zsh fish" -d "Target shell"
+complete -c oa -n "__fish_seen_subcommand_from completions" -a "bash zsh fish powershell" -d "Target shell"
 complete -c oa -n "__fish_seen_subcommand_from completions" -l out -r -F -d "Write completion script to file"
 complete -c oa -n "__fish_seen_subcommand_from completions" -s h -l help -d "Show help"
 
@@ -882,6 +894,153 @@ complete -c oa -n "__fish_seen_subcommand_from mcp" -s h -l help -d "Show help"
 complete -c oa -n "__fish_seen_subcommand_from help" -a "$oa_subcommands" -d "Subcommand"
 "#;
 
+const POWERSHELL_COMPLETIONS: &str = r#"# PowerShell completion for oa (Optimize Anything)
+# Load with: oa completions powershell | Out-String | Invoke-Expression
+
+Register-ArgumentCompleter -Native -CommandName oa -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+
+    $subcommands = @(
+        @{ Name = 'init'; Desc = 'Initialize an optimization session' }
+        @{ Name = 'discover'; Desc = 'Scan repo for languages, build/test commands, and benchmarks' }
+        @{ Name = 'benchgen'; Desc = 'Synthesize and verify a deterministic benchmark harness' }
+        @{ Name = 'run'; Desc = 'Autonomous profile -> edit -> evaluate -> keep/revert loop' }
+        @{ Name = 'profile'; Desc = 'Profile current code and classify bottleneck' }
+        @{ Name = 'profile-diff'; Desc = 'Compare two profile artifacts side-by-side' }
+        @{ Name = 'evaluate'; Desc = 'Run Cheat Guard, tests, equivalence check, and A/B benchmark' }
+        @{ Name = 'bench'; Desc = 'Alias for evaluate' }
+        @{ Name = 'checkpoint'; Desc = 'Keep verified optimization or revert to best' }
+        @{ Name = 'verify'; Desc = 'Fresh end-to-end verification of HEAD vs baseline' }
+        @{ Name = 'status'; Desc = 'Inspect live session health, locks, and cumulative gain' }
+        @{ Name = 'ledger'; Desc = 'Inspect experiment ledger, Pareto frontier, and dead ends' }
+        @{ Name = 'report'; Desc = 'Generate Markdown, JSON, HTML, CSV, SARIF 2.1.0, or SVG report' }
+        @{ Name = 'diff'; Desc = 'Export unified patch between baseline and best' }
+        @{ Name = 'clean'; Desc = 'Remove .oa/ shadow worktrees and session state' }
+        @{ Name = 'compare'; Desc = 'Standalone interleaved A/B, snapshot, or matrix comparison' }
+        @{ Name = 'suite'; Desc = 'Run a declarative multi-benchmark suite and budgets from oa.toml' }
+        @{ Name = 'trend'; Desc = 'Analyze longitudinal performance and RSS trends across snapshots' }
+        @{ Name = 'bisect'; Desc = 'Statistically bisect a git commit range to find the first regression' }
+        @{ Name = 'demo'; Desc = 'Run a self-contained live demo' }
+        @{ Name = 'doctor'; Desc = 'Inspect local profilers, RSS support, stability audit, and agents' }
+        @{ Name = 'setup'; Desc = 'Register oa MCP server and SKILL.md for coding agents' }
+        @{ Name = 'completions'; Desc = 'Generate bash, zsh, fish, or powershell shell completions' }
+        @{ Name = 'man'; Desc = 'Generate a Unix man(1) roff manual page' }
+        @{ Name = 'mcp'; Desc = 'Run the stdio JSON-RPC 2.0 MCP server' }
+        @{ Name = 'help'; Desc = 'Print top-level or subcommand help' }
+    )
+
+    $subcommandFlags = @{
+        'init'         = @('--bench', '--test', '--build', '--profile-cmd', '--metric', '--max-rss-regression', '--max-wall-regression', '--output-file', '--lock', '--no-auto-lock', '--ignore-line', '--oracle', '--min-speedup', '--alpha', '--warmup', '--pairs', '--pin-core', '--allow-dirty', '--path', '--json', '--help')
+        'discover'     = @('--path', '--json', '--help')
+        'benchgen'     = @('--target-ms', '--out', '--force', '--skip-verify', '--path', '--json', '--help')
+        'run'          = @('--agent', '--agent-cmd', '--bench', '--test', '--build', '--profile-cmd', '--heap-track', '--metric', '--max-rss-regression', '--max-wall-regression', '--max-iters', '--max-stale', '--pairs', '--warmup', '--min-speedup', '--alpha', '--pin-core', '--allow-dirty', '--dry-run', '--path', '--json', '--help')
+        'profile'      = @('--cmd', '--mode', '--heap-track', '--top', '--diff-from', '--svg', '--theme', '--skip-build', '--path', '--json', '--help')
+        'profile-diff' = @('--top', '--min-delta', '--inclusive', '--format', '--theme', '-o', '--out', '--json', '--help')
+        'evaluate'     = @('--against', '--metric', '--max-rss-regression', '--max-wall-regression', '--pairs', '--warmup', '--min-speedup', '--alpha', '--path', '--json', '--help')
+        'bench'        = @('--against', '--metric', '--max-rss-regression', '--max-wall-regression', '--pairs', '--warmup', '--min-speedup', '--alpha', '--path', '--json', '--help')
+        'checkpoint'   = @('--keep', '--revert', '--hypothesis', '--dead-end', '--force', '--path', '--json', '--help')
+        'verify'       = @('--metric', '--max-rss-regression', '--max-wall-regression', '--pairs', '--warmup', '--min-speedup', '--alpha', '--path', '--json', '--help')
+        'status'       = @('--path', '--json', '--help')
+        'ledger'       = @('--path', '--json', '--help')
+        'report'       = @('--format', '--theme', '--svg', '--html', '--csv', '--sarif', '--out', '--path', '--help')
+        'diff'         = @('--format', '--out', '--patch', '--stat', '--path', '--json', '--help')
+        'clean'        = @('--refs', '--path', '--json', '--help')
+        'compare'      = @('-a', '--a', '--cmd-a', '-b', '--b', '--cmd-b', '--git', '--git-refs', '--save-snapshot', '--baseline-snapshot', '--label', '--bench', '--build', '--copy', '--env', '--metric', '--max-rss-regression', '--max-wall-regression', '--pairs', '--warmup', '--min-speedup', '--alpha', '--pin-core', '--check-output', '--heap-track', '--fail-on-regression', '--markdown', '--md', '--no-footer', '--svg', '--diff-svg', '--html', '--theme', '--csv', '--sarif', '--path', '--json', '--help')
+        'suite'        = @('--init', '--force', '--config', '--filter', '--tag', '--dry-run', '--fail-fast', '--save-snapshots', '--format', '--html', '--sarif', '--theme', '-o', '--out', '--json', '--help')
+        'trend'        = @('--sort', '--metric', '--threshold', '--alpha', '--fail-on-regression', '--format', '--theme', '-o', '--out', '--json', '--help')
+        'bisect'       = @('--good', '--bad', '--bench', '--build', '--runs', '--warmup', '--threshold', '--alpha', '--max-rss-regression', '--check-output', '--pin-core', '--copy', '--env', '--markdown', '--html', '--theme', '--path', '--json', '--help')
+        'demo'         = @('--json', '--help')
+        'doctor'       = @('--json', '--help')
+        'setup'        = @('--agent', '--dry-run', '--json', '--yes', '--help')
+        'completions'  = @('bash', 'zsh', 'fish', 'powershell', '--out', '--help')
+        'man'          = @('-o', '--out', '--help')
+        'mcp'          = @('--help')
+        'help'         = @($subcommands | ForEach-Object { $_.Name })
+    }
+
+    $elements = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
+    $completingSubcmd = ($elements.Count -eq 1) -or ($elements.Count -eq 2 -and $wordToComplete -ne '')
+
+    if ($completingSubcmd) {
+        $topChoices = @($subcommands) + @(
+            @{ Name = '--help'; Desc = 'Show help' }
+            @{ Name = '--version'; Desc = 'Show version' }
+        )
+        $topChoices | Where-Object { $_.Name -like "$wordToComplete*" } | ForEach-Object {
+            [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ParameterValue', $_.Desc)
+        }
+        return
+    }
+
+    $cmd = $elements[1]
+    $prev = if ($wordToComplete -eq '' -and $elements.Count -ge 2) {
+        $elements[$elements.Count - 1]
+    } elseif ($elements.Count -ge 3) {
+        $elements[$elements.Count - 2]
+    } else {
+        ''
+    }
+
+    $getEnumChoices = {
+        param($flagName, $subcmd)
+        switch ($flagName) {
+            '--metric'    { return @('wall', 'rss', 'pareto') }
+            '--mode'      { return @('auto', 'python', 'node', 'go', 'perf', 'sample', 'native', 'heaptrack') }
+            '--theme'     { return @('dark', 'light') }
+            '--against'   { return @('best', 'baseline') }
+            '--diff-from' { return @('baseline', 'best') }
+            '--sort'      { return @('time', 'name', 'none') }
+            '--format' {
+                switch ($subcmd) {
+                    'report'       { return @('md', 'markdown', 'json', 'svg', 'html', 'csv', 'sarif') }
+                    'suite'        { return @('text', 'json', 'md', 'markdown', 'html', 'sarif') }
+                    'trend'        { return @('text', 'json', 'md', 'markdown', 'csv', 'html') }
+                    'profile-diff' { return @('text', 'json', 'md', 'markdown', 'html') }
+                    'diff'         { return @('patch', 'json', 'stat') }
+                    default        { return @() }
+                }
+            }
+            '--agent' {
+                switch ($subcmd) {
+                    'setup' { return @('all', 'claude', 'antigravity', 'cursor', 'gemini', 'codex') }
+                    'run'   { return @('claude', 'codex', 'gemini', 'opencode', 'cmd') }
+                    default { return @() }
+                }
+            }
+            default { return @() }
+        }
+    }
+
+    if ($wordToComplete -like '--*=*') {
+        $parts = $wordToComplete -split '=', 2
+        $flag = $parts[0]
+        $val = $parts[1]
+        $choices = & $getEnumChoices $flag $cmd
+        if ($choices.Count -gt 0) {
+            $choices | Where-Object { $_ -like "$val*" } | ForEach-Object {
+                $full = "$flag=$_"
+                [System.Management.Automation.CompletionResult]::new($full, $_, 'ParameterValue', $full)
+            }
+            return
+        }
+    }
+
+    $prevChoices = & $getEnumChoices $prev $cmd
+    if ($prevChoices.Count -gt 0) {
+        $prevChoices | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+            [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+        }
+        return
+    }
+
+    if ($subcommandFlags.ContainsKey($cmd)) {
+        $subcommandFlags[$cmd] | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+            [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterName', $_)
+        }
+    }
+}
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -891,10 +1050,13 @@ mod tests {
         assert_eq!(Shell::parse("bash").unwrap(), Shell::Bash);
         assert_eq!(Shell::parse("ZSH").unwrap(), Shell::Zsh);
         assert_eq!(Shell::parse(" fish ").unwrap(), Shell::Fish);
+        assert_eq!(Shell::parse("powershell").unwrap(), Shell::PowerShell);
+        assert_eq!(Shell::parse("PWSH").unwrap(), Shell::PowerShell);
         assert_eq!(Shell::Bash.name(), "bash");
         assert_eq!(Shell::Zsh.name(), "zsh");
         assert_eq!(Shell::Fish.name(), "fish");
-        assert!(Shell::parse("powershell").is_err());
+        assert_eq!(Shell::PowerShell.name(), "powershell");
+        assert!(Shell::parse("nushell").is_err());
         assert!(Shell::parse("").is_err());
     }
 
@@ -951,6 +1113,7 @@ mod tests {
             "bash",
             "zsh",
             "fish",
+            "powershell",
             "html",
             "csv",
             "sarif",
@@ -978,9 +1141,18 @@ mod tests {
             "agent",
             "out",
             "json",
+            "init",
+            "force",
+            "filter",
+            "tag",
+            "dry-run",
+            "fail-fast",
+            "save-snapshots",
+            "min-delta",
+            "inclusive",
         ];
 
-        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
             let script = generate_completions(shell);
             assert!(!script.is_empty());
             for sub in required_subcommands {
@@ -1005,6 +1177,10 @@ mod tests {
                 );
             }
         }
+
+        let ps = generate_completions(Shell::PowerShell);
+        assert!(ps.contains("Register-ArgumentCompleter -Native -CommandName oa -ScriptBlock"));
+        assert!(ps.contains("[System.Management.Automation.CompletionResult]::new"));
     }
 
     #[cfg(unix)]
