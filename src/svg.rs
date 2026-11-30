@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use crate::bisect::{BisectOutcome, BisectResult};
 use crate::heaptrack::HeapDiff;
 use crate::profiler::ProfileDiff;
@@ -47,18 +49,32 @@ pub struct SvgChartData {
     pub steps: Vec<SvgStep>,
 }
 
+fn write_xml_escaped(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&apos;",
+            _ => continue,
+        };
+        if last < i {
+            out.push_str(&s[last..i]);
+        }
+        out.push_str(esc);
+        last = i + 1;
+    }
+    if last < bytes.len() {
+        out.push_str(&s[last..]);
+    }
+}
+
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
-        }
-    }
+    write_xml_escaped(&mut out, s);
     out
 }
 
@@ -285,54 +301,33 @@ fn render_bar_chart_svg(data: &SvgChartData, chrome: &BarChartChrome, theme: Svg
     );
 
     let mut svg = String::with_capacity(4096);
-    svg.push_str(&format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" role=\"img\" aria-label=\"{}\">\n",
-        xml_escape(&chrome.aria_label)
-    ));
-    svg.push_str("  <style>\n");
-    svg.push_str(&format!(
-        "    .title {{ font: 600 15px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: {text_primary}; }}\n"
-    ));
-    svg.push_str(&format!(
-        "    .sub {{ font: 400 11.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: {text_secondary}; }}\n"
-    ));
-    svg.push_str(&format!(
-        "    .label {{ font: 600 12.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: {text_primary}; }}\n"
-    ));
-    svg.push_str(&format!(
-        "    .meta {{ font: 400 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {text_muted}; }}\n"
-    ));
-    svg.push_str(&format!(
-        "    .val {{ font: 600 12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {text_primary}; }}\n"
-    ));
-    svg.push_str(&format!(
-        "    .gain {{ font: 700 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {bar_good}; }}\n"
-    ));
-    svg.push_str(&format!(
-        "    .neutral {{ font: 700 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {bar_neutral}; }}\n"
-    ));
-    svg.push_str(&format!(
-        "    .regress {{ font: 700 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {bar_regress}; }}\n"
-    ));
-    svg.push_str(&format!(
-        "    .pill {{ font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {pill_text}; }}\n"
-    ));
-    svg.push_str("  </style>\n");
-
-    // Outer card
-    svg.push_str(&format!(
-        "  <rect x=\"1\" y=\"1\" width=\"{}\" height=\"{}\" rx=\"10\" fill=\"{bg}\" stroke=\"{border}\" stroke-width=\"1.2\"/>\n",
+    let _ = write!(
+        svg,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" role=\"img\" aria-label=\""
+    );
+    write_xml_escaped(&mut svg, &chrome.aria_label);
+    let _ = write!(
+        svg,
+        "\">
+  <style>
+    .title {{ font: 600 15px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: {text_primary}; }}
+    .sub {{ font: 400 11.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: {text_secondary}; }}
+    .label {{ font: 600 12.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: {text_primary}; }}
+    .meta {{ font: 400 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {text_muted}; }}
+    .val {{ font: 600 12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {text_primary}; }}
+    .gain {{ font: 700 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {bar_good}; }}
+    .neutral {{ font: 700 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {bar_neutral}; }}
+    .regress {{ font: 700 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {bar_regress}; }}
+    .pill {{ font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: {pill_text}; }}
+  </style>
+  <rect x=\"1\" y=\"1\" width=\"{}\" height=\"{}\" rx=\"10\" fill=\"{bg}\" stroke=\"{border}\" stroke-width=\"1.2\"/>
+  <text x=\"24\" y=\"32\" class=\"title\">",
         width - 2,
         height - 2
-    ));
-
-    // Header
-    svg.push_str(&format!(
-        "  <text x=\"24\" y=\"32\" class=\"title\">{}</text>\n",
-        xml_escape(&headline)
-    ));
+    );
+    write_xml_escaped(&mut svg, &headline);
     svg.push_str(
-        "  <text x=\"24\" y=\"50\" class=\"sub\">Balanced interleaved A/B pairs | shorter bar is better</text>\n",
+        "</text>\n  <text x=\"24\" y=\"50\" class=\"sub\">Balanced interleaved A/B pairs | shorter bar is better</text>\n",
     );
 
     // Status pill on top right
@@ -343,22 +338,19 @@ fn render_bar_chart_svg(data: &SvgChartData, chrome: &BarChartChrome, theme: Svg
     } else {
         border
     };
-    svg.push_str(&format!(
-        "  <rect x=\"{pill_x}\" y=\"18\" width=\"{pill_w}\" height=\"26\" rx=\"13\" fill=\"{pill_bg}\" stroke=\"{pill_stroke}\" stroke-width=\"1\"/>\n"
-    ));
-    svg.push_str(&format!(
-        "  <text x=\"{}\" y=\"35\" text-anchor=\"middle\" class=\"pill\">{}</text>\n",
-        pill_x + pill_w / 2,
-        xml_escape(&badge_text)
-    ));
-
-    // Header divider
-    svg.push_str(&format!(
-        "  <line x1=\"24\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{divider}\" stroke-width=\"1\"/>\n",
+    let _ = write!(
+        svg,
+        "  <rect x=\"{pill_x}\" y=\"18\" width=\"{pill_w}\" height=\"26\" rx=\"13\" fill=\"{pill_bg}\" stroke=\"{pill_stroke}\" stroke-width=\"1\"/>\n  <text x=\"{}\" y=\"35\" text-anchor=\"middle\" class=\"pill\">",
+        pill_x + pill_w / 2
+    );
+    write_xml_escaped(&mut svg, &badge_text);
+    let _ = writeln!(
+        svg,
+        "</text>\n  <line x1=\"24\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{divider}\" stroke-width=\"1\"/>",
         header_h - 8,
         width - 24,
         header_h - 8
-    ));
+    );
 
     // Rows
     for (idx, (label, subtitle, val, gain, is_baseline, p_val)) in rows.iter().enumerate() {
@@ -374,79 +366,70 @@ fn render_bar_chart_svg(data: &SvgChartData, chrome: &BarChartChrome, theme: Svg
             }
         };
 
-        svg.push_str(&format!(
-            "  <text x=\"24\" y=\"{}\" class=\"label\">{}</text>\n",
-            y + 18,
-            xml_escape(label)
-        ));
-        svg.push_str(&format!(
-            "  <text x=\"24\" y=\"{}\" class=\"meta\">{}</text>\n",
-            y + 33,
-            xml_escape(subtitle)
-        ));
-
-        // Bar track + bar fill
-        svg.push_str(&format!(
-            "  <rect x=\"{bar_x}\" y=\"{}\" width=\"{}\" height=\"14\" rx=\"4\" fill=\"{track_bg}\"/>\n",
+        let _ = write!(svg, "  <text x=\"24\" y=\"{}\" class=\"label\">", y + 18);
+        write_xml_escaped(&mut svg, label);
+        let _ = write!(
+            svg,
+            "</text>\n  <text x=\"24\" y=\"{}\" class=\"meta\">",
+            y + 33
+        );
+        write_xml_escaped(&mut svg, subtitle);
+        let _ = write!(
+            svg,
+            "</text>
+  <rect x=\"{bar_x}\" y=\"{}\" width=\"{}\" height=\"14\" rx=\"4\" fill=\"{track_bg}\"/>
+  <rect x=\"{bar_x}\" y=\"{}\" width=\"{fill_w}\" height=\"14\" rx=\"4\" fill=\"{fill_color}\"/>
+  <text x=\"656\" y=\"{}\" text-anchor=\"end\" class=\"{gain_class}\">",
             y + 13,
-            bar_max_w as usize
-        ));
-        svg.push_str(&format!(
-            "  <rect x=\"{bar_x}\" y=\"{}\" width=\"{fill_w}\" height=\"14\" rx=\"4\" fill=\"{fill_color}\"/>\n",
-            y + 13
-        ));
-
-        // Value + gain on right
-        let val_str = format_metric_value(*val, data.metric);
-        let gain_str = if *is_baseline {
-            "1.00x".to_string()
+            bar_max_w as usize,
+            y + 13,
+            y + 24
+        );
+        if *is_baseline {
+            svg.push_str("1.00x");
         } else {
-            format!("{gain:.2}x")
-        };
-        let p_str = match p_val {
-            Some(p) => format!("p={p:.4}"),
-            None if *is_baseline => "baseline".to_string(),
-            None => "verified".to_string(),
-        };
-
-        svg.push_str(&format!(
-            "  <text x=\"656\" y=\"{}\" text-anchor=\"end\" class=\"{gain_class}\">{}</text>\n",
-            y + 24,
-            xml_escape(&gain_str)
-        ));
-        svg.push_str(&format!(
-            "  <text x=\"{}\" y=\"{}\" text-anchor=\"end\" class=\"val\">{}</text>\n",
+            let _ = write!(svg, "{gain:.2}x");
+        }
+        let _ = write!(
+            svg,
+            "</text>\n  <text x=\"{}\" y=\"{}\" text-anchor=\"end\" class=\"val\">",
             width - 24,
-            y + 18,
-            xml_escape(&val_str)
-        ));
-        svg.push_str(&format!(
-            "  <text x=\"{}\" y=\"{}\" text-anchor=\"end\" class=\"meta\">{}</text>\n",
+            y + 18
+        );
+        write_xml_escaped(&mut svg, &format_metric_value(*val, data.metric));
+        let _ = write!(
+            svg,
+            "</text>\n  <text x=\"{}\" y=\"{}\" text-anchor=\"end\" class=\"meta\">",
             width - 24,
-            y + 33,
-            xml_escape(&p_str)
-        ));
+            y + 33
+        );
+        match p_val {
+            Some(p) => {
+                let _ = write!(svg, "p={p:.4}");
+            }
+            None if *is_baseline => svg.push_str("baseline"),
+            None => svg.push_str("verified"),
+        }
+        svg.push_str("</text>\n");
     }
 
     // Footer divider & text
     let footer_y = header_h + rows.len() * row_h + 6;
-    svg.push_str(&format!(
-        "  <line x1=\"24\" y1=\"{footer_y}\" x2=\"{}\" y2=\"{footer_y}\" stroke=\"{divider}\" stroke-width=\"1\"/>\n",
-        width - 24
-    ));
-    svg.push_str(&format!(
-        "  <text x=\"24\" y=\"{}\" class=\"meta\">{}</text>\n",
-        footer_y + 24,
-        xml_escape(&chrome.footer_left)
-    ));
-    svg.push_str(&format!(
-        "  <text x=\"{}\" y=\"{}\" text-anchor=\"end\" class=\"meta\">{}</text>\n",
+    let _ = write!(
+        svg,
+        "  <line x1=\"24\" y1=\"{footer_y}\" x2=\"{}\" y2=\"{footer_y}\" stroke=\"{divider}\" stroke-width=\"1\"/>\n  <text x=\"24\" y=\"{}\" class=\"meta\">",
         width - 24,
-        footer_y + 24,
-        xml_escape(&chrome.footer_right)
-    ));
-
-    svg.push_str("</svg>\n");
+        footer_y + 24
+    );
+    write_xml_escaped(&mut svg, &chrome.footer_left);
+    let _ = write!(
+        svg,
+        "</text>\n  <text x=\"{}\" y=\"{}\" text-anchor=\"end\" class=\"meta\">",
+        width - 24,
+        footer_y + 24
+    );
+    write_xml_escaped(&mut svg, &chrome.footer_right);
+    svg.push_str("</text>\n</svg>\n");
     svg
 }
 

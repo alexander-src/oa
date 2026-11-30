@@ -55,6 +55,97 @@ pub fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     }
 }
 
+/// Computes the exact `p = 0.5` median in-place in O(n) time without heap allocation,
+/// matching `percentile_sorted(&sorted, 0.5)` bit-for-bit.
+fn median_in_place(buf: &mut [f64]) -> f64 {
+    let len = buf.len();
+    if len == 0 {
+        return 0.0;
+    }
+    if len == 1 {
+        return buf[0];
+    }
+    let idx = 0.5 * (len - 1) as f64;
+    let lo = idx.floor() as usize;
+    let hi = idx.ceil() as usize;
+    let (left, hi_val, _) = buf.select_nth_unstable_by(hi, |x, y| x.total_cmp(y));
+    if lo == hi {
+        *hi_val
+    } else {
+        let lo_val = left
+            .iter()
+            .copied()
+            .max_by(|x, y| x.total_cmp(y))
+            .unwrap_or(*hi_val);
+        let frac = idx - lo as f64;
+        lo_val * (1.0 - frac) + *hi_val * frac
+    }
+}
+
+/// Computes two ordered percentiles (`p_lo <= p_hi`) in-place in O(n) time without heap
+/// allocation, matching `(percentile_sorted(&sorted, p_lo), percentile_sorted(&sorted, p_hi))`
+/// bit-for-bit.
+fn percentile_pair_in_place(buf: &mut [f64], p_lo: f64, p_hi: f64) -> (f64, f64) {
+    let len = buf.len();
+    if len == 0 {
+        return (0.0, 0.0);
+    }
+    if len == 1 {
+        return (buf[0], buf[0]);
+    }
+    let idx_lo = p_lo.clamp(0.0, 1.0) * (len - 1) as f64;
+    let lo1 = idx_lo.floor() as usize;
+    let hi1 = idx_lo.ceil() as usize;
+
+    let idx_hi = p_hi.clamp(0.0, 1.0) * (len - 1) as f64;
+    let lo2 = idx_hi.floor() as usize;
+    let hi2 = idx_hi.ceil() as usize;
+
+    let (left2, val_hi2_ref, _) = buf.select_nth_unstable_by(hi2, |x, y| x.total_cmp(y));
+    let val_hi2 = *val_hi2_ref;
+    let res_hi = if lo2 == hi2 {
+        val_hi2
+    } else {
+        let val_lo2 = left2
+            .iter()
+            .copied()
+            .max_by(|x, y| x.total_cmp(y))
+            .unwrap_or(val_hi2);
+        let frac2 = idx_hi - lo2 as f64;
+        val_lo2 * (1.0 - frac2) + val_hi2 * frac2
+    };
+
+    let res_lo = if hi1 == hi2 {
+        if lo1 == hi1 {
+            val_hi2
+        } else {
+            let val_lo1 = left2
+                .iter()
+                .copied()
+                .max_by(|x, y| x.total_cmp(y))
+                .unwrap_or(val_hi2);
+            let frac1 = idx_lo - lo1 as f64;
+            val_lo1 * (1.0 - frac1) + val_hi2 * frac1
+        }
+    } else {
+        let (left1, val_hi1_ref, _) = left2.select_nth_unstable_by(hi1, |x, y| x.total_cmp(y));
+        let val_hi1 = *val_hi1_ref;
+        if lo1 == hi1 {
+            val_hi1
+        } else {
+            let val_lo1 = left1
+                .iter()
+                .copied()
+                .max_by(|x, y| x.total_cmp(y))
+                .unwrap_or(val_hi1);
+            let frac1 = idx_lo - lo1 as f64;
+            val_lo1 * (1.0 - frac1) + val_hi1 * frac1
+        }
+    };
+
+    (res_lo, res_hi)
+}
+
 pub fn summarize(samples: &[f64]) -> SampleSummary {
     let mut sorted: Vec<f64> = samples.iter().copied().filter(|v| v.is_finite()).collect();
     if sorted.is_empty() {
@@ -70,7 +161,7 @@ pub fn summarize(samples: &[f64]) -> SampleSummary {
             cv_pct: 0.0,
         };
     }
-    sorted.sort_by(|a, b| a.total_cmp(b));
+    sorted.sort_unstable_by(|a, b| a.total_cmp(b));
     let n = sorted.len() as f64;
     let mean = sorted.iter().sum::<f64>() / n;
     let median = percentile_sorted(&sorted, 0.5);
@@ -78,8 +169,7 @@ pub fn summarize(samples: &[f64]) -> SampleSummary {
     let q3 = percentile_sorted(&sorted, 0.75);
     let p95 = percentile_sorted(&sorted, 0.95);
     let mut abs_devs: Vec<f64> = sorted.iter().map(|&v| (v - median).abs()).collect();
-    abs_devs.sort_by(|a, b| a.total_cmp(b));
-    let mad = percentile_sorted(&abs_devs, 0.5);
+    let mad = median_in_place(&mut abs_devs);
 
     let variance = if sorted.len() > 1 {
         sorted.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0)
@@ -147,7 +237,7 @@ pub fn mann_whitney_u_pvalue(a: &[f64], b: &[f64]) -> f64 {
     if n1 == 0 || n2 == 0 {
         return 1.0;
     }
-    combined.sort_by(|x, y| x.0.total_cmp(&y.0));
+    combined.sort_unstable_by(|x, y| x.0.total_cmp(&y.0));
 
     let total = combined.len();
     let mut rank_sum_a = 0.0;
@@ -274,14 +364,12 @@ pub fn bootstrap_speedup_ci(baseline: &[f64], candidate: &[f64], resamples: usiz
             return (first, first);
         }
         let n = base_ratios.len();
-        let mut scratch = Vec::with_capacity(n);
+        let mut scratch = vec![0.0; n];
         for _ in 0..resamples {
-            scratch.clear();
-            for _ in 0..n {
-                scratch.push(base_ratios[rng.next_usize(n)]);
+            for slot in &mut scratch {
+                *slot = base_ratios[rng.next_usize(n)];
             }
-            scratch.sort_by(|x, y| x.total_cmp(y));
-            ratios.push(percentile_sorted(&scratch, 0.5));
+            ratios.push(median_in_place(&mut scratch));
         }
     } else {
         let clean_a: Vec<f64> = baseline
@@ -305,28 +393,24 @@ pub fn bootstrap_speedup_ci(baseline: &[f64], candidate: &[f64], resamples: usiz
             let r = safe_ratio(a0, b0);
             return (r, r);
         }
-        let mut sa = Vec::with_capacity(clean_a.len());
-        let mut sb = Vec::with_capacity(clean_b.len());
+        let na = clean_a.len();
+        let nb = clean_b.len();
+        let mut sa = vec![0.0; na];
+        let mut sb = vec![0.0; nb];
         for _ in 0..resamples {
-            sa.clear();
-            sb.clear();
-            for _ in 0..clean_a.len() {
-                sa.push(clean_a[rng.next_usize(clean_a.len())]);
+            for slot in &mut sa {
+                *slot = clean_a[rng.next_usize(na)];
             }
-            for _ in 0..clean_b.len() {
-                sb.push(clean_b[rng.next_usize(clean_b.len())]);
+            for slot in &mut sb {
+                *slot = clean_b[rng.next_usize(nb)];
             }
-            sa.sort_by(|x, y| x.total_cmp(y));
-            sb.sort_by(|x, y| x.total_cmp(y));
-            let ma = percentile_sorted(&sa, 0.5);
-            let mb = percentile_sorted(&sb, 0.5);
+            let ma = median_in_place(&mut sa);
+            let mb = median_in_place(&mut sb);
             ratios.push(safe_ratio(ma, mb));
         }
     }
 
-    ratios.sort_by(|x, y| x.total_cmp(y));
-    let lo = percentile_sorted(&ratios, 0.025);
-    let hi = percentile_sorted(&ratios, 0.975);
+    let (lo, hi) = percentile_pair_in_place(&mut ratios, 0.025, 0.975);
     if lo.is_finite() && hi.is_finite() {
         if lo <= hi {
             (lo, hi)
@@ -371,8 +455,7 @@ pub fn compare_samples(
         if pair_ratios.is_empty() {
             1.0
         } else {
-            pair_ratios.sort_by(|x, y| x.total_cmp(y));
-            percentile_sorted(&pair_ratios, 0.5)
+            median_in_place(&mut pair_ratios)
         }
     } else {
         speedup_median
@@ -508,5 +591,127 @@ mod tests {
         assert_eq!(zeros.paired_ratio_median, 1.0);
         assert_eq!((zeros.ci95_low, zeros.ci95_high), (1.0, 1.0));
         assert_eq!(zeros.mann_whitney_p, 1.0);
+    }
+
+    #[test]
+    fn in_place_selection_matches_full_sort_bit_for_bit() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_f64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed % 10_000) as f64) / 13.0
+        };
+
+        for len in [0usize, 1, 2, 3, 4, 5, 6, 7, 15, 16, 31, 64, 127, 2000] {
+            let mut data: Vec<f64> = (0..len).map(|_| next_f64()).collect();
+            if len >= 4 {
+                data[0] = data[1];
+                data[len - 1] = -0.0;
+            }
+            let mut sorted = data.clone();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+
+            let mut buf_med = data.clone();
+            let fast_med = median_in_place(&mut buf_med);
+            let ref_med = percentile_sorted(&sorted, 0.5);
+            assert_eq!(
+                fast_med.to_bits(),
+                ref_med.to_bits(),
+                "median_in_place mismatch for len={len}"
+            );
+
+            let mut buf_pair = data.clone();
+            let (fast_lo, fast_hi) = percentile_pair_in_place(&mut buf_pair, 0.025, 0.975);
+            let ref_lo = percentile_sorted(&sorted, 0.025);
+            let ref_hi = percentile_sorted(&sorted, 0.975);
+            assert_eq!(
+                fast_lo.to_bits(),
+                ref_lo.to_bits(),
+                "percentile_pair lo mismatch for len={len}"
+            );
+            assert_eq!(
+                fast_hi.to_bits(),
+                ref_hi.to_bits(),
+                "percentile_pair hi mismatch for len={len}"
+            );
+        }
+
+        // Verify bootstrap_speedup_ci matches naive full-sort reference bit-for-bit (paired & unpaired).
+        let ref_bootstrap = |baseline: &[f64], candidate: &[f64], resamples: usize| -> (f64, f64) {
+            let mut rng = Xorshift64::new(0x0a5e_ed20_2611_2601);
+            let mut ratios = Vec::with_capacity(resamples);
+            if baseline.len() == candidate.len() {
+                let base_ratios: Vec<f64> = baseline
+                    .iter()
+                    .zip(candidate.iter())
+                    .filter_map(|(&a, &b)| {
+                        if a.is_finite() && b.is_finite() {
+                            Some(safe_ratio(a, b))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let n = base_ratios.len();
+                let mut scratch = Vec::with_capacity(n);
+                for _ in 0..resamples {
+                    scratch.clear();
+                    for _ in 0..n {
+                        scratch.push(base_ratios[rng.next_usize(n)]);
+                    }
+                    scratch.sort_by(|x, y| x.total_cmp(y));
+                    ratios.push(percentile_sorted(&scratch, 0.5));
+                }
+            } else {
+                let clean_a: Vec<f64> = baseline
+                    .iter()
+                    .copied()
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .collect();
+                let clean_b: Vec<f64> = candidate
+                    .iter()
+                    .copied()
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .collect();
+                let mut sa = Vec::with_capacity(clean_a.len());
+                let mut sb = Vec::with_capacity(clean_b.len());
+                for _ in 0..resamples {
+                    sa.clear();
+                    sb.clear();
+                    for _ in 0..clean_a.len() {
+                        sa.push(clean_a[rng.next_usize(clean_a.len())]);
+                    }
+                    for _ in 0..clean_b.len() {
+                        sb.push(clean_b[rng.next_usize(clean_b.len())]);
+                    }
+                    sa.sort_by(|x, y| x.total_cmp(y));
+                    sb.sort_by(|x, y| x.total_cmp(y));
+                    ratios.push(safe_ratio(
+                        percentile_sorted(&sa, 0.5),
+                        percentile_sorted(&sb, 0.5),
+                    ));
+                }
+            }
+            ratios.sort_by(|x, y| x.total_cmp(y));
+            (
+                percentile_sorted(&ratios, 0.025),
+                percentile_sorted(&ratios, 0.975),
+            )
+        };
+
+        let p_a = [12.3, 11.9, 12.8, 12.1, 13.0, 11.7, 12.4, 12.5, 11.8];
+        let p_b = [6.1, 5.9, 6.4, 6.0, 6.2, 5.8, 6.3, 6.05, 5.95];
+        let fast_p = bootstrap_speedup_ci(&p_a, &p_b, 2000);
+        let ref_p = ref_bootstrap(&p_a, &p_b, 2000);
+        assert_eq!(fast_p.0.to_bits(), ref_p.0.to_bits());
+        assert_eq!(fast_p.1.to_bits(), ref_p.1.to_bits());
+
+        let u_a = [10.1, 10.4, 9.8, 11.2, 10.0, 10.3];
+        let u_b = [4.9, 5.1, 5.0, 4.8, 5.2];
+        let fast_u = bootstrap_speedup_ci(&u_a, &u_b, 2000);
+        let ref_u = ref_bootstrap(&u_a, &u_b, 2000);
+        assert_eq!(fast_u.0.to_bits(), ref_u.0.to_bits());
+        assert_eq!(fast_u.1.to_bits(), ref_u.1.to_bits());
     }
 }
