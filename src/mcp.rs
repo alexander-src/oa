@@ -4,12 +4,14 @@ use serde_json::{json, Value};
 
 use crate::benchgen::{generate_benchmark, BenchGenParams};
 use crate::discover::discover_repo;
+use crate::doctor::run_doctor;
 use crate::guard::EquivalencePolicy;
 use crate::session::{
-    checkpoint_session, compare_commands, compare_git_revs, evaluate_session, export_diff,
-    get_ledger, init_session, profile_session, render_markdown_report, render_svg_report,
-    session_status, verify_session, CheckpointAction, CheckpointParams, CompareGitParams,
-    CompareParams, EvaluateParams, InitParams, MetricTarget, ProfileParams, VerifyParams,
+    checkpoint_session, clean_session, compare_commands, compare_git_revs, evaluate_session,
+    export_diff, get_ledger, init_session, profile_session, render_markdown_report,
+    render_svg_report, session_status, verify_session, CheckpointAction, CheckpointParams,
+    CompareGitParams, CompareParams, EvaluateParams, InitParams, MetricTarget, ProfileParams,
+    VerifyParams,
 };
 use crate::svg::SvgTheme;
 
@@ -350,6 +352,27 @@ fn tool_schemas() -> Value {
                     "force": { "type": "boolean", "description": "Generate a fresh harness even if an existing benchmark was discovered." },
                     "skip_verify": { "type": "boolean", "description": "Skip 3-run determinism verification." }
                 }
+            }
+        },
+        {
+            "name": "oa_doctor",
+            "description": "Inspect local host hardware, profilers (Python, Node, Go, Cargo, perf, pahole, sample), peak RSS support, and coding agent MCP/SKILL.md configs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "oa_clean",
+            "description": "Remove .oa/ shadow worktrees and session state (and optionally refs/oa/* git references) without modifying working tree edits. Requires confirm=true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Repository path (defaults to current working directory)." },
+                    "delete_refs": { "type": "boolean", "description": "Also delete refs/oa/* git references (default false)." },
+                    "confirm": { "type": "boolean", "description": "Must be set to true to confirm removing .oa/ session state." }
+                },
+                "required": ["confirm"]
             }
         }
     ])
@@ -694,6 +717,39 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                     .unwrap_or(false),
             };
             let res = generate_benchmark(params)?;
+            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+        }
+        "oa_doctor" => {
+            let res = run_doctor();
+            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+        }
+        "oa_clean" => {
+            let confirm = match args.get("confirm") {
+                Some(Value::Bool(b)) => *b,
+                Some(other) => {
+                    return Err(format!(
+                        "invalid argument 'confirm': expected boolean true, got {other}"
+                    ));
+                }
+                None => false,
+            };
+            if !confirm {
+                return Err(
+                    "oa_clean requires confirm=true to remove .oa/ shadow worktrees and session state"
+                        .to_string(),
+                );
+            }
+            let delete_refs = match args.get("delete_refs") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(other) => {
+                    return Err(format!(
+                        "invalid argument 'delete_refs': expected boolean, got {other}"
+                    ));
+                }
+            };
+            let path = str_arg(args, "path");
+            let res = clean_session(path.as_deref(), delete_refs)?;
             serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
         }
         other => Err(format!("unknown tool '{other}'")),
@@ -1050,7 +1106,21 @@ mod tests {
                 json!({ "format": "pdf" }),
                 "invalid format 'pdf'",
             ),
-            (13, "oa_nonexistent", json!({}), "unknown tool"),
+            (13, "oa_clean", json!({}), "confirm=true"),
+            (14, "oa_clean", json!({ "confirm": false }), "confirm=true"),
+            (
+                15,
+                "oa_clean",
+                json!({ "confirm": "yes" }),
+                "invalid argument 'confirm'",
+            ),
+            (
+                16,
+                "oa_clean",
+                json!({ "confirm": true, "delete_refs": "yes" }),
+                "invalid argument 'delete_refs'",
+            ),
+            (17, "oa_nonexistent", json!({}), "unknown tool"),
         ];
 
         let mut input = String::new();
