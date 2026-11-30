@@ -1286,12 +1286,13 @@ fn cli_profile_diff_folded_and_json_all_formats_and_doctor_env_audit() {
         "def fast_b():\n    return sum(i * i for i in range(40000))\nprint(fast_b())\n",
     )
     .unwrap();
-    let prof_a = run_oa(&[
-        "profile",
-        "--json",
-        "--cmd",
-        &format!("{py} {}", script_a.display()),
-    ]);
+    let script_a_str = script_a.to_string_lossy();
+    let cmd_a = if script_a_str.contains(' ') {
+        format!("{py} \"{script_a_str}\"")
+    } else {
+        format!("{py} {script_a_str}")
+    };
+    let prof_a = run_oa(&["profile", "--json", "--cmd", &cmd_a]);
     assert!(
         prof_a.status.success(),
         "oa profile A failed: {}",
@@ -1301,7 +1302,7 @@ fn cli_profile_diff_folded_and_json_all_formats_and_doctor_env_audit() {
         "profile",
         "--json",
         "--cmd",
-        &format!("{py} {}", script_b.display()),
+        &format!("{py} \"{}\"", script_b.display()),
     ]);
     assert!(
         prof_b.status.success(),

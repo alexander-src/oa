@@ -126,7 +126,7 @@ fn read_source_snippet(root: &Path, file: &str, line: usize, radius: usize) -> O
     Some(out)
 }
 
-fn contains_unquoted_shell_operator(cmd: &str) -> bool {
+fn contains_unquoted_shell_operator_for(cmd: &str, windows_paths: bool) -> bool {
     let mut in_single = false;
     let mut in_double = false;
     let mut chars = cmd.chars().peekable();
@@ -141,8 +141,19 @@ fn contains_unquoted_shell_operator(cmd: &str) -> bool {
         if in_double {
             if c == '"' {
                 in_double = false;
-            } else if c == '\\' && matches!(chars.peek(), Some('"' | '\\' | '$' | '`')) {
-                let _ = chars.next();
+            } else if c == '\\' {
+                if windows_paths {
+                    let mut bs = 1usize;
+                    while chars.peek() == Some(&'\\') {
+                        let _ = chars.next();
+                        bs += 1;
+                    }
+                    if chars.peek() == Some(&'"') && bs % 2 == 1 {
+                        let _ = chars.next();
+                    }
+                } else if matches!(chars.peek(), Some('"' | '\\' | '$' | '`')) {
+                    let _ = chars.next();
+                }
             }
             continue;
         }
@@ -150,7 +161,10 @@ fn contains_unquoted_shell_operator(cmd: &str) -> bool {
             '\'' => in_single = true,
             '"' => in_double = true,
             '\\' => {
-                let _ = chars.next();
+                if !windows_paths || matches!(chars.peek(), Some('|' | ';' | '&' | '>' | '<' | '`'))
+                {
+                    let _ = chars.next();
+                }
             }
             '|' | ';' | '&' | '>' | '<' | '`' => return true,
             '$' if chars.peek() == Some(&'(') => return true,
@@ -160,7 +174,11 @@ fn contains_unquoted_shell_operator(cmd: &str) -> bool {
     false
 }
 
-fn split_shell_words(cmd: &str) -> Option<Vec<String>> {
+fn contains_unquoted_shell_operator(cmd: &str) -> bool {
+    contains_unquoted_shell_operator_for(cmd, cfg!(windows))
+}
+
+fn split_shell_words_for(cmd: &str, windows_paths: bool) -> Option<Vec<String>> {
     let mut words = Vec::new();
     let mut cur = String::new();
     let mut in_token = false;
@@ -181,7 +199,25 @@ fn split_shell_words(cmd: &str) -> Option<Vec<String>> {
             if c == '"' {
                 in_double = false;
             } else if c == '\\' {
-                if let Some(&next) = chars.peek() {
+                if windows_paths {
+                    let mut bs = 1usize;
+                    while chars.peek() == Some(&'\\') {
+                        let _ = chars.next();
+                        bs += 1;
+                    }
+                    if chars.peek() == Some(&'"') {
+                        for _ in 0..(bs / 2) {
+                            cur.push('\\');
+                        }
+                        if bs % 2 == 1 {
+                            cur.push(chars.next().unwrap());
+                        }
+                    } else {
+                        for _ in 0..bs {
+                            cur.push('\\');
+                        }
+                    }
+                } else if let Some(&next) = chars.peek() {
                     if matches!(next, '"' | '\\' | '$' | '`') {
                         cur.push(chars.next().unwrap());
                     } else {
@@ -206,7 +242,9 @@ fn split_shell_words(cmd: &str) -> Option<Vec<String>> {
             }
             '\\' => {
                 in_token = true;
-                if let Some(next) = chars.next() {
+                if windows_paths {
+                    cur.push('\\');
+                } else if let Some(next) = chars.next() {
                     cur.push(next);
                 }
             }
@@ -231,6 +269,10 @@ fn split_shell_words(cmd: &str) -> Option<Vec<String>> {
         words.push(cur);
     }
     Some(words)
+}
+
+fn split_shell_words(cmd: &str) -> Option<Vec<String>> {
+    split_shell_words_for(cmd, cfg!(windows))
 }
 
 fn detect_python_invocation(cmd: &str) -> Option<(String, Vec<String>)> {
@@ -2873,6 +2915,68 @@ mod tests {
 
         assert!(split_shell_words("python3 app.py | grep foo").is_none());
         assert!(split_shell_words("python3 app.py; echo hi").is_none());
+    }
+
+    #[test]
+    fn split_shell_words_preserves_windows_backslash_paths_and_quotes() {
+        // Unquoted Windows paths preserve every backslash separator.
+        let win_unquoted = split_shell_words_for(
+            r"python C:\Users\RUNNER~1\AppData\Local\Temp\oa_cli_e2e_1\bench_a.py --iters 10",
+            true,
+        )
+        .expect("unquoted windows path");
+        assert_eq!(
+            win_unquoted,
+            vec![
+                "python",
+                r"C:\Users\RUNNER~1\AppData\Local\Temp\oa_cli_e2e_1\bench_a.py",
+                "--iters",
+                "10",
+            ]
+        );
+
+        // Quoted Windows paths with spaces and UNC paths preserve backslashes.
+        let win_quoted = split_shell_words_for(
+            r#"C:\Python311\python.exe "C:\Program Files\My App\bench.py" "\\server\share\data.bin""#,
+            true,
+        )
+        .expect("quoted windows and UNC paths");
+        assert_eq!(
+            win_quoted,
+            vec![
+                r"C:\Python311\python.exe",
+                r"C:\Program Files\My App\bench.py",
+                r"\\server\share\data.bin",
+            ]
+        );
+
+        // Trailing backslash before a space does not swallow the following argument.
+        let win_trailing =
+            split_shell_words_for(r"python C:\work\dir\ arg2", true).expect("trailing backslash");
+        assert_eq!(win_trailing, vec!["python", r"C:\work\dir\", "arg2"]);
+
+        // Win32 double-quote backslash escaping rules for shell operator detection.
+        assert!(contains_unquoted_shell_operator_for(
+            r#"node "a\\"|cat"#,
+            true
+        ));
+        assert!(!contains_unquoted_shell_operator_for(
+            r#"node "a\"|b.js""#,
+            true
+        ));
+        assert!(!contains_unquoted_shell_operator_for(
+            r"python C:\Users\RUNNER~1\AppData\Local\Temp\bench_a.py",
+            true
+        ));
+        assert!(contains_unquoted_shell_operator_for(
+            r"python C:\Users\RUNNER~1\bench_a.py | head",
+            true
+        ));
+
+        // POSIX mode still supports backslash-escaped spaces outside quotes.
+        let posix_escaped =
+            split_shell_words_for(r"python3 my\ dir/bench.py", false).expect("posix escaped space");
+        assert_eq!(posix_escaped, vec!["python3", "my dir/bench.py"]);
     }
 
     #[test]
