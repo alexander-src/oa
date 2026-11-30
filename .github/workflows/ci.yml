@@ -32,11 +32,13 @@ jobs:
         with:
           python-version: "3.12"
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
+      - name: Doc tests
+        run: cargo test --locked --doc
       - name: Release build
-        run: cargo build --release
+        run: cargo build --locked --release
       - name: Smoke test CLI
         run: |
           ./target/release/oa --version

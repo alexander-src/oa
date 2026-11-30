@@ -1385,27 +1385,99 @@ pub fn get_ledger(path: Option<&str>) -> Result<LedgerResponse, String> {
     })
 }
 
-pub fn render_markdown_report(path: Option<&str>) -> Result<String, String> {
-    let root = resolve_root(path)?;
-    let config: SessionConfig = read_json(&oa_path(&root, "config.json"))?;
-    let baseline: BaselineRecord = read_json(&oa_path(&root, "baseline.json"))?;
-    let ledger = get_ledger(path)?;
+fn collapse_md_newlines(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = false;
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if ch == '\n' {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = ch == ' ';
+        }
+    }
+    out.trim_end().to_string()
+}
 
+fn escape_md_table_cell(s: &str) -> String {
+    let single_line = collapse_md_newlines(s);
+    let mut out = String::with_capacity(single_line.len());
+    for ch in single_line.chars() {
+        match ch {
+            '|' => out.push_str("\\|"),
+            '`' => out.push_str("\\`"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn format_md_code_span(s: &str, in_table: bool) -> String {
+    let mut text = collapse_md_newlines(s);
+    if in_table {
+        text = text.replace('|', "\\|");
+    }
+    let mut max_run = 0usize;
+    let mut cur_run = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            cur_run += 1;
+            max_run = max_run.max(cur_run);
+        } else {
+            cur_run = 0;
+        }
+    }
+    let fence = "`".repeat(max_run + 1);
+    let needs_pad = !text.is_empty()
+        && (text.starts_with('`')
+            || text.ends_with('`')
+            || (max_run > 0 && (text.starts_with(' ') || text.ends_with(' '))));
+    if needs_pad {
+        format!("{fence} {text} {fence}")
+    } else {
+        format!("{fence}{text}{fence}")
+    }
+}
+
+fn render_markdown_report_from_parts(
+    repo_name: &str,
+    config: &SessionConfig,
+    baseline: &BaselineRecord,
+    ledger: &LedgerResponse,
+) -> String {
     let mut md = String::new();
     md.push_str("# oa Optimization Report\n\n");
     md.push_str(&format!(
-        "- Repository: `{}`\n",
-        root.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("workspace")
+        "- Repository: {}\n",
+        format_md_code_span(repo_name, false)
     ));
     md.push_str(&format!(
-        "- Host: `{} {}` ({}, {} CPUs)\n",
-        config.host.os, config.host.arch, config.host.cpu_model, config.host.logical_cpus
+        "- Host: {} ({}, {} CPUs)\n",
+        format_md_code_span(&format!("{} {}", config.host.os, config.host.arch), false),
+        collapse_md_newlines(&config.host.cpu_model),
+        config.host.logical_cpus
     ));
-    md.push_str(&format!("- Benchmark command: `{}`\n", config.bench_cmd));
+    md.push_str(&format!(
+        "- Benchmark command: {}\n",
+        format_md_code_span(&config.bench_cmd, false)
+    ));
     if let Some(ref tc) = config.test_cmd {
-        md.push_str(&format!("- Test command: `{tc}`\n"));
+        md.push_str(&format!(
+            "- Test command: {}\n",
+            format_md_code_span(tc, false)
+        ));
     }
     md.push_str(&format!(
         "- Baseline commit: `{}` -> Best commit: `{}`\n",
@@ -1478,10 +1550,12 @@ pub fn render_markdown_report(path: Option<&str>) -> Result<String, String> {
         md.push_str("| ---: | --- | --- | --- | ---: | --- | ---: | ---: |\n");
         for e in &ledger.entries {
             let files = if e.changed_files.is_empty() {
-                "-".to_string()
+                "`-`".to_string()
             } else {
-                e.changed_files.join(", ")
+                format_md_code_span(&e.changed_files.join(", "), true)
             };
+            let hyp = escape_md_table_cell(&e.hypothesis);
+            let action = escape_md_table_cell(&e.action);
             let sp = e
                 .speedup_vs_prev
                 .map(|v| format!("{v:.2}x"))
@@ -1499,8 +1573,8 @@ pub fn render_markdown_report(path: Option<&str>) -> Result<String, String> {
                 .map(|v| format!("{v:.2}"))
                 .unwrap_or_else(|| "-".to_string());
             md.push_str(&format!(
-                "| {} | {} | {} | `{}` | {} | {} | {} | {} |\n",
-                e.id, e.action, e.hypothesis, files, sp, ci, pval, med
+                "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                e.id, action, hyp, files, sp, ci, pval, med
             ));
         }
         md.push('\n');
@@ -1509,14 +1583,29 @@ pub fn render_markdown_report(path: Option<&str>) -> Result<String, String> {
     if !ledger.dead_ends.is_empty() {
         md.push_str("## Dead Ends Ruled Out\n\n");
         for d in &ledger.dead_ends {
-            md.push_str(&format!("- {d}\n"));
+            md.push_str(&format!("- {}\n", escape_md_table_cell(d)));
         }
         md.push('\n');
     }
 
     md.push_str("## Reproduce\n\n");
     md.push_str("```bash\noa verify\noa evaluate --against baseline\n```\n");
-    Ok(md)
+    md
+}
+
+/// Renders a PR-ready Markdown optimization report with host specs, equivalence hash, and ledger.
+pub fn render_markdown_report(path: Option<&str>) -> Result<String, String> {
+    let root = resolve_root(path)?;
+    let config: SessionConfig = read_json(&oa_path(&root, "config.json"))?;
+    let baseline: BaselineRecord = read_json(&oa_path(&root, "baseline.json"))?;
+    let ledger = get_ledger(path)?;
+    let repo_name = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("workspace");
+    Ok(render_markdown_report_from_parts(
+        repo_name, &config, &baseline, &ledger,
+    ))
 }
 
 /// Renders a dark or light SVG chart of the current optimization session.
@@ -2284,15 +2373,19 @@ pub fn render_compare_markdown_with_footer(res: &CompareResult, include_footer: 
     };
     let (col_a, col_b, context_line) = if let Some(ref bcmd) = res.bench_cmd {
         (
-            res.cmd_a.as_str(),
-            res.cmd_b.as_str(),
-            format!("Command: `{bcmd}`\n\n"),
+            escape_md_table_cell(&res.cmd_a),
+            escape_md_table_cell(&res.cmd_b),
+            format!("Command: {}\n\n", format_md_code_span(bcmd, false)),
         )
     } else {
         (
-            "Cmd A",
-            "Cmd B",
-            format!("Cmd A: `{}`\nCmd B: `{}`\n\n", res.cmd_a, res.cmd_b),
+            "Cmd A".to_string(),
+            "Cmd B".to_string(),
+            format!(
+                "Cmd A: {}\nCmd B: {}\n\n",
+                format_md_code_span(&res.cmd_a, false),
+                format_md_code_span(&res.cmd_b, false)
+            ),
         )
     };
     let mut out = format!(
@@ -2337,8 +2430,8 @@ pub fn render_compare_markdown_with_footer(res: &CompareResult, include_footer: 
             );
             for s in hd.sites.iter().take(8) {
                 out.push_str(&format!(
-                    "| `{}` | {:.1} | {:.1} | {:+.1} KiB ({:+.1}%) |\n",
-                    s.site.replace('|', "\\|"),
+                    "| {} | {:.1} | {:.1} | {:+.1} KiB ({:+.1}%) |\n",
+                    format_md_code_span(&s.site, true),
                     s.before_kb,
                     s.after_kb,
                     s.delta_kb,
@@ -2524,5 +2617,136 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn markdown_reports_escape_pipes_newlines_and_backticks() {
+        let stats = stats::compare_samples(&[20.0, 20.5, 19.5], &[10.0, 10.2, 9.8], 1.03, 0.05);
+        let cmp = CompareResult {
+            cmd_a: "cat a | grep `foo`\nnext".to_string(),
+            cmd_b: "rg `foo` | wc -l".to_string(),
+            bench_cmd: Some("echo `a` | tr a b\n# heading".to_string()),
+            metric: MetricTarget::Wall,
+            verdict: stats::BenchVerdict::Faster,
+            reason: None,
+            stats,
+            secondary_stats: None,
+            peak_rss_a_kb: None,
+            peak_rss_b_kb: None,
+            heap_diff: Some(heaptrack::HeapDiff {
+                before_peak_live_kb: 100.0,
+                after_peak_live_kb: 40.0,
+                peak_live_delta_pct: -60.0,
+                before_total_alloc_kb: 200.0,
+                after_total_alloc_kb: 80.0,
+                total_alloc_delta_pct: -60.0,
+                sites: vec![heaptrack::HeapSiteDelta {
+                    site: "fn_a | `inner`\nline2".to_string(),
+                    before_kb: 100.0,
+                    after_kb: 40.0,
+                    delta_kb: -60.0,
+                    delta_pct: -60.0,
+                }],
+            }),
+            stdout_sha256_a: "0123456789abcdef0123456789abcdef".to_string(),
+            stdout_sha256_b: "0123456789abcdef0123456789abcdef".to_string(),
+            outputs_identical: true,
+            pair_samples: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let cmp_md = render_compare_markdown_with_footer(&cmp, false);
+        assert!(cmp_md.contains("Command: ``echo `a` | tr a b # heading``"));
+        assert!(cmp_md.contains(
+            "| Metric | cat a \\| grep \\`foo\\` next | rg \\`foo\\` \\| wc -l | Result |"
+        ));
+        assert!(cmp_md.contains("| ``fn_a \\| `inner` line2`` |"));
+        assert!(!cmp_md.contains("\n# heading"));
+        assert_eq!(format_md_code_span("`wrapped`", false), "`` `wrapped` ``");
+
+        let config = SessionConfig {
+            version: "0.10.0".to_string(),
+            created_at_unix: 0,
+            host: runner::HostInfo {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                cpu_model: "CPU\nModel".to_string(),
+                logical_cpus: 4,
+            },
+            bench_cmd: "echo `hi` | wc\n-c".to_string(),
+            test_cmd: Some("pytest `args`".to_string()),
+            build_cmd: None,
+            profile_cmd: "echo hi".to_string(),
+            metric: MetricTarget::Wall,
+            max_rss_regression: None,
+            max_wall_regression: None,
+            output_files: Vec::new(),
+            equivalence: EquivalencePolicy::Exact,
+            min_speedup: 1.03,
+            alpha: 0.01,
+            warmup: 1,
+            pairs: 3,
+            pin_core: None,
+            initial_head: "111111111111".to_string(),
+            baseline_commit: "111111111111".to_string(),
+            best_commit: "222222222222".to_string(),
+            best_median_ms: 10.0,
+            best_peak_rss_kb: None,
+            best_cumulative_gain: Some(2.0),
+            pre_session_ref: None,
+        };
+        let baseline = BaselineRecord {
+            commit: "111111111111".to_string(),
+            output_snapshot: OutputSnapshot {
+                exit_code: 0,
+                stdout_sha256: "0123456789abcdef0123456789abcdef".to_string(),
+                stdout_bytes: 3,
+                stdout_preview: "ok".to_string(),
+                output_file_hashes: std::collections::BTreeMap::new(),
+            },
+            timing: stats::summarize(&[20.0, 20.0, 20.0]),
+            peak_rss_kb: None,
+            test_passed: Some(true),
+        };
+        let ledger = LedgerResponse {
+            repo_root: "/tmp/repo".to_string(),
+            baseline_commit: "111111111111".to_string(),
+            best_commit: "222222222222".to_string(),
+            baseline_median_ms: 20.0,
+            best_median_ms: 10.0,
+            cumulative_speedup: 2.0,
+            total_experiments: 1,
+            kept_count: 1,
+            reverted_count: 0,
+            pareto_frontier_ids: vec![1],
+            dead_ends: vec!["tried `pool` | broke\n## Injected".to_string()],
+            entries: vec![LedgerEntry {
+                id: 1,
+                timestamp_unix: 0,
+                action: "KEPT".to_string(),
+                hypothesis: "replace `Vec::clone` | avoid alloc\n# Injected Heading".to_string(),
+                dead_end: None,
+                commit: Some("222222222222".to_string()),
+                changed_files: vec!["src/a|b`c.rs".to_string()],
+                verdict: "KEEP_RECOMMENDED".to_string(),
+                speedup_vs_prev: Some(2.0),
+                speedup_vs_baseline: Some(2.0),
+                ci95_low: Some(1.9),
+                ci95_high: Some(2.1),
+                mann_whitney_p: Some(0.001),
+                candidate_median_ms: Some(10.0),
+                candidate_peak_rss_kb: None,
+                stdout_sha256: None,
+            }],
+        };
+
+        let report = render_markdown_report_from_parts("my`repo", &config, &baseline, &ledger);
+        assert!(report.contains("- Repository: ``my`repo``"));
+        assert!(report.contains("- Benchmark command: ``echo `hi` | wc -c``"));
+        assert!(report.contains(
+            "| 1 | KEPT | replace \\`Vec::clone\\` \\| avoid alloc # Injected Heading | ``src/a\\|b`c.rs`` |"
+        ));
+        assert!(report.contains("- tried \\`pool\\` \\| broke ## Injected\n"));
+        assert!(!report.contains("\n# Injected Heading"));
+        assert!(!report.contains("\n## Injected"));
     }
 }
