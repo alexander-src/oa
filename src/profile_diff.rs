@@ -405,12 +405,17 @@ impl FoldedAccumulator {
     }
 
     #[inline]
-    fn add_sample(&mut self, frame: &str, self_delta: f64, inc_delta: f64) {
-        if let Some(entry) = self.map.get_mut(frame) {
+    fn add_sample_map(
+        map: &mut FxHashMap<String, (f64, f64)>,
+        frame: &str,
+        self_delta: f64,
+        inc_delta: f64,
+    ) {
+        if let Some(entry) = map.get_mut(frame) {
             entry.0 += self_delta;
             entry.1 += inc_delta;
         } else {
-            self.map.insert(frame.to_string(), (self_delta, inc_delta));
+            map.insert(frame.to_string(), (self_delta, inc_delta));
         }
     }
 
@@ -505,18 +510,12 @@ impl FoldedAccumulator {
         // Deduplicate frames within a single stack so recursive stacks never exceed 100% inclusive.
         if frame_count <= 24 {
             let mut leaf_seen = false;
-            for i in 0..frame_count - 1 {
-                let (s, e) = self.frames[i];
+            for (i, &(s, e)) in self.frames[..frame_count - 1].iter().enumerate() {
                 let frame_len = e - s;
                 let frame = &stack_part[s..e];
-                let mut duplicate = false;
-                for j in 0..i {
-                    let (ps, pe) = self.frames[j];
-                    if pe - ps == frame_len && &stack_part[ps..pe] == frame {
-                        duplicate = true;
-                        break;
-                    }
-                }
+                let duplicate = self.frames[..i]
+                    .iter()
+                    .any(|&(ps, pe)| pe - ps == frame_len && &stack_part[ps..pe] == frame);
                 if !duplicate {
                     let self_delta = if frame_len == leaf_len && frame == leaf {
                         leaf_seen = true;
@@ -524,17 +523,16 @@ impl FoldedAccumulator {
                     } else {
                         0.0
                     };
-                    self.add_sample(frame, self_delta, count);
+                    Self::add_sample_map(&mut self.map, frame, self_delta, count);
                 }
             }
             if !leaf_seen {
-                self.add_sample(leaf, count, count);
+                Self::add_sample_map(&mut self.map, leaf, count, count);
             }
         } else {
             let mut seen: FxHashSet<&str> =
                 HashSet::with_capacity_and_hasher(frame_count, FxBuildHasher);
-            for i in 0..frame_count {
-                let (s, e) = self.frames[i];
+            for &(s, e) in &self.frames {
                 let frame = &stack_part[s..e];
                 if seen.insert(frame) {
                     let self_delta = if frame.len() == leaf_len && frame == leaf {
@@ -542,7 +540,7 @@ impl FoldedAccumulator {
                     } else {
                         0.0
                     };
-                    self.add_sample(frame, self_delta, count);
+                    Self::add_sample_map(&mut self.map, frame, self_delta, count);
                 }
             }
         }
