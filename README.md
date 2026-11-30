@@ -12,7 +12,7 @@
 
 Ask a coding agent to "make this faster" and it usually does one of four things: edits a test assertion, keeps a change inside run-to-run noise, breaks an edge case, or buys 10% less wall time at the cost of +40% RAM.
 
-`oa` is a single Rust binary (`1.6 MB`, `#![forbid(unsafe_code)]`, 2 direct dependencies) that runs as a local CLI, a stdio MCP server, and a reusable GitHub Action. It locks tests and benchmark scripts with SHA-256 hashes (Cheat Guard), verifies exact stdout/file output equivalence, profiles Python (scripts, `-m`, and inline `-c`), Node.js, Go, Linux `perf` (with ELF `file:line` snippets and live `LD_PRELOAD` peak-heap attribution via `--heap-track`), and macOS `sample`, runs balanced interleaved A/B pairs against a detached git shadow worktree of your baseline, gates wall time and peak RSS jointly (`--metric pareto`), and exports PR-ready Markdown tables, SVG charts, and git patches.
+`oa` is a single Rust binary (`1.6 MB`, `#![forbid(unsafe_code)]`, 2 direct dependencies) that runs as a local CLI, a stdio MCP server, and a reusable GitHub Action. It locks tests and benchmark scripts with SHA-256 hashes (Cheat Guard), verifies exact stdout/file output equivalence, profiles Python (scripts, `-m`, and inline `-c`), Node.js, Go, Linux `perf` (with ELF `file:line` snippets and live `LD_PRELOAD` peak-heap attribution via `--heap-track`), and macOS `sample`, runs balanced interleaved A/B pairs and cyclic round-robin matrices against detached git shadow worktrees, bisects git performance regressions in `O(log N)` steps (`oa bisect`), gates wall time and peak RSS jointly (`--metric pareto`), and exports Markdown tables, dark/light SVG charts, offline HTML reports, RFC 4180 CSV, SARIF 2.1.0, and git patches.
 
 ## Quick start
 
@@ -81,9 +81,12 @@ oa checkpoint --revert --hypothesis "switch lexer to finditer" --dead-end "0.96x
 # End-to-end verification gate (exits non-zero on tamper, test failure, or noise)
 oa verify --pairs 20
 
-# Export a PR-ready Markdown table, SVG chart, and clean git patch
+# Export Markdown, SVG, offline HTML, RFC 4180 CSV, SARIF 2.1.0, and a clean git patch
 oa report --out REPORT.md
 oa report --format svg --theme dark --out bench.svg
+oa report --format html --theme light --out report.html
+oa report --format csv --out ledger.csv
+oa report --format sarif --out oa.sarif
 oa diff --out optimization.patch
 
 # Remove .oa/ worktrees and refs once your patch is committed (preserves working tree edits)
@@ -98,14 +101,21 @@ oa clean --refs
   </picture>
 </p>
 
-Need a quick interleaved A/B comparison or hotspot profile without initializing a session? Run `oa compare` on any two commands or git revisions (pass `--markdown` for a paste-ready PR table, `--svg` for a chart, `--csv` for raw interleaved pair samples, or `--env KEY=VAL` for cross-platform environment variables), or run `oa profile --cmd` directly:
+Need a quick interleaved comparison, git regression bisect, or hotspot profile without initializing a session? Run `oa compare` on 2+ commands or git revisions (`--git` / `--git-refs`), bisect a commit range with `oa bisect`, or run `oa profile --cmd` directly:
 
 ```bash
 # Compare your working tree (or a branch) against main in detached worktrees
-oa compare --git main --bench "cargo run --release" --build "cargo build --release" --pairs 15 --check-output --markdown --svg compare.svg --csv pairs.csv
+oa compare --git main --bench "cargo run --release" --build "cargo build --release" --pairs 15 --check-output --markdown --svg compare.svg --html compare.html --csv pairs.csv --sarif gate.sarif
+
+# Compare 3+ commands or git revisions in a cyclic round-robin matrix (cancels host drift)
+oa compare "python3 v1.py" "python3 v2.py" "python3 v3.py" --pairs 12 --check-output --markdown --html matrix.html
+oa compare --git-refs v1.0,v1.1,HEAD --bench "cargo run --release" --build "cargo build --release" --html git-matrix.html
 
 # Compare two binaries with live Linux peak-live heap diff and a diverging SVG chart
 oa compare "./bin_old input.dat" "./bin_new input.dat" --pairs 15 --check-output --heap-track --diff-svg heap-diff.svg --markdown
+
+# Statistically bisect a git commit range in O(log N) steps (never touches your working tree)
+oa bisect --good v1.0 --bad HEAD --bench "python3 bench.py" --threshold 5 --markdown bisect.md --html bisect.html
 
 # One-shot profile with source snippets and live Linux peak-heap attribution (no oa init required)
 oa profile "python3 bench.py" --top 10
@@ -237,7 +247,8 @@ Running `oa report --format svg --theme dark` on a multi-step session (such as `
 | Peak RSS (`--metric rss` / `pareto`) on Linux, macOS, Windows | Yes | No | Partial | No |
 | Native Linux peak-live heap attribution (`--heap-track`) | Yes | No | No | No |
 | Stdio MCP server + `SKILL.md` for coding agents | Yes (14 tools) | No | No | No |
-| PR-ready Markdown, dual-axis dark/light SVG, and git patch export | Yes | Markdown only | HTML / JSON | No |
+| Statistical git regression bisection (`oa bisect`) | Yes (`O(log N)`) | No | No | No |
+| Markdown, SVG, offline HTML, CSV, SARIF 2.1.0, and git patch export | Yes | Markdown / CSV | HTML / JSON | No |
 
 ### Supported profiler backends
 
@@ -251,10 +262,10 @@ Running `oa report --format svg --theme dark` on a multi-step session (such as `
 
 ## GitHub Action
 
-Drop `uses: alexander-src/oa@v0.11.0` into any workflow to gate pull requests against their base branch on statistically verified speedups, peak RSS, and output SHA-256 equivalence (posts results to `$GITHUB_STEP_SUMMARY` and fails on regression or output mismatch):
+Drop `uses: alexander-src/oa@v0.12.0` into any workflow to gate pull requests against their base branch on statistically verified speedups, peak RSS, and output SHA-256 equivalence (posts results to `$GITHUB_STEP_SUMMARY` and fails on regression or output mismatch):
 
 ```yaml
-- uses: alexander-src/oa@v0.11.0
+- uses: alexander-src/oa@v0.12.0
   with:
     mode: git-compare
     base-ref: ${{ github.event.pull_request.base.sha }}
@@ -285,13 +296,13 @@ Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`), `mode:
 | `oa_verify` | `oa verify` | Fresh end-to-end verification of `HEAD` vs `refs/oa/baseline` with CI exit code and badge |
 | `oa_status` | `oa status` | Live session metric, cumulative gain, Cheat Guard lock health, dirty files, diff stat |
 | `oa_ledger` | `oa ledger` | Inspect experiment history, Pareto frontier IDs, and ruled-out dead ends |
-| `oa_report` | `oa report` | Export a PR-ready Markdown report, raw JSON ledger, or dark/light SVG chart (`--format svg`) |
+| `oa_report` | `oa report` | Export Markdown, JSON, dark/light SVG, offline HTML, RFC 4180 CSV, or SARIF 2.1.0 (`--format md\|json\|svg\|html\|csv\|sarif`) |
 | `oa_diff` | `oa diff` | Export the clean unified patch and diff stat between `refs/oa/baseline` and `refs/oa/best` |
-| `oa_compare` | `oa compare` | Standalone interleaved A/B comparison of two commands or `--git <rev>[..<rev2>]` (`--metric wall\|rss\|pareto`, `--max-rss-regression`, `--markdown`, `--svg`, `--csv`, `--env`, `--check-output`) |
+| `oa_compare` | `oa compare` | Standalone interleaved A/B or 3+ round-robin matrix across commands, `--git <rev>[..<rev2>]`, or `--git-refs <r1,r2,...>` (`--markdown`, `--svg`, `--html`, `--csv`, `--sarif`, `--env`, `--check-output`) |
 | `oa_doctor` | `oa doctor` | Inspect local hardware, profilers (`python`, `node`, `go`, `cargo`, `perf`, `pahole`, `sample`), RSS support, and agent MCP/skill configs |
 | `oa_clean` | `oa clean [--refs]` | Remove `.oa/` shadow worktrees and session state (requires `confirm: true` via MCP, preserves working tree edits) |
 
-Autonomous loop and utility commands (CLI, supporting both `--flag value` and `--flag=value`): `oa run` (autonomous `discover -> benchgen -> profile -> agent -> evaluate -> keep/revert` loop with `--agent claude|codex|gemini|opencode|cmd`, `--metric pareto`, and `--heap-track`), `oa completions <bash|zsh|fish>` (generate shell completions), `oa demo` (self-contained walkthrough), `oa doctor` (local profiler & agent check), `oa setup` (auto-configure MCP + `SKILL.md`), and `oa clean [--refs]`.
+Additional CLI commands (all supporting both `--flag value` and `--flag=value`): `oa bisect` (statistical `O(log N)` git regression bisection with `--good`, `--bad`, `--bench`, `--threshold`, `--max-rss-regression`, `--markdown`, `--html`), `oa run` (autonomous `discover -> benchgen -> profile -> agent -> evaluate -> keep/revert` loop with `--agent claude|codex|gemini|opencode|cmd`, `--metric pareto`, and `--heap-track`), `oa completions <bash|zsh|fish>` (shell completions), `oa man [-o <FILE>]` (Unix `man(1)` roff manual page), `oa demo` (self-contained walkthrough), `oa doctor` (local profiler & agent check), `oa setup` (auto-configure MCP + `SKILL.md`), and `oa clean [--refs]`.
 
 ## FAQ
 

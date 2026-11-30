@@ -90,7 +90,7 @@ inputs:
     required: false
     default: "true"
   version:
-    description: "oa release version to download ('latest' or a tag like 'v0.11.0')."
+    description: "oa release version to download ('latest' or a tag like 'v0.12.0')."
     required: false
     default: "latest"
 
