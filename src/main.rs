@@ -18,6 +18,9 @@ use oa::html::{
     render_bisect_html, render_compare_html, render_matrix_html, render_profile_diff_html,
     render_suite_html, render_trend_html,
 };
+use oa::junit::{
+    render_compare_junit, render_matrix_junit, render_suite_junit, render_trend_junit,
+};
 use oa::manpage::generate_manpage;
 use oa::mcp;
 use oa::profile_diff::{
@@ -29,7 +32,7 @@ use oa::session::{
     compare_git_revs_with_snapshot, compare_matrix, evaluate_session, export_diff, get_ledger,
     init_session, parse_env_pair, profile_session, render_compare_csv,
     render_compare_markdown_with_footer, render_compare_sarif, render_csv_report,
-    render_html_report, render_markdown_report, render_matrix_csv,
+    render_html_report, render_junit_report, render_markdown_report, render_matrix_csv,
     render_matrix_markdown_with_footer, render_matrix_sarif, render_sarif_report,
     render_svg_report, session_status, verify_session, CheckpointAction, CheckpointParams,
     CompareGitMatrixParams, CompareGitParams, CompareMatrixParams, CompareParams, EvalVerdict,
@@ -68,7 +71,7 @@ COMMANDS:
   verify      Fresh end-to-end verification of HEAD vs baseline (CI / PR gate, non-zero exit on fail)
   status      Inspect live session health, Cheat Guard locks, cumulative gain, and diff stat
   ledger      Inspect the experiment ledger, Pareto frontier, and dead ends
-  report      Generate a PR-ready Markdown, JSON, HTML, CSV, SARIF 2.1.0, or dark/light SVG report
+  report      Generate a PR-ready Markdown, JSON, HTML, CSV, SARIF 2.1.0, JUnit XML, or SVG report
   diff        Export the clean unified patch between refs/oa/baseline and refs/oa/best
   clean       Remove .oa/ shadow worktrees and session state (preserves working tree edits)
   compare     Standalone interleaved A/B, snapshot, or multi-candidate matrix comparison
@@ -106,7 +109,7 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
             "USAGE:\n  oa ledger [--path <DIR>] [--json]"
         ),
         "report" => println!(
-            "USAGE:\n  oa report [--format md|markdown|json|svg|html|csv|sarif] [--theme dark|light] [--out <FILE>] [--path <DIR>]"
+            "USAGE:\n  oa report [--format md|markdown|json|svg|html|csv|sarif|junit] [--junit <FILE>] [--theme dark|light] [--out <FILE>] [--path <DIR>]"
         ),
         "diff" => println!(
             "USAGE:\n  oa diff [--format patch|json|stat] [--out <FILE>] [--stat] [--path <DIR>] [--json]\n\nExports the unified git diff between refs/oa/baseline and refs/oa/best."
@@ -130,13 +133,13 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
             "USAGE:\n  oa status [--path <DIR>] [--json]"
         ),
         "compare" => println!(
-            "USAGE:\n  oa compare <CMD_A> <CMD_B> [CMD_C ...] [OPTIONS]\n  oa compare --git <REV_A>[..<REV_B>] --bench <CMD> [OPTIONS]\n  oa compare --git-refs <R1,R2,R3,...> --bench <CMD> [OPTIONS]\n  oa compare --save-snapshot <FILE> [OPTIONS] -- <CMD>\n  oa compare --baseline-snapshot <FILE> [OPTIONS] -- <CMD>\n\nOPTIONS:\n  --git <REV[..REV2]>          Compare git revision vs working tree (or REV1..REV2 in detached worktrees)\n  --git-refs <R1,R2,...>       Compare 2+ comma-separated git revisions in a balanced round-robin matrix\n  --save-snapshot <FILE>       Save baseline (or single-command) benchmark distribution as portable JSON\n  --baseline-snapshot <FILE>   Compare candidate command against a saved baseline JSON snapshot\n  --label <TEXT>               Label recorded in saved snapshot or candidate output\n  --bench <CMD>                Benchmark command to run in each revision or snapshot mode\n  --build <CMD>                Optional build command run once per worktree before timing\n  --copy <PATH>                Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>              Set environment variable for build and benchmark runs (repeatable)\n  --metric <wall|rss|pareto>   Metric to compare: wall (ms, default), rss (peak KiB), or pareto\n  --max-rss-regression <R>     Reject if peak RSS exceeds R x reference\n  --max-wall-regression <R>    Reject if wall time exceeds R x reference\n  --pairs <N>                  Interleaved A/B pairs, snapshot runs, or matrix rounds (default 10)\n  --warmup <N>                 Warmup runs/pairs/rounds (default 2)\n  --min-speedup <RATIO>        Minimum 95% CI lower bound (default 1.03)\n  --alpha <P>                  Mann-Whitney U alpha (default 0.01)\n  --pin-core <ID>              Pin runs to Linux CPU core via taskset\n  --check-output               Fail if stdout SHA-256 differs from baseline or stored snapshot hash\n  --heap-track                 Linux: capture native peak-live heap diff across A and B\n  --fail-on-regression         Exit non-zero (code 2) if verdict is Slower\n  --markdown                   Emit a paste-ready GitHub Markdown comparison table\n  --no-footer                  Omit the one-line attribution footer from --markdown output\n  --svg <FILE>                 Write a dark/light SVG comparison chart to FILE\n  --diff-svg <FILE>            Write a diverging peak-live heap diff SVG to FILE (requires --heap-track)\n  --html <FILE>                Write a self-contained dark/light HTML report to FILE\n  --theme <dark|light>         Color theme for --svg / --diff-svg / --html (default dark)\n  --csv <FILE>                 Write raw samples as CSV to FILE\n  --sarif <FILE>               Write SARIF 2.1.0 regression/equivalence report to FILE\n  --path <DIR>                 Working directory or git repository path\n  --json                       Emit raw JSON output"
+            "USAGE:\n  oa compare <CMD_A> <CMD_B> [CMD_C ...] [OPTIONS]\n  oa compare --matrix <CMD_1> <CMD_2> [CMD_3 ...] [OPTIONS]\n  oa compare --git <REV_A>[..<REV_B>] --bench <CMD> [OPTIONS]\n  oa compare --git-refs <R1,R2,R3,...> --bench <CMD> [OPTIONS]\n  oa compare --save-snapshot <FILE> [OPTIONS] -- <CMD>\n  oa compare --baseline-snapshot <FILE> [OPTIONS] -- <CMD>\n\nOPTIONS:\n  --matrix                     Force balanced multi-candidate round-robin matrix mode (auto-enabled for 3+ commands or --git-refs)\n  --git <REV[..REV2]>          Compare git revision vs working tree (or REV1..REV2 in detached worktrees)\n  --git-refs <R1,R2,...>       Compare 2+ comma-separated git revisions in a balanced round-robin matrix\n  --save-snapshot <FILE>       Save baseline (or single-command) benchmark distribution as portable JSON\n  --baseline-snapshot <FILE>   Compare candidate command against a saved baseline JSON snapshot\n  --label <TEXT>               Label recorded in saved snapshot or candidate output\n  --bench <CMD>                Benchmark command to run in each revision or snapshot mode\n  --build <CMD>                Optional build command run once per worktree before timing\n  --copy <PATH>                Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>              Set environment variable for build and benchmark runs (repeatable)\n  --metric <wall|rss|pareto>   Metric to compare: wall (ms, default), rss (peak KiB), or pareto\n  --max-rss-regression <R>     Reject if peak RSS exceeds R x reference\n  --max-wall-regression <R>    Reject if wall time exceeds R x reference\n  --pairs <N>                  Interleaved A/B pairs, snapshot runs, or matrix rounds (default 10)\n  --warmup <N>                 Warmup runs/pairs/rounds (default 2)\n  --min-speedup <RATIO>        Minimum 95% CI lower bound (default 1.03)\n  --alpha <P>                  Mann-Whitney U alpha (default 0.01)\n  --pin-core <ID>              Pin runs to Linux CPU core via taskset\n  --check-output               Fail if stdout SHA-256 differs from baseline or stored snapshot hash\n  --heap-track                 Linux: capture native peak-live heap diff across A and B\n  --fail-on-regression         Exit non-zero (code 2) if verdict is Slower\n  --format <FMT>               Primary output format: text (default), json, md, sarif, or junit\n  -o, --out <FILE>             Write primary formatted output to FILE instead of stdout\n  --markdown                   Emit a paste-ready GitHub Markdown comparison table\n  --no-footer                  Omit the one-line attribution footer from --markdown output\n  --svg <FILE>                 Write a dark/light SVG comparison chart to FILE\n  --diff-svg <FILE>            Write a diverging peak-live heap diff SVG to FILE (requires --heap-track)\n  --html <FILE>                Write a self-contained dark/light HTML report to FILE\n  --theme <dark|light>         Color theme for --svg / --diff-svg / --html (default dark)\n  --csv <FILE>                 Write raw samples as CSV to FILE\n  --sarif <FILE>               Write SARIF 2.1.0 regression/equivalence report to FILE\n  --junit <FILE>               Write JUnit XML regression/equivalence report to FILE\n  --path <DIR>                 Working directory or git repository path\n  --json                       Emit raw JSON output"
         ),
         "suite" => println!(
-            "USAGE:\n  oa suite [CONFIG] [OPTIONS]\n  oa suite --init [PATH] [--force]\n\nRuns a declarative multi-benchmark suite defined in CONFIG (defaults to oa.toml).\nExits 0 when all gates pass or 2 when any benchmark fails regression, budget, or output-equivalence checks.\n\nOPTIONS:\n  --init                                    Write a documented starter oa.toml (refuses to overwrite without --force)\n  --force                                   Overwrite an existing config file when used with --init\n  --config <FILE>                           Path to oa.toml suite config (alternative to positional CONFIG)\n  --filter <NAME_OR_GLOB>                   Run only benchmarks matching name or glob (repeatable)\n  --tag <TAG>                               Run only benchmarks with TAG (repeatable)\n  --dry-run                                 Validate oa.toml and print execution plan without running commands\n  --fail-fast                               Stop after the first failing benchmark\n  --save-snapshots <DIR>                    Save each candidate snapshot to <DIR>/<name>.json for oa trend\n  --format <text|json|md|html|sarif>        Output format (default text; md/markdown accepted)\n  --html <FILE>                             Also write a self-contained dark/light HTML dashboard to FILE\n  --sarif <FILE>                            Also write a SARIF 2.1.0 report to FILE\n  --theme <dark|light>                      Color theme for HTML output (default dark)\n  -o, --out <FILE>                          Write suite report to FILE instead of stdout\n  --json                                    Shorthand for --format json"
+            "USAGE:\n  oa suite [CONFIG] [OPTIONS]\n  oa suite --init [PATH] [--force]\n\nRuns a declarative multi-benchmark suite defined in CONFIG (defaults to oa.toml).\nExits 0 when all gates pass or 2 when any benchmark fails regression, budget, or output-equivalence checks.\n\nOPTIONS:\n  --init                                    Write a documented starter oa.toml (refuses to overwrite without --force)\n  --force                                   Overwrite an existing config file when used with --init\n  --config <FILE>                           Path to oa.toml suite config (alternative to positional CONFIG)\n  --filter <NAME_OR_GLOB>                   Run only benchmarks matching name or glob (repeatable)\n  --tag <TAG>                               Run only benchmarks with TAG (repeatable)\n  --dry-run                                 Validate oa.toml and print execution plan without running commands\n  --fail-fast                               Stop after the first failing benchmark\n  --save-snapshots <DIR>                    Save each candidate snapshot to <DIR>/<name>.json for oa trend\n  --format <text|json|md|html|sarif|junit>  Output format (default text; md/markdown accepted)\n  --html <FILE>                             Also write a self-contained dark/light HTML dashboard to FILE\n  --sarif <FILE>                            Also write a SARIF 2.1.0 report to FILE\n  --junit <FILE>                            Also write a JUnit XML report to FILE\n  --theme <dark|light>                      Color theme for HTML output (default dark)\n  -o, --out <FILE>                          Write suite report to FILE instead of stdout\n  --json                                    Shorthand for --format json"
         ),
         "trend" => println!(
-            "USAGE:\n  oa trend <SNAPSHOT_OR_DIR...> [OPTIONS]\n\nOPTIONS:\n  --sort <time|name|none>              Snapshot ordering: time (default), name, or none (CLI order)\n  --metric <wall|rss|pareto>           Metric tracked for regressions: wall (default), rss, or pareto\n  --threshold <PCT>                    Regression threshold in percent (default 5.0)\n  --alpha <P>                          Mann-Whitney U two-sided alpha threshold (default 0.05)\n  --fail-on-regression                 Exit non-zero (code 2) if any snapshot regresses past threshold\n  --format <text|json|md|csv|html>     Output format (default text; md/markdown accepted)\n  --theme <dark|light>                 Color theme for --format html (default dark)\n  -o, --out <FILE>                     Write trend report to FILE instead of stdout\n  --json                               Shorthand for --format json"
+            "USAGE:\n  oa trend <SNAPSHOT_OR_DIR...> [OPTIONS]\n\nOPTIONS:\n  --sort <time|name|none>                 Snapshot ordering: time (default), name, or none (CLI order)\n  --metric <wall|rss|pareto>              Metric tracked for regressions: wall (default), rss, or pareto\n  --threshold <PCT>                       Regression threshold in percent (default 5.0)\n  --alpha <P>                             Mann-Whitney U two-sided alpha threshold (default 0.05)\n  --fail-on-regression                    Exit non-zero (code 2) if any snapshot regresses past threshold\n  --format <text|json|md|csv|html|junit>  Output format (default text; md/markdown accepted)\n  --junit <FILE>                          Also write a JUnit XML report to FILE\n  --theme <dark|light>                    Color theme for --format html (default dark)\n  -o, --out <FILE>                        Write trend report to FILE instead of stdout\n  --json                                  Shorthand for --format json"
         ),
         "bisect" => println!(
             "USAGE:\n  oa bisect --good <REF> --bad <REF> --bench <CMD> [OPTIONS]\n\nOPTIONS:\n  --good <REF>               Known-good ancestor git revision (required)\n  --bad <REF>                Known-bad descendant git revision (required)\n  --bench <CMD>              Benchmark command executed per candidate commit (required)\n  --build <CMD>              Optional build command executed once per checked-out commit\n  --runs <N>                 Interleaved good-vs-commit runs per step (default 7, min 4)\n  --warmup <N>               Interleaved warmup pairs per step (default 1)\n  --threshold <PCT>          Wall-time regression threshold in percent (default 5.0)\n  --alpha <P>                Mann-Whitney U two-sided alpha threshold (default 0.05)\n  --max-rss-regression <PCT> Flag peak RSS regressions exceeding PCT percent\n  --check-output             Flag stdout SHA-256 divergence from --good as a regression\n  --pin-core <ID>            Pin runs to Linux CPU core via taskset\n  --copy <PATH>              Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>            Set environment variable for build and benchmark runs (repeatable)\n  --markdown <FILE>          Write a Markdown bisection report to FILE\n  --html <FILE>              Write a self-contained dark/light HTML bisection report to FILE\n  --theme <dark|light>       Color theme for --html (default dark)\n  --path <DIR>               Git repository directory\n  --json                     Emit raw JSON output"
@@ -203,6 +206,44 @@ fn reject_bool_value(flag: &str, inline: Option<&str>) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompareFormat {
+    Text,
+    Json,
+    Markdown,
+    Sarif,
+    Junit,
+}
+
+impl CompareFormat {
+    fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "text" | "table" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            "md" | "markdown" => Ok(Self::Markdown),
+            "sarif" => Ok(Self::Sarif),
+            "junit" => Ok(Self::Junit),
+            other => Err(format!(
+                "invalid --format '{other}' for compare: expected text, json, md, markdown, sarif, or junit"
+            )),
+        }
+    }
+}
+
+fn write_output_file(file: &str, body: &str, label: &str) -> Result<(), String> {
+    if let Some(parent) = std::path::Path::new(file).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create directory '{}' for {label}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    fs::write(file, body).map_err(|e| format!("failed to write {label} to '{file}': {e}"))
 }
 
 fn shell_join_tokens(tokens: &[String]) -> String {
@@ -1058,7 +1099,11 @@ fn run_cli() -> Result<ExitCode, String> {
                         format = "sarif".to_string();
                         out_path = Some(take_val(rest, &mut i, inline, "--sarif")?);
                     }
-                    "--out" => out_path = Some(take_val(rest, &mut i, inline, "--out")?),
+                    "--junit" => {
+                        format = "junit".to_string();
+                        out_path = Some(take_val(rest, &mut i, inline, "--junit")?);
+                    }
+                    "-o" | "--out" => out_path = Some(take_val(rest, &mut i, inline, flag)?),
                     "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
                     _ => return Err(format!("unknown option '{}' for report", rest[i])),
                 }
@@ -1090,17 +1135,17 @@ fn run_cli() -> Result<ExitCode, String> {
                 "html" => render_html_report(path.as_deref(), theme)?,
                 "csv" => render_csv_report(path.as_deref())?,
                 "sarif" => render_sarif_report(path.as_deref())?,
+                "junit" => render_junit_report(path.as_deref())?,
                 "md" | "markdown" => render_markdown_report(path.as_deref())?,
                 _ => {
                     return Err(format!(
-                        "invalid --format '{format}' for report: expected md, markdown, json, svg, html, csv, or sarif"
+                        "invalid --format '{format}' for report: expected md, markdown, json, svg, html, csv, sarif, or junit"
                     ));
                 }
             };
 
             if let Some(file) = out_path {
-                fs::write(&file, &content)
-                    .map_err(|e| format!("failed to write report to '{file}': {e}"))?;
+                write_output_file(&file, &content, "report")?;
                 println!("Wrote report to {file}");
             } else {
                 print!("{content}");
@@ -1444,16 +1489,18 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut check_output = false;
             let mut heap_track = false;
             let mut fail_on_regression = false;
-            let mut as_markdown = false;
+            let mut force_matrix = false;
+            let mut format = CompareFormat::Text;
             let mut no_footer = false;
+            let mut out_path = None;
             let mut svg_path = None;
             let mut diff_svg_path = None;
             let mut html_path = None;
             let mut theme = SvgTheme::Dark;
             let mut csv_path = None;
             let mut sarif_path = None;
+            let mut junit_path = None;
             let mut path = None;
-            let mut as_json = false;
 
             let mut i = 0;
             while i < rest.len() {
@@ -1474,6 +1521,10 @@ fn run_cli() -> Result<ExitCode, String> {
                     }
                     "-b" | "--b" | "--cmd-b" => {
                         cmd_b_flag = Some(take_val(rest, &mut i, inline, "--cmd-b")?)
+                    }
+                    "--matrix" => {
+                        reject_bool_value(flag, inline)?;
+                        force_matrix = true;
                     }
                     "--git" => git_spec = Some(take_val(rest, &mut i, inline, "--git")?),
                     "--git-refs" => {
@@ -1558,7 +1609,14 @@ fn run_cli() -> Result<ExitCode, String> {
                     }
                     "--markdown" | "--md" => {
                         reject_bool_value(flag, inline)?;
-                        as_markdown = true;
+                        format = CompareFormat::Markdown;
+                    }
+                    "--format" => {
+                        let v = take_val(rest, &mut i, inline, "--format")?;
+                        format = CompareFormat::parse_str(&v)?;
+                    }
+                    "-o" | "--out" => {
+                        out_path = Some(take_val(rest, &mut i, inline, flag)?);
                     }
                     "--no-footer" => {
                         reject_bool_value(flag, inline)?;
@@ -1575,10 +1633,11 @@ fn run_cli() -> Result<ExitCode, String> {
                     }
                     "--csv" => csv_path = Some(take_val(rest, &mut i, inline, "--csv")?),
                     "--sarif" => sarif_path = Some(take_val(rest, &mut i, inline, "--sarif")?),
+                    "--junit" => junit_path = Some(take_val(rest, &mut i, inline, "--junit")?),
                     "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
                     "--json" => {
                         reject_bool_value(flag, inline)?;
-                        as_json = true;
+                        format = CompareFormat::Json;
                     }
                     other if other.starts_with('-') => {
                         return Err(format!("unknown option '{}' for compare", rest[i]));
@@ -1614,7 +1673,8 @@ fn run_cli() -> Result<ExitCode, String> {
             //   oa compare --save-snapshot main.json -- <CMD>
             //   oa compare --save-snapshot main.json "<CMD>"
             //   oa compare --save-snapshot main.json --bench "<CMD>"
-            let is_single_snapshot_capture = save_snapshot_path.is_some()
+            let is_single_snapshot_capture = !force_matrix
+                && save_snapshot_path.is_some()
                 && baseline_snapshot_path.is_none()
                 && git_spec.is_none()
                 && git_refs_spec.is_none()
@@ -1625,6 +1685,15 @@ fn run_cli() -> Result<ExitCode, String> {
                     || (saw_double_dash && !positional.is_empty()));
 
             if is_single_snapshot_capture {
+                if matches!(format, CompareFormat::Sarif | CompareFormat::Junit)
+                    || sarif_path.is_some()
+                    || junit_path.is_some()
+                {
+                    return Err(
+                        "--format sarif/junit and --sarif/--junit require a comparison, not single-command --save-snapshot capture"
+                            .to_string(),
+                    );
+                }
                 let target_file = save_snapshot_path.as_deref().unwrap_or_default();
                 let single_cmd = cmd_a_flag
                     .or(bench_cmd)
@@ -1645,12 +1714,12 @@ fn run_cli() -> Result<ExitCode, String> {
                     require_rss,
                 })?;
                 save_snapshot(std::path::Path::new(target_file), &snap)?;
-                if as_json {
+                if format == CompareFormat::Json {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?
                     );
-                } else if as_markdown {
+                } else if format == CompareFormat::Markdown {
                     let rss = snap
                         .peak_rss_median_kib
                         .map(|kb| format!("{kb} KiB"))
@@ -1688,7 +1757,8 @@ fn run_cli() -> Result<ExitCode, String> {
                 return Ok(ExitCode::SUCCESS);
             }
 
-            let is_matrix_mode = git_refs_spec.is_some()
+            let is_matrix_mode = force_matrix
+                || git_refs_spec.is_some()
                 || (git_spec.is_none()
                     && baseline_snapshot_path.is_none()
                     && cmd_a_flag.is_none()
@@ -1696,6 +1766,17 @@ fn run_cli() -> Result<ExitCode, String> {
                     && positional.len() >= 3);
 
             if is_matrix_mode {
+                if force_matrix
+                    && (git_spec.is_some()
+                        || baseline_snapshot_path.is_some()
+                        || cmd_a_flag.is_some()
+                        || cmd_b_flag.is_some())
+                {
+                    return Err(
+                        "--matrix cannot be combined with --git, --baseline-snapshot, --cmd-a, or --cmd-b"
+                            .to_string(),
+                    );
+                }
                 if save_snapshot_path.is_some() {
                     return Err(
                         "--save-snapshot is supported for single-command capture and 2-way comparisons, not matrix mode"
@@ -1750,6 +1831,12 @@ fn run_cli() -> Result<ExitCode, String> {
                         check_output,
                     })?
                 } else {
+                    if positional.len() < 2 {
+                        return Err(
+                            "compare --matrix requires at least 2 commands (or --git-refs <R1,R2,...> --bench <CMD>)"
+                                .to_string(),
+                        );
+                    }
                     compare_matrix(CompareMatrixParams {
                         path,
                         commands: positional,
@@ -1768,32 +1855,44 @@ fn run_cli() -> Result<ExitCode, String> {
 
                 if let Some(ref file) = svg_path {
                     let svg = render_matrix_svg(&res, theme);
-                    fs::write(file, &svg)
-                        .map_err(|e| format!("failed to write SVG chart to '{file}': {e}"))?;
+                    write_output_file(file, &svg, "SVG chart")?;
                 }
                 if let Some(ref file) = html_path {
                     let html = render_matrix_html(&res, theme);
-                    fs::write(file, &html)
-                        .map_err(|e| format!("failed to write HTML report to '{file}': {e}"))?;
+                    write_output_file(file, &html, "HTML report")?;
                 }
                 if let Some(ref file) = csv_path {
                     let csv = render_matrix_csv(&res);
-                    fs::write(file, &csv)
-                        .map_err(|e| format!("failed to write CSV samples to '{file}': {e}"))?;
+                    write_output_file(file, &csv, "CSV samples")?;
                 }
                 if let Some(ref file) = sarif_path {
                     let sarif = render_matrix_sarif(&res);
-                    fs::write(file, &sarif)
-                        .map_err(|e| format!("failed to write SARIF report to '{file}': {e}"))?;
+                    write_output_file(file, &sarif, "SARIF report")?;
+                }
+                if let Some(ref file) = junit_path {
+                    let junit = render_matrix_junit(&res);
+                    write_output_file(file, &junit, "JUnit XML report")?;
                 }
 
-                if as_json {
-                    println!(
-                        "{}",
+                let primary_rendered = match format {
+                    CompareFormat::Json => Some(format!(
+                        "{}\n",
                         serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
-                    );
-                } else if as_markdown {
-                    print!("{}", render_matrix_markdown_with_footer(&res, !no_footer));
+                    )),
+                    CompareFormat::Markdown => {
+                        Some(render_matrix_markdown_with_footer(&res, !no_footer))
+                    }
+                    CompareFormat::Sarif => Some(render_matrix_sarif(&res)),
+                    CompareFormat::Junit => Some(render_matrix_junit(&res)),
+                    CompareFormat::Text => None,
+                };
+                if let Some(body) = primary_rendered {
+                    if let Some(ref file) = out_path {
+                        write_output_file(file, &body, "compare report")?;
+                        println!("Wrote compare report to {file}");
+                    } else {
+                        print!("{body}");
+                    }
                 } else {
                     let unit = res.metric.unit();
                     println!(
@@ -1859,6 +1958,9 @@ fn run_cli() -> Result<ExitCode, String> {
                     }
                     if let Some(ref file) = sarif_path {
                         println!("SARIF   : {file}");
+                    }
+                    if let Some(ref file) = junit_path {
+                        println!("JUnit   : {file}");
                     }
                     for w in &res.warnings {
                         println!("Warning : {w}");
@@ -1995,39 +2097,50 @@ fn run_cli() -> Result<ExitCode, String> {
 
             if let Some(ref file) = svg_path {
                 let svg = render_compare_svg(&res, theme);
-                fs::write(file, &svg)
-                    .map_err(|e| format!("failed to write SVG chart to '{file}': {e}"))?;
+                write_output_file(file, &svg, "SVG chart")?;
             }
             if let Some(ref file) = diff_svg_path {
                 if let Some(ref hd) = res.heap_diff {
                     let svg = render_heap_diff_svg(&res, hd, theme);
-                    fs::write(file, &svg)
-                        .map_err(|e| format!("failed to write heap diff SVG to '{file}': {e}"))?;
+                    write_output_file(file, &svg, "heap diff SVG")?;
                 }
             }
             if let Some(ref file) = html_path {
                 let html = render_compare_html(&res, theme);
-                fs::write(file, &html)
-                    .map_err(|e| format!("failed to write HTML report to '{file}': {e}"))?;
+                write_output_file(file, &html, "HTML report")?;
             }
             if let Some(ref file) = csv_path {
                 let csv = render_compare_csv(&res);
-                fs::write(file, &csv)
-                    .map_err(|e| format!("failed to write CSV samples to '{file}': {e}"))?;
+                write_output_file(file, &csv, "CSV samples")?;
             }
             if let Some(ref file) = sarif_path {
                 let sarif = render_compare_sarif(&res);
-                fs::write(file, &sarif)
-                    .map_err(|e| format!("failed to write SARIF report to '{file}': {e}"))?;
+                write_output_file(file, &sarif, "SARIF report")?;
+            }
+            if let Some(ref file) = junit_path {
+                let junit = render_compare_junit(&res);
+                write_output_file(file, &junit, "JUnit XML report")?;
             }
 
-            if as_json {
-                println!(
-                    "{}",
+            let primary_rendered = match format {
+                CompareFormat::Json => Some(format!(
+                    "{}\n",
                     serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
-                );
-            } else if as_markdown {
-                print!("{}", render_compare_markdown_with_footer(&res, !no_footer));
+                )),
+                CompareFormat::Markdown => {
+                    Some(render_compare_markdown_with_footer(&res, !no_footer))
+                }
+                CompareFormat::Sarif => Some(render_compare_sarif(&res)),
+                CompareFormat::Junit => Some(render_compare_junit(&res)),
+                CompareFormat::Text => None,
+            };
+            if let Some(body) = primary_rendered {
+                if let Some(ref file) = out_path {
+                    write_output_file(file, &body, "compare report")?;
+                    println!("Wrote compare report to {file}");
+                } else {
+                    print!("{body}");
+                }
             } else {
                 let unit = match res.metric {
                     MetricTarget::Wall | MetricTarget::Pareto => "ms",
@@ -2115,6 +2228,9 @@ fn run_cli() -> Result<ExitCode, String> {
                 if let Some(ref file) = sarif_path {
                     println!("SARIF   : {file}");
                 }
+                if let Some(ref file) = junit_path {
+                    println!("JUnit   : {file}");
+                }
                 if let Some(ref file) = save_snapshot_path {
                     println!("Snapshot: {file}");
                 }
@@ -2140,6 +2256,7 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut format = TrendFormat::Text;
             let mut theme = SvgTheme::Dark;
             let mut out_path = None;
+            let mut junit_out_path = None;
             let mut fail_on_regression = false;
 
             let mut i = 0;
@@ -2179,6 +2296,9 @@ fn run_cli() -> Result<ExitCode, String> {
                         let v = take_val(rest, &mut i, inline, "--format")?;
                         format = TrendFormat::parse_str(&v)?;
                     }
+                    "--junit" => {
+                        junit_out_path = Some(take_val(rest, &mut i, inline, "--junit")?);
+                    }
                     "--theme" => {
                         let v = take_val(rest, &mut i, inline, "--theme")?;
                         theme = SvgTheme::parse_str(&v)?;
@@ -2208,6 +2328,10 @@ fn run_cli() -> Result<ExitCode, String> {
                 alpha,
             })?;
 
+            if let Some(ref file) = junit_out_path {
+                write_output_file(file, &render_trend_junit(&rep), "trend JUnit XML report")?;
+            }
+
             let rendered = match format {
                 TrendFormat::Text => render_trend_text(&rep),
                 TrendFormat::Json => format!(
@@ -2217,11 +2341,11 @@ fn run_cli() -> Result<ExitCode, String> {
                 TrendFormat::Markdown => render_trend_markdown(&rep),
                 TrendFormat::Csv => render_trend_csv(&rep),
                 TrendFormat::Html => render_trend_html(&rep, theme),
+                TrendFormat::Junit => render_trend_junit(&rep),
             };
 
             if let Some(ref file) = out_path {
-                fs::write(file, &rendered)
-                    .map_err(|e| format!("failed to write trend report to '{file}': {e}"))?;
+                write_output_file(file, &rendered, "trend report")?;
                 println!("Wrote trend report to {file}");
             } else {
                 print!("{rendered}");
@@ -2247,6 +2371,7 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut out_path: Option<String> = None;
             let mut html_out_path: Option<String> = None;
             let mut sarif_out_path: Option<String> = None;
+            let mut junit_out_path: Option<String> = None;
 
             let mut i = 0;
             let mut after_dd = false;
@@ -2312,6 +2437,9 @@ fn run_cli() -> Result<ExitCode, String> {
                     }
                     "--sarif" => {
                         sarif_out_path = Some(take_val(rest, &mut i, inline, "--sarif")?);
+                    }
+                    "--junit" => {
+                        junit_out_path = Some(take_val(rest, &mut i, inline, "--junit")?);
                     }
                     "--theme" => {
                         let v = take_val(rest, &mut i, inline, "--theme")?;
@@ -2391,6 +2519,9 @@ fn run_cli() -> Result<ExitCode, String> {
             if let Some(ref file) = sarif_out_path {
                 write_suite_file(file, &render_suite_sarif(&rep))?;
             }
+            if let Some(ref file) = junit_out_path {
+                write_suite_file(file, &render_suite_junit(&rep))?;
+            }
 
             let rendered = match format {
                 SuiteFormat::Text => render_suite_text(&rep),
@@ -2401,6 +2532,7 @@ fn run_cli() -> Result<ExitCode, String> {
                 SuiteFormat::Markdown => render_suite_markdown(&rep),
                 SuiteFormat::Html => render_suite_html(&rep, theme),
                 SuiteFormat::Sarif => render_suite_sarif(&rep),
+                SuiteFormat::Junit => render_suite_junit(&rep),
             };
 
             if let Some(ref file) = out_path {

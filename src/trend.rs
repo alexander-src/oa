@@ -111,6 +111,7 @@ pub enum TrendFormat {
     Markdown,
     Csv,
     Html,
+    Junit,
 }
 
 impl TrendFormat {
@@ -121,8 +122,9 @@ impl TrendFormat {
             "md" | "markdown" => Ok(Self::Markdown),
             "csv" => Ok(Self::Csv),
             "html" => Ok(Self::Html),
+            "junit" => Ok(Self::Junit),
             other => Err(format!(
-                "invalid --format '{other}' for trend: expected text, json, md, markdown, csv, or html"
+                "invalid --format '{other}' for trend: expected text, json, md, markdown, csv, html, or junit"
             )),
         }
     }

@@ -405,7 +405,7 @@ fn tool_schemas() -> Value {
         }),
         json!({
             "name": "oa_suite",
-            "description": "Run a declarative multi-benchmark suite from oa.toml with per-benchmark regression thresholds, absolute max_wall_ms / max_rss_kib budgets, stdout SHA-256 equivalence gates, optional snapshot export, and unified JSON/text/Markdown/HTML/SARIF output.",
+            "description": "Run a declarative multi-benchmark suite from oa.toml with per-benchmark regression thresholds, absolute max_wall_ms / max_rss_kib budgets, stdout SHA-256 equivalence gates, optional snapshot export, and unified JSON/text/Markdown/HTML/SARIF/JUnit XML output.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -415,7 +415,7 @@ fn tool_schemas() -> Value {
                     "dry_run": { "type": "boolean", "description": "Validate oa.toml and return execution plan without running benchmarks." },
                     "fail_fast": { "type": "boolean", "description": "Stop executing remaining benchmarks after the first failure." },
                     "save_snapshots": { "type": "string", "description": "Optional directory path to save candidate snapshots (<dir>/<name>.json) for oa trend." },
-                    "format": { "type": "string", "enum": ["json", "text", "md", "html", "sarif"], "description": "Output format (default json)." },
+                    "format": { "type": "string", "enum": ["json", "text", "md", "html", "sarif", "junit"], "description": "Output format (default json)." },
                     "theme": { "type": "string", "enum": ["dark", "light"], "description": "HTML color theme when format is 'html' (default dark)." }
                 }
             }
@@ -1131,6 +1131,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 SuiteFormat::Markdown => Ok(render_suite_markdown(&rep)),
                 SuiteFormat::Html => Ok(render_suite_html(&rep, theme)),
                 SuiteFormat::Sarif => Ok(render_suite_sarif(&rep)),
+                SuiteFormat::Junit => Ok(crate::junit::render_suite_junit(&rep)),
             }
         }
         "oa_verify" => {

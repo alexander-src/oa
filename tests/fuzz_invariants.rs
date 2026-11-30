@@ -1397,6 +1397,7 @@ fn fuzz_suite_toml_and_renders_over_1500_cases() {
                 warnings: vec![adv_a.clone()],
                 snapshot_path: None,
             }],
+            filtered_out_benches: vec![adv_b.clone()],
             env_warnings: vec![adv_a.clone()],
         };
 
@@ -1405,6 +1406,7 @@ fn fuzz_suite_toml_and_renders_over_1500_cases() {
         let svg = render_suite_svg(&rep, theme);
         let html = render_suite_html(&rep, theme);
         let sarif = render_suite_sarif(&rep);
+        let junit = oa::junit::render_suite_junit(&rep);
 
         assert!(txt.starts_with("oa suite"));
         assert!(md.starts_with("# oa Suite Report"));
@@ -1415,5 +1417,19 @@ fn fuzz_suite_toml_and_renders_over_1500_cases() {
         let sarif_json: serde_json::Value =
             serde_json::from_str(&sarif).expect("valid suite SARIF JSON");
         assert_eq!(sarif_json["version"], "2.1.0");
+        assert!(junit.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
+        assert!(junit.ends_with("</testsuites>\n"));
+        assert!(!junit.contains("<script>"));
+        assert!(
+            !junit.contains("time=\"NaN")
+                && !junit.contains("time=\"inf")
+                && !junit.contains("value=\"NaN\"")
+                && !junit.contains("value=\"inf\"")
+                && !junit.contains("value=\"-inf\"")
+        );
+        assert!(junit.chars().all(|c| matches!(
+            c as u32,
+            0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+        )));
     }
 }

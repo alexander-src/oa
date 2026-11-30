@@ -2415,6 +2415,24 @@ pub fn render_sarif_report(path: Option<&str>) -> Result<String, String> {
     ))
 }
 
+/// Renders active session findings and ledger experiments as JUnit XML (`oa report --format junit`).
+pub fn render_junit_report(path: Option<&str>) -> Result<String, String> {
+    let root = resolve_root(path)?;
+    let config: SessionConfig = read_json(&oa_path(&root, "config.json"))?;
+    let baseline: BaselineRecord = read_json(&oa_path(&root, "baseline.json"))?;
+    let locks: FileLocks = read_json(&oa_path(&root, "locks.json"))?;
+    let ledger = build_ledger_from_parts(&root, &config, &baseline, false, false)?;
+    let violations = guard::check_locks(&root, &locks);
+    let last_eval: Option<EvalRecord> = read_json(&oa_path(&root, "last_eval.json")).ok();
+    Ok(crate::junit::render_session_junit(
+        &config,
+        &baseline,
+        &ledger,
+        &violations,
+        last_eval.as_ref(),
+    ))
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VerifyParams {
     pub path: Option<String>,

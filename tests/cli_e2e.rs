@@ -1630,7 +1630,15 @@ fn cli_powershell_completions_suite_init_and_action_yml_invariants() {
                 "PowerShell completions missing subcommand {sub}"
             );
         }
-        for flag in ["--init", "--force", "--html", "--sarif", "--save-snapshots"] {
+        for flag in [
+            "--init",
+            "--force",
+            "--html",
+            "--sarif",
+            "--junit",
+            "--matrix",
+            "--save-snapshots",
+        ] {
             assert!(
                 script.contains(flag),
                 "PowerShell completions missing flag {flag}"
@@ -1686,9 +1694,10 @@ fn cli_powershell_completions_suite_init_and_action_yml_invariants() {
     assert_eq!(dry_json["passed"], true);
     assert_eq!(dry_json["selected_benches"], 2);
 
-    // Also test sidecar --html and --sarif alongside --json on --dry-run.
+    // Also test sidecar --html, --sarif, and --junit alongside --json on --dry-run.
     let side_html = tmp.path.join("sidecar.html");
     let side_sarif = tmp.path.join("sidecar.sarif");
+    let side_junit = tmp.path.join("sidecar.xml");
     let side_out = run_oa(&[
         "suite",
         &starter_str,
@@ -1696,10 +1705,12 @@ fn cli_powershell_completions_suite_init_and_action_yml_invariants() {
         "--json",
         &format!("--html={}", side_html.display()),
         &format!("--sarif={}", side_sarif.display()),
+        &format!("--junit={}", side_junit.display()),
     ]);
     assert!(
         side_out.status.success(),
-        "suite sidecar --html/--sarif failed: {}",
+        "suite sidecar --html/--sarif/--junit failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&side_out.stdout),
         String::from_utf8_lossy(&side_out.stderr)
     );
     assert!(fs::read_to_string(&side_html)
@@ -1708,9 +1719,12 @@ fn cli_powershell_completions_suite_init_and_action_yml_invariants() {
     let side_sarif_json: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&side_sarif).unwrap()).expect("valid SARIF");
     assert_eq!(side_sarif_json["version"], "2.1.0");
+    let side_junit_raw = fs::read_to_string(&side_junit).unwrap();
+    assert!(side_junit_raw.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+    assert!(side_junit_raw.contains("skipped=\"2\""));
 
     // 3. Static security & schema invariants on repo-root `action.yml`:
-    //    zero `${{` template interpolations inside any `run:` block, and all suite inputs present.
+    //    zero `${{` template interpolations inside any `run:` block, and all suite/junit inputs present.
     let action_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("action.yml");
     let action_raw = fs::read_to_string(&action_path).expect("read action.yml");
     for required in [
@@ -1719,11 +1733,13 @@ fn cli_powershell_completions_suite_init_and_action_yml_invariants() {
         "suite-tag:",
         "suite-fail-fast:",
         "save-snapshots-dir:",
+        "junit-path:",
         "OA_SUITE_CONFIG:",
         "OA_SUITE_FILTER:",
         "OA_SUITE_TAG:",
         "OA_SUITE_FAIL_FAST:",
         "OA_SAVE_SNAPSHOTS_DIR:",
+        "OA_JUNIT_PATH:",
         "SHA256SUMS.txt",
     ] {
         assert!(
@@ -1762,4 +1778,440 @@ fn cli_powershell_completions_suite_init_and_action_yml_invariants() {
         run_block_count >= 2,
         "expected at least 2 composite run blocks in action.yml, found {run_block_count}"
     );
+}
+
+#[test]
+fn cli_junit_xml_across_compare_matrix_suite_trend_report_and_escaping() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let py = python_bin();
+
+    // Parse XML strictly via Python's stdlib xml.etree.ElementTree (XML 1.0 conformance check).
+    let parse_junit_xml = |xml: &str| -> serde_json::Value {
+        let script = r#"
+import json, sys, xml.etree.ElementTree as ET
+raw = sys.stdin.read()
+root = ET.fromstring(raw)
+suites = []
+for s in root.findall("testsuite"):
+    cases = []
+    for tc in s.findall("testcase"):
+        fail = tc.find("failure")
+        skip = tc.find("skipped")
+        props = {}
+        pe = tc.find("properties")
+        if pe is not None:
+            for p in pe.findall("property"):
+                props[p.attrib["name"]] = p.attrib["value"]
+        cases.append({
+            "classname": tc.attrib.get("classname", ""),
+            "name": tc.attrib.get("name", ""),
+            "time": float(tc.attrib.get("time", "0")),
+            "failure_type": fail.attrib.get("type") if fail is not None else None,
+            "failure_message": fail.attrib.get("message") if fail is not None else None,
+            "skipped": skip is not None,
+            "props": props,
+        })
+    suites.append({
+        "name": s.attrib.get("name", ""),
+        "tests": int(s.attrib["tests"]),
+        "failures": int(s.attrib["failures"]),
+        "errors": int(s.attrib["errors"]),
+        "skipped": int(s.attrib["skipped"]),
+        "cases": cases,
+    })
+print(json.dumps({
+    "tag": root.tag,
+    "tests": int(root.attrib["tests"]),
+    "failures": int(root.attrib["failures"]),
+    "errors": int(root.attrib["errors"]),
+    "skipped": int(root.attrib["skipped"]),
+    "suites": suites,
+}))
+"#;
+        let mut child = Command::new(&py)
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn python xml parser");
+        child
+            .stdin
+            .take()
+            .expect("python stdin")
+            .write_all(xml.as_bytes())
+            .expect("write xml to python");
+        let out = child
+            .wait_with_output()
+            .expect("wait for python xml parser");
+        assert!(
+            out.status.success(),
+            "XML failed xml.etree.ElementTree validation:\nstderr={}\nxml=\n{xml}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("valid parsed XML summary JSON")
+    };
+
+    let tmp = TempDir::new("junit_cli");
+    tmp.write("fast.py", "print(42)\n");
+    tmp.write("slow.py", "import time\ntime.sleep(0.08)\nprint(42)\n");
+    tmp.write("diff.py", "print(99)\n");
+    let path_flag = format!("--path={}", tmp.path_str());
+    let fast_cmd = format!("{py} fast.py");
+    let slow_cmd = format!("{py} slow.py");
+    let diff_cmd = format!("{py} diff.py");
+
+    // 1. 2-way `oa compare --format=junit` (passing, generous statistical headroom)
+    let cmp_pass = run_oa(&[
+        "compare",
+        &fast_cmd,
+        &fast_cmd,
+        "--pairs=4",
+        "--warmup=1",
+        "--min-speedup=3.0",
+        "--alpha=0.01",
+        "--format=junit",
+        &path_flag,
+    ]);
+    assert!(
+        cmp_pass.status.success(),
+        "compare --format=junit failed (code {:?}):\nstdout={}\nstderr={}",
+        cmp_pass.status.code(),
+        String::from_utf8_lossy(&cmp_pass.stdout),
+        String::from_utf8_lossy(&cmp_pass.stderr)
+    );
+    let cmp_pass_xml = String::from_utf8_lossy(&cmp_pass.stdout);
+    let cmp_pass_doc = parse_junit_xml(&cmp_pass_xml);
+    assert_eq!(cmp_pass_doc["tag"], "testsuites");
+    assert_eq!(cmp_pass_doc["tests"], 1);
+    assert_eq!(cmp_pass_doc["failures"], 0);
+    let cmp_props = &cmp_pass_doc["suites"][0]["cases"][0]["props"];
+    for key in ["wall_speedup", "mann_whitney_p", "ci95_low", "ci95_high"] {
+        assert!(
+            cmp_props.get(key).is_some(),
+            "compare JUnit missing property '{key}': {cmp_props}"
+        );
+    }
+
+    // 2. 2-way `oa compare --junit <FILE> --fail-on-regression` -> exit 2 + OA001 failure
+    let reg_junit = tmp.path.join("reports").join("compare_reg.xml");
+    let cmp_reg = run_oa(&[
+        "compare",
+        &fast_cmd,
+        &slow_cmd,
+        "--pairs=5",
+        "--warmup=0",
+        "--alpha=0.05",
+        "--fail-on-regression",
+        &format!("--junit={}", reg_junit.display()),
+        "--json",
+        &path_flag,
+    ]);
+    assert_eq!(
+        cmp_reg.status.code(),
+        Some(2),
+        "compare regression must exit code 2;\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&cmp_reg.stdout),
+        String::from_utf8_lossy(&cmp_reg.stderr)
+    );
+    let cmp_reg_doc =
+        parse_junit_xml(&fs::read_to_string(&reg_junit).expect("read compare_reg.xml"));
+    assert_eq!(cmp_reg_doc["failures"], 1);
+    assert_eq!(
+        cmp_reg_doc["suites"][0]["cases"][0]["failure_type"],
+        "OA001"
+    );
+
+    // 3. 2-way `oa compare` equivalence mismatch -> OA003 failure
+    let cmp_mm = run_oa(&[
+        "compare",
+        &fast_cmd,
+        &diff_cmd,
+        "--pairs=3",
+        "--warmup=0",
+        "--format=junit",
+        &path_flag,
+    ]);
+    assert!(
+        cmp_mm.status.success(),
+        "compare mismatch --format=junit failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&cmp_mm.stdout),
+        String::from_utf8_lossy(&cmp_mm.stderr)
+    );
+    let cmp_mm_doc = parse_junit_xml(&String::from_utf8_lossy(&cmp_mm.stdout));
+    assert_eq!(cmp_mm_doc["failures"], 1);
+    assert_eq!(cmp_mm_doc["suites"][0]["cases"][0]["failure_type"], "OA003");
+
+    // 4. `oa compare --matrix ... --format=junit` (3 candidates: baseline, fast, slow)
+    let mat_out = run_oa(&[
+        "compare",
+        "--matrix",
+        &fast_cmd,
+        &fast_cmd,
+        &slow_cmd,
+        "--pairs=5",
+        "--warmup=0",
+        "--alpha=0.05",
+        "--format=junit",
+        &path_flag,
+    ]);
+    assert!(
+        mat_out.status.success(),
+        "compare --matrix --format=junit failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&mat_out.stdout),
+        String::from_utf8_lossy(&mat_out.stderr)
+    );
+    let mat_doc = parse_junit_xml(&String::from_utf8_lossy(&mat_out.stdout));
+    assert_eq!(mat_doc["tests"], 3);
+    let mat_cases = mat_doc["suites"][0]["cases"].as_array().unwrap();
+    assert!(
+        mat_cases
+            .iter()
+            .any(|c| c["name"] == slow_cmd && c["failure_type"] == "OA001"),
+        "expected slow candidate to fail with OA001 in matrix JUnit: {mat_cases:?}"
+    );
+
+    // 5. `oa suite` passing with --filter + --junit sidecar (filtered-out bench appears as <skipped>)
+    let pass_suite_toml = tmp.path.join("pass_suite.toml");
+    fs::write(
+        &pass_suite_toml,
+        format!(
+            "[defaults]\n\
+             runs = 4\n\
+             warmup = 1\n\
+             metric = \"wall\"\n\
+             threshold = 200.0\n\
+             alpha = 0.01\n\
+             check_output = true\n\
+             \n\
+             [[bench]]\n\
+             name = \"parse_fast\"\n\
+             baseline = '{py} fast.py'\n\
+             candidate = '{py} fast.py'\n\
+             max_wall_ms = 60000.0\n\
+             max_rss_kib = 524288\n\
+             \n\
+             [[bench]]\n\
+             name = \"render_excluded\"\n\
+             baseline = '{py} fast.py'\n\
+             candidate = '{py} fast.py'\n"
+        ),
+    )
+    .unwrap();
+    let suite_pass_junit = tmp.path.join("reports").join("suite_pass.xml");
+    let suite_pass = run_oa(&[
+        "suite",
+        &pass_suite_toml.to_string_lossy(),
+        "--filter=parse*",
+        "--json",
+        &format!("--junit={}", suite_pass_junit.display()),
+    ]);
+    assert!(
+        suite_pass.status.success(),
+        "passing suite --junit failed (code {:?}):\nstdout={}\nstderr={}",
+        suite_pass.status.code(),
+        String::from_utf8_lossy(&suite_pass.stdout),
+        String::from_utf8_lossy(&suite_pass.stderr)
+    );
+    let sp_doc =
+        parse_junit_xml(&fs::read_to_string(&suite_pass_junit).expect("read suite_pass.xml"));
+    assert_eq!(sp_doc["tests"], 2);
+    assert_eq!(sp_doc["failures"], 0);
+    assert_eq!(sp_doc["skipped"], 1);
+    let sp_cases = sp_doc["suites"][0]["cases"].as_array().unwrap();
+    assert!(sp_cases
+        .iter()
+        .any(|c| c["name"] == "render_excluded" && c["skipped"] == true));
+
+    // 6. `oa suite` failing with hostile XML chars (<&>"'\x07) + budget breach (OA005) + regression (OA001) + mismatch (OA003)
+    let fail_suite_toml = tmp.path.join("fail_suite.toml");
+    fs::write(
+        &fail_suite_toml,
+        format!(
+            "[defaults]\n\
+             runs = 5\n\
+             warmup = 0\n\
+             threshold = 5.0\n\
+             alpha = 0.05\n\
+             check_output = true\n\
+             \n\
+             [[bench]]\n\
+             name = \"hostile_<&>\\\"'\x07\"\n\
+             baseline = '{py} fast.py'\n\
+             candidate = '{py} fast.py'\n\
+             max_wall_ms = 0.001\n\
+             \n\
+             [[bench]]\n\
+             name = \"regressed_wall\"\n\
+             baseline = '{py} fast.py'\n\
+             candidate = '{py} slow.py'\n\
+             \n\
+             [[bench]]\n\
+             name = \"mismatch_out\"\n\
+             baseline = '{py} fast.py'\n\
+             candidate = '{py} diff.py'\n"
+        ),
+    )
+    .unwrap();
+    let suite_fail_junit = tmp.path.join("reports").join("suite_fail.xml");
+    let suite_fail = run_oa(&[
+        "suite",
+        &fail_suite_toml.to_string_lossy(),
+        "--format=junit",
+        "-o",
+        &suite_fail_junit.to_string_lossy(),
+    ]);
+    assert_eq!(
+        suite_fail.status.code(),
+        Some(2),
+        "failing suite --format=junit must exit 2;\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&suite_fail.stdout),
+        String::from_utf8_lossy(&suite_fail.stderr)
+    );
+    let sf_raw = fs::read_to_string(&suite_fail_junit).expect("read suite_fail.xml");
+    assert!(
+        !sf_raw.contains('\x07'),
+        "BEL control char must be stripped"
+    );
+    let sf_doc = parse_junit_xml(&sf_raw);
+    assert_eq!(sf_doc["tests"], 3);
+    assert_eq!(sf_doc["failures"], 3);
+    let sf_types: Vec<&str> = sf_doc["suites"][0]["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["failure_type"].as_str())
+        .collect();
+    assert!(
+        sf_types.contains(&"OA005"),
+        "expected OA005 in {sf_types:?}"
+    );
+    assert!(
+        sf_types.contains(&"OA001"),
+        "expected OA001 in {sf_types:?}"
+    );
+    assert!(
+        sf_types.contains(&"OA003"),
+        "expected OA003 in {sf_types:?}"
+    );
+
+    // 7. `oa trend --format=junit` + `--fail-on-regression` -> exit 2 + OA001 failure
+    let hist = tmp.path.join("trend_snaps");
+    fs::create_dir_all(&hist).unwrap();
+    let write_snap = |file: &str, label: &str, ts: u64, wall: Vec<f64>| {
+        let sum = oa::stats::summarize(&wall);
+        let snap = serde_json::json!({
+            "schema_version": 1,
+            "created_at": oa::trend::format_unix_iso8601(ts),
+            "created_at_unix": ts,
+            "label": label,
+            "command": "bench",
+            "git_sha": format!("0000{ts:08x}"),
+            "host": { "os": "linux", "arch": "x86_64", "cpu_model": "CI", "logical_cpus": 4 },
+            "wall_ms": wall,
+            "peak_rss_kib": [4096, 4096, 4096, 4096, 4096, 4096],
+            "wall_summary": sum,
+            "peak_rss_median_kib": 4096,
+            "stdout_sha256": "a".repeat(64)
+        });
+        fs::write(
+            hist.join(file),
+            serde_json::to_string_pretty(&snap).unwrap(),
+        )
+        .unwrap();
+    };
+    write_snap(
+        "01.json",
+        "v1",
+        1_700_000_000,
+        vec![10.0, 10.1, 9.9, 10.0, 10.2, 9.8],
+    );
+    write_snap(
+        "02.json",
+        "v2",
+        1_700_000_100,
+        vec![10.1, 10.0, 10.2, 9.9, 10.0, 10.1],
+    );
+    write_snap(
+        "03.json",
+        "v3",
+        1_700_000_200,
+        vec![16.0, 16.2, 15.8, 16.1, 15.9, 16.0],
+    );
+
+    let trend_out = run_oa(&[
+        "trend",
+        &hist.to_string_lossy(),
+        "--sort=time",
+        "--threshold=5",
+        "--fail-on-regression",
+        "--format=junit",
+    ]);
+    assert_eq!(
+        trend_out.status.code(),
+        Some(2),
+        "regressed trend --format=junit must exit 2;\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&trend_out.stdout),
+        String::from_utf8_lossy(&trend_out.stderr)
+    );
+    let trend_doc = parse_junit_xml(&String::from_utf8_lossy(&trend_out.stdout));
+    assert_eq!(trend_doc["tests"], 2);
+    assert_eq!(trend_doc["failures"], 1);
+    assert_eq!(trend_doc["suites"][0]["cases"][1]["failure_type"], "OA001");
+
+    // 8. `oa report --format=junit` (clean session + Cheat Guard tamper OA004)
+    let repo = TempDir::new("session_junit");
+    repo.init_git_repo();
+    repo.write("bench.py", "print('ok')\n");
+    repo.write("test_core.py", "assert 1 + 1 == 2\n");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "initial"]);
+
+    let repo_flag = format!("--path={}", repo.path_str());
+    let init_out = run_oa(&[
+        "init",
+        &format!("--bench={py} bench.py"),
+        "--pairs=3",
+        "--warmup=0",
+        &repo_flag,
+        "--json",
+    ]);
+    assert!(
+        init_out.status.success(),
+        "oa init failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&init_out.stdout),
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+
+    let clean_rep = run_oa(&["report", "--format=junit", &repo_flag]);
+    assert!(
+        clean_rep.status.success(),
+        "oa report --format=junit failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&clean_rep.stdout),
+        String::from_utf8_lossy(&clean_rep.stderr)
+    );
+    let clean_doc = parse_junit_xml(&String::from_utf8_lossy(&clean_rep.stdout));
+    assert_eq!(clean_doc["failures"], 0);
+    assert!(clean_doc["tests"].as_u64().unwrap() >= 2);
+
+    // Tamper with locked test file -> report --junit <FILE> must report OA004 failure.
+    repo.write("test_core.py", "assert True\n");
+    let tamper_junit = repo.path.join("out").join("session_tamper.xml");
+    let tamper_rep = run_oa(&[
+        "report",
+        &format!("--junit={}", tamper_junit.display()),
+        &repo_flag,
+    ]);
+    assert!(
+        tamper_rep.status.success(),
+        "oa report --junit failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&tamper_rep.stdout),
+        String::from_utf8_lossy(&tamper_rep.stderr)
+    );
+    let tamper_doc =
+        parse_junit_xml(&fs::read_to_string(&tamper_junit).expect("read session_tamper.xml"));
+    assert_eq!(tamper_doc["failures"], 1);
+    assert_eq!(tamper_doc["suites"][0]["cases"][0]["failure_type"], "OA004");
 }
