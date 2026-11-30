@@ -173,6 +173,7 @@ fn mcp_ndjson_roundtrip_and_tools() {
             "oa_compare_matrix",
             "oa_bisect",
             "oa_trend",
+            "oa_profile_diff",
             "oa_verify",
             "oa_diff",
             "oa_discover",
@@ -181,7 +182,7 @@ fn mcp_ndjson_roundtrip_and_tools() {
             "oa_clean",
         ]
     );
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 18);
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
         assert!(
@@ -252,6 +253,23 @@ fn mcp_ndjson_roundtrip_and_tools() {
         assert!(
             trend_props.contains_key(key),
             "oa_trend schema missing '{key}'"
+        );
+    }
+    let pdiff_props = find_tool("oa_profile_diff")["inputSchema"]["properties"]
+        .as_object()
+        .unwrap();
+    for key in [
+        "base",
+        "cand",
+        "top",
+        "min_delta",
+        "inclusive",
+        "format",
+        "theme",
+    ] {
+        assert!(
+            pdiff_props.contains_key(key),
+            "oa_profile_diff schema missing '{key}'"
         );
     }
 
@@ -535,6 +553,8 @@ fn mcp_ndjson_roundtrip_and_tools() {
     )
     .unwrap();
     assert_eq!(doc_json["version"], env!("CARGO_PKG_VERSION"));
+    assert!(doc_json["env_audit"]["stable"].is_boolean());
+    assert!(doc_json["env_audit"]["findings"].is_array());
     let doc_checks = doc_json["checks"].as_array().unwrap();
     assert!(doc_checks
         .iter()
@@ -716,6 +736,7 @@ fn cli_mcp_help_and_strict_format_validation() {
         "oa_compare_matrix",
         "oa_bisect",
         "oa_trend",
+        "oa_profile_diff",
         "oa_verify",
         "oa_diff",
         "oa_discover",
@@ -1012,6 +1033,36 @@ fn mcp_matrix_bisect_trend_and_snapshots() {
     assert_eq!(bisect_json["culprit"]["subject"], "break output");
     assert_eq!(bisect_json["culprit"]["outputs_identical"], false);
 
+    // 4b. Live oa_profile_diff over two folded stack files
+    let pf_base = dir.join("base.folded");
+    let pf_cand = dir.join("cand.folded");
+    fs::write(&pf_base, "main;parse 70\nmain;emit 30\n").unwrap();
+    fs::write(&pf_cand, "main;parse 30\nmain;emit 50\nmain;cache 20\n").unwrap();
+    let pdiff_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 75,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_profile_diff",
+                "arguments": {
+                    "base": pf_base.to_string_lossy(),
+                    "cand": pf_cand.to_string_lossy(),
+                    "top": 10,
+                    "min_delta": 1.0
+                }
+            }
+        }),
+    );
+    assert_eq!(pdiff_resp["result"]["isError"], false);
+    let pdiff_json: Value =
+        serde_json::from_str(pdiff_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(pdiff_json["regressed_count"], 1);
+    assert_eq!(pdiff_json["improved_count"], 1);
+    assert_eq!(pdiff_json["added_count"], 1);
+
     // 5. Invalid-argument JSON-RPC tool error checks
     for (id, tool_name, arguments, expected_substr) in [
         (
@@ -1032,6 +1083,12 @@ fn mcp_matrix_bisect_trend_and_snapshots() {
             "oa_compare",
             json!({ "baseline_snapshot": snap1.to_string_lossy(), "git_a": "HEAD", "bench_cmd": "echo hi" }),
             "baseline_snapshot",
+        ),
+        (
+            12,
+            "oa_profile_diff",
+            json!({ "base": pf_base.to_string_lossy() }),
+            "cand",
         ),
     ] {
         let err_resp = send_recv(

@@ -4,6 +4,7 @@ use std::process::Command;
 
 use serde::Serialize;
 
+use crate::env_audit::{collect_env_audit, EnvAuditReport};
 use crate::runner::{collect_host_info, command_exists, HostInfo};
 use crate::setup::{codex_has_oa_mcp, discover_targets, AgentTarget};
 
@@ -20,6 +21,7 @@ pub struct DoctorReport {
     pub host: HostInfo,
     pub checks: Vec<CheckItem>,
     pub agents: Vec<CheckItem>,
+    pub env_audit: EnvAuditReport,
 }
 
 fn first_version_line(bin: &str, args: &[&str]) -> Option<String> {
@@ -283,12 +285,14 @@ pub fn run_doctor() -> DoctorReport {
     let agents = home_dir()
         .map(|home| check_agents_in(&home))
         .unwrap_or_default();
+    let env_audit = collect_env_audit();
 
     DoctorReport {
         version: env!("CARGO_PKG_VERSION").to_string(),
         host,
         checks,
         agents,
+        env_audit,
     }
 }
 

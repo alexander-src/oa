@@ -8,6 +8,11 @@ use crate::bisect::{bisect_regression, BisectParams};
 use crate::discover::discover_repo;
 use crate::doctor::run_doctor;
 use crate::guard::EquivalencePolicy;
+use crate::html::render_profile_diff_html;
+use crate::profile_diff::{
+    render_profile_diff_markdown, render_profile_diff_text, run_profile_diff, ProfileDiffFormat,
+    ProfileDiffParams,
+};
 use crate::session::{
     checkpoint_session, clean_session, compare_commands_with_snapshot, compare_git_matrix,
     compare_git_revs_with_snapshot, compare_matrix, evaluate_session, export_diff, get_ledger,
@@ -375,6 +380,23 @@ fn tool_schemas() -> Value {
                     "alpha": { "type": "number", "description": "Mann-Whitney U two-sided alpha threshold (default 0.05)." }
                 },
                 "required": ["paths"]
+            }
+        }),
+        json!({
+            "name": "oa_profile_diff",
+            "description": "Compare two profile artifacts side-by-side (oa profile JSON reports or collapsed/folded stack files) and classify hotspot shifts as regressed, improved, added, removed, or unchanged.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "base": { "type": "string", "description": "Path to baseline profile artifact (oa profile JSON or folded stacks)." },
+                    "cand": { "type": "string", "description": "Path to candidate profile artifact (oa profile JSON or folded stacks)." },
+                    "top": { "type": "integer", "description": "Maximum number of hotspots to return (default 20)." },
+                    "min_delta": { "type": "number", "description": "Minimum absolute percentage-point delta to display (default 0.5)." },
+                    "inclusive": { "type": "boolean", "description": "Compare inclusive/cumulative share instead of self share (default false)." },
+                    "format": { "type": "string", "enum": ["json", "text", "md", "html"], "description": "Output format (default json)." },
+                    "theme": { "type": "string", "enum": ["dark", "light"], "description": "HTML color theme when format is 'html' (default dark)." }
+                },
+                "required": ["base", "cand"]
             }
         }),
         json!({
@@ -999,6 +1021,51 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
             })?;
             serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
         }
+        "oa_profile_diff" => {
+            let base_path = str_arg(args, "base")
+                .or_else(|| str_arg(args, "base_path"))
+                .ok_or_else(|| "missing required argument 'base'".to_string())?;
+            let cand_path = str_arg(args, "cand")
+                .or_else(|| str_arg(args, "cand_path"))
+                .ok_or_else(|| "missing required argument 'cand'".to_string())?;
+            let top = args
+                .get("top")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(20);
+            let min_delta_pp = args
+                .get("min_delta")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.5);
+            let inclusive = args
+                .get("inclusive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let format = match str_arg(args, "format") {
+                Some(f) => ProfileDiffFormat::parse_str(&f)?,
+                None => ProfileDiffFormat::Json,
+            };
+            let theme = match str_arg(args, "theme") {
+                Some(t) => SvgTheme::parse_str(&t)?,
+                None => SvgTheme::Dark,
+            };
+
+            let rep = run_profile_diff(ProfileDiffParams {
+                base_path,
+                cand_path,
+                top,
+                min_delta_pp,
+                inclusive,
+            })?;
+            match format {
+                ProfileDiffFormat::Json => {
+                    serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())
+                }
+                ProfileDiffFormat::Text => Ok(render_profile_diff_text(&rep)),
+                ProfileDiffFormat::Markdown => Ok(render_profile_diff_markdown(&rep)),
+                ProfileDiffFormat::Html => Ok(render_profile_diff_html(&rep, theme)),
+            }
+        }
         "oa_verify" => {
             let metric = match str_arg(args, "metric") {
                 Some(m) => Some(MetricTarget::parse_str(&m)?),
@@ -1509,6 +1576,14 @@ mod tests {
                 "oa_compare",
                 json!({ "baseline_snapshot": "base.json", "git_a": "main", "bench_cmd": "echo hi" }),
                 "cannot combine",
+            ),
+            (29, "oa_profile_diff", json!({}), "base"),
+            (30, "oa_profile_diff", json!({ "base": "a.folded" }), "cand"),
+            (
+                31,
+                "oa_profile_diff",
+                json!({ "base": "a.folded", "cand": "b.folded", "format": "pdf" }),
+                "invalid --format",
             ),
         ];
 

@@ -2685,6 +2685,8 @@ pub struct CompareResult {
     pub pair_samples: Vec<ComparePairSample>,
     #[serde(default)]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_warnings: Vec<String>,
 }
 
 pub(crate) struct TempWorktreeGuard {
@@ -2994,6 +2996,7 @@ fn run_interleaved_compare(
             outputs_identical,
             pair_samples,
             warnings,
+            env_warnings: baseline_snapshot.env_warnings.clone(),
         },
         baseline_snapshot,
     ))
@@ -3330,6 +3333,8 @@ pub struct CompareMatrixResult {
     pub round_samples: Vec<MatrixRoundSample>,
     #[serde(default)]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_warnings: Vec<String>,
 }
 
 /// Returns the cyclic round-robin execution order for `round` across `count` candidates.
@@ -3690,6 +3695,7 @@ fn run_interleaved_matrix(
         candidates,
         round_samples,
         warnings,
+        env_warnings: crate::env_audit::collect_env_audit().warnings,
     })
 }
 
@@ -4243,6 +4249,7 @@ mod tests {
             outputs_identical: false,
             pair_samples: Vec::new(),
             warnings: Vec::new(),
+            env_warnings: Vec::new(),
         };
 
         let md = render_compare_markdown_with_footer(&res, false);
@@ -4313,6 +4320,7 @@ mod tests {
             outputs_identical: true,
             pair_samples: Vec::new(),
             warnings: Vec::new(),
+            env_warnings: Vec::new(),
         };
         let cmp_md = render_compare_markdown_with_footer(&cmp, false);
         assert!(cmp_md.contains("Command: ``echo `a` | tr a b # heading``"));
@@ -4874,6 +4882,7 @@ mod tests {
                 },
             ],
             warnings: Vec::new(),
+            env_warnings: Vec::new(),
         };
 
         let md = render_matrix_markdown(&res);
@@ -5014,6 +5023,7 @@ mod tests {
             outputs_identical: false,
             pair_samples: Vec::new(),
             warnings: Vec::new(),
+            env_warnings: Vec::new(),
         };
 
         let cmp_sarif: serde_json::Value =

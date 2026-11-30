@@ -126,8 +126,9 @@ oa trend snapshots/ --sort time --threshold 5 --fail-on-regression --format html
 oa profile "python3 bench.py" --top 10
 oa profile "./target/release/app input.dat" --heap-track
 
-# Export a diverging CPU hotspot diff SVG inside an active session
+# Export a diverging CPU hotspot diff SVG inside an active session, or diff two profile files directly
 oa profile --diff-from baseline --svg cpu-diff.svg
+oa profile-diff base.folded cand.folded --top 15 --min-delta 0.5 --format html --out profile-diff.html
 
 # Generate a deterministic benchmark harness automatically if the repo has none
 oa benchgen --out .oa/generated_bench.py
@@ -251,7 +252,7 @@ Running `oa report --format svg --theme dark` on a multi-step session (such as `
 | Built-in cross-language profiler + source snippets | Yes | No | No | No |
 | Peak RSS (`--metric rss` / `pareto`) on Linux, macOS, Windows | Yes | No | Partial | No |
 | Native Linux peak-live heap attribution (`--heap-track`) | Yes | No | No | No |
-| Stdio MCP server + `SKILL.md` for coding agents | Yes (17 tools) | No | No | No |
+| Stdio MCP server + `SKILL.md` for coding agents | Yes (18 tools) | No | No | No |
 | Statistical git regression bisection (`oa bisect`) | Yes (`O(log N)`) | No | No | No |
 | Markdown, SVG, offline HTML, CSV, SARIF 2.1.0, and git patch export | Yes | Markdown / CSV | HTML / JSON | No |
 
@@ -288,7 +289,7 @@ Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`, single-
 
 ## MCP & CLI
 
-`oa mcp` speaks JSON-RPC 2.0 over stdio (both NDJSON and `Content-Length` framing) and exposes 17 tools:
+`oa mcp` speaks JSON-RPC 2.0 over stdio (both NDJSON and `Content-Length` framing) and exposes 18 tools:
 
 | MCP Tool | CLI Equivalent | Purpose |
 | --- | --- | --- |
@@ -307,7 +308,8 @@ Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`, single-
 | `oa_compare_matrix` | `oa compare` (3+ / `--git-refs`) | Multi-candidate cyclic round-robin matrix across 2+ commands or git revisions with statistical ranking |
 | `oa_bisect` | `oa bisect` | Statistical `O(log N)` git regression bisection across `good..bad` using detached shadow worktrees |
 | `oa_trend` | `oa trend` | Longitudinal wall-time and Peak RSS trend analysis and regression gating across 2+ saved snapshots |
-| `oa_doctor` | `oa doctor` | Inspect local hardware, profilers (`python`, `node`, `go`, `cargo`, `perf`, `pahole`, `sample`), RSS support, and agent MCP/skill configs |
+| `oa_profile_diff` | `oa profile-diff` | Side-by-side hotspot diff across two `oa profile` JSON reports or folded stack files (text, JSON, Markdown, HTML) |
+| `oa_doctor` | `oa doctor` | Inspect local hardware, profilers (`python`, `node`, `go`, `cargo`, `perf`, `pahole`, `sample`), RSS support, host stability audit, and agent MCP/skill configs |
 | `oa_clean` | `oa clean [--refs]` | Remove `.oa/` shadow worktrees and session state (requires `confirm: true` via MCP, preserves working tree edits) |
 
 Additional CLI commands (all supporting both `--flag value` and `--flag=value`): `oa trend` (longitudinal wall/RSS trend analysis and HTML sparkline export across saved snapshot JSON files or directories with `--sort`, `--threshold`, `--fail-on-regression`, and `--format text|json|md|csv|html`), `oa bisect` (statistical `O(log N)` git regression bisection with `--good`, `--bad`, `--bench`, `--threshold`, `--max-rss-regression`, `--markdown`, `--html`), `oa run` (autonomous `discover -> benchgen -> profile -> agent -> evaluate -> keep/revert` loop with `--agent claude|codex|gemini|opencode|cmd`, `--metric pareto`, and `--heap-track`), `oa completions <bash|zsh|fish>` (shell completions), `oa man [-o <FILE>]` (Unix `man(1)` roff manual page), `oa demo` (self-contained walkthrough), `oa doctor` (local profiler & agent check), `oa setup` (auto-configure MCP + `SKILL.md`), and `oa clean [--refs]`.

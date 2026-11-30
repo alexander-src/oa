@@ -48,7 +48,7 @@ _oa_completions() {
         prev="${COMP_WORDS[COMP_CWORD-1]}"
     fi
 
-    local subcommands="init discover benchgen run profile evaluate bench checkpoint verify status ledger report diff clean compare trend bisect demo doctor setup completions man mcp help"
+    local subcommands="init discover benchgen run profile profile-diff evaluate bench checkpoint verify status ledger report diff clean compare trend bisect demo doctor setup completions man mcp help"
 
     if [ "${COMP_CWORD}" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "${subcommands} --help --version" -- "${cur}") )
@@ -73,6 +73,7 @@ _oa_completions() {
                 case "${cmd}" in
                     report) choices="md markdown json svg html csv sarif" ;;
                     trend) choices="text json md markdown csv html" ;;
+                    profile-diff) choices="text json md markdown html" ;;
                     diff) choices="patch json stat" ;;
                 esac
                 ;;
@@ -133,6 +134,7 @@ _oa_completions() {
             case "${cmd}" in
                 report) COMPREPLY=( $(compgen -W "md markdown json svg html csv sarif" -- "${cur}") ) ;;
                 trend) COMPREPLY=( $(compgen -W "text json md markdown csv html" -- "${cur}") ) ;;
+                profile-diff) COMPREPLY=( $(compgen -W "text json md markdown html" -- "${cur}") ) ;;
                 diff) COMPREPLY=( $(compgen -W "patch json stat" -- "${cur}") ) ;;
             esac
             return 0
@@ -166,6 +168,13 @@ _oa_completions() {
             ;;
         profile)
             COMPREPLY=( $(compgen -W "--cmd --mode --heap-track --top --diff-from --svg --theme --skip-build --path --json --help" -- "${cur}") )
+            ;;
+        profile-diff)
+            if [[ "${cur}" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--top --min-delta --inclusive --format --theme -o --out --json --help" -- "${cur}") )
+            else
+                COMPREPLY=( $(compgen -f -- "${cur}") )
+            fi
             ;;
         evaluate|bench)
             COMPREPLY=( $(compgen -W "--against --metric --max-rss-regression --max-wall-regression --pairs --warmup --min-speedup --alpha --path --json --help" -- "${cur}") )
@@ -252,6 +261,7 @@ _oa() {
         'benchgen:Synthesize and verify a deterministic benchmark harness'
         'run:Autonomous profile -> edit -> evaluate -> keep/revert loop'
         'profile:Profile current code and classify bottleneck'
+        'profile-diff:Compare two profile artifacts side-by-side'
         'evaluate:Run Cheat Guard, tests, equivalence check, and interleaved A/B benchmark'
         'bench:Alias for evaluate'
         'checkpoint:Keep a verified optimization or revert to best'
@@ -479,6 +489,19 @@ _oa() {
                 '(-h --help)'{-h,--help}'[Show help]' \
                 '*:snapshot:_files'
             ;;
+        profile-diff)
+            _arguments \
+                '--top=[Maximum hotspots displayed]:count:' \
+                '--min-delta=[Minimum percentage-point delta]:pp:' \
+                '--inclusive[Compare inclusive share instead of self share]' \
+                '--format=[Output format]:format:(text json md markdown html)' \
+                '--theme=[Color theme for HTML output]:theme:(dark light)' \
+                '(-o --out)'{-o,--out}'=[Write diff report to file]:file:_files' \
+                '--json[Emit raw JSON output]' \
+                '(-h --help)'{-h,--help}'[Show help]' \
+                '1:base profile:_files' \
+                '2:candidate profile:_files'
+            ;;
         bisect)
             _arguments \
                 '--good=[Known-good ancestor git revision]:rev:' \
@@ -544,7 +567,7 @@ fi
 const FISH_COMPLETIONS: &str = r#"# Fish completion for oa (Optimize Anything)
 # Load with: oa completions fish | source
 
-set -l oa_subcommands init discover benchgen run profile evaluate bench checkpoint verify status ledger report diff clean compare trend bisect demo doctor setup completions man mcp help
+set -l oa_subcommands init discover benchgen run profile profile-diff evaluate bench checkpoint verify status ledger report diff clean compare trend bisect demo doctor setup completions man mcp help
 
 complete -c oa -f
 
@@ -554,6 +577,7 @@ complete -c oa -n "__fish_use_subcommand" -a discover -d "Scan repo for language
 complete -c oa -n "__fish_use_subcommand" -a benchgen -d "Synthesize and verify a deterministic benchmark harness"
 complete -c oa -n "__fish_use_subcommand" -a run -d "Autonomous profile -> edit -> evaluate -> keep/revert loop"
 complete -c oa -n "__fish_use_subcommand" -a profile -d "Profile current code and classify bottleneck"
+complete -c oa -n "__fish_use_subcommand" -a profile-diff -d "Compare two profile artifacts side-by-side"
 complete -c oa -n "__fish_use_subcommand" -a evaluate -d "Run Cheat Guard, tests, equivalence check, and A/B benchmark"
 complete -c oa -n "__fish_use_subcommand" -a bench -d "Alias for evaluate"
 complete -c oa -n "__fish_use_subcommand" -a checkpoint -d "Keep verified optimization or revert to best"
@@ -759,6 +783,17 @@ complete -c oa -n "__fish_seen_subcommand_from trend" -s o -l out -r -F -d "Writ
 complete -c oa -n "__fish_seen_subcommand_from trend" -l json -d "Emit raw JSON output"
 complete -c oa -n "__fish_seen_subcommand_from trend" -s h -l help -d "Show help"
 
+# profile-diff
+complete -c oa -n "__fish_seen_subcommand_from profile-diff" -F
+complete -c oa -n "__fish_seen_subcommand_from profile-diff" -l top -r -d "Maximum hotspots displayed"
+complete -c oa -n "__fish_seen_subcommand_from profile-diff" -l min-delta -r -d "Minimum percentage-point delta"
+complete -c oa -n "__fish_seen_subcommand_from profile-diff" -l inclusive -d "Compare inclusive share instead of self share"
+complete -c oa -n "__fish_seen_subcommand_from profile-diff" -l format -x -a "text json md markdown html" -d "Output format"
+complete -c oa -n "__fish_seen_subcommand_from profile-diff" -l theme -x -a "dark light" -d "Color theme for HTML output"
+complete -c oa -n "__fish_seen_subcommand_from profile-diff" -s o -l out -r -F -d "Write diff report to file"
+complete -c oa -n "__fish_seen_subcommand_from profile-diff" -l json -d "Emit raw JSON output"
+complete -c oa -n "__fish_seen_subcommand_from profile-diff" -s h -l help -d "Show help"
+
 # bisect
 complete -c oa -n "__fish_seen_subcommand_from bisect" -l good -r -d "Known-good ancestor git revision"
 complete -c oa -n "__fish_seen_subcommand_from bisect" -l bad -r -d "Known-bad descendant git revision"
@@ -831,6 +866,7 @@ mod tests {
             "benchgen",
             "run",
             "profile",
+            "profile-diff",
             "evaluate",
             "bench",
             "checkpoint",

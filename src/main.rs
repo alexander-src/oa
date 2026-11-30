@@ -12,10 +12,18 @@ use oa::completions::{generate_completions, Shell};
 use oa::demo;
 use oa::discover::discover_repo;
 use oa::doctor;
+use oa::env_audit::AuditSeverity;
 use oa::guard::{hash_prefix, EquivalencePolicy};
-use oa::html::{render_bisect_html, render_compare_html, render_matrix_html, render_trend_html};
+use oa::html::{
+    render_bisect_html, render_compare_html, render_matrix_html, render_profile_diff_html,
+    render_trend_html,
+};
 use oa::manpage::generate_manpage;
 use oa::mcp;
+use oa::profile_diff::{
+    render_profile_diff_markdown, render_profile_diff_text, run_profile_diff, ProfileDiffFormat,
+    ProfileDiffParams,
+};
 use oa::session::{
     checkpoint_session, clean_session, compare_commands_with_snapshot, compare_git_matrix,
     compare_git_revs_with_snapshot, compare_matrix, evaluate_session, export_diff, get_ledger,
@@ -50,6 +58,7 @@ COMMANDS:
   benchgen    Synthesize and verify a deterministic benchmark harness when a repo has none
   run         Autonomous optimization loop: discover/benchgen -> profile -> agent -> evaluate -> keep/revert
   profile     Profile current code, classify bottleneck, and optionally diff hotspots
+  profile-diff Compare two profile artifacts (oa profile JSON or folded stacks) side-by-side
   evaluate    Run Cheat Guard, tests, equivalence check, and interleaved A/B benchmark (alias: bench)
   checkpoint  Keep a verified optimization or revert to best and log a dead end
   verify      Fresh end-to-end verification of HEAD vs baseline (CI / PR gate, non-zero exit on fail)
@@ -78,6 +87,9 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
         ),
         "profile" => println!(
             "USAGE:\n  oa profile [CMD] [OPTIONS]\n\nOPTIONS:\n  --cmd <CMD>                                                Standalone command to profile (or pass CMD positionally)\n  --mode <auto|python|node|go|perf|sample|native|heaptrack>  Profiler backend (default auto)\n  --heap-track                                               Linux: attach native LD_PRELOAD peak-live heap interposer\n  --top <N>                                                  Max hotspots (default 10)\n  --diff-from <baseline|best>                                Compare hotspot self-time against baseline or best\n  --svg <FILE>                                               Write diverging hotspot diff SVG (with --diff-from)\n  --theme <dark|light>                                       SVG color theme (default dark)\n  --skip-build                                               Skip build_cmd before profiling\n  --path <DIR>                                               Target repository directory\n  --json                                                     Emit raw JSON output"
+        ),
+        "profile-diff" => println!(
+            "USAGE:\n  oa profile-diff <BASE> <CAND> [OPTIONS]\n\nOPTIONS:\n  --top <N>                          Maximum hotspots displayed (default 20)\n  --min-delta <PP>                   Minimum absolute percentage-point delta to display (default 0.5)\n  --inclusive                        Compare inclusive/cumulative share instead of self share\n  --format <text|json|md|html>       Output format (default text; md/markdown accepted)\n  --theme <dark|light>               Color theme for --format html (default dark)\n  -o, --out <FILE>                   Write diff report to FILE instead of stdout\n  --json                             Shorthand for --format json"
         ),
         "evaluate" | "bench" => println!(
             "USAGE:\n  oa evaluate [OPTIONS]\n\nOPTIONS:\n  --against <best|baseline>      Reference worktree to interleave against (default best)\n  --metric <wall|rss|pareto>     Override metric (wall, rss, or pareto)\n  --max-rss-regression <RATIO>   Reject if peak RSS exceeds RATIO x reference (e.g. 1.05)\n  --max-wall-regression <RATIO>  Reject if wall time exceeds RATIO x reference (e.g. 1.05)\n  --pairs <N>                    Override interleaved A/B pairs\n  --warmup <N>                   Override warmup pairs\n  --min-speedup <RATIO>          Override min speedup threshold\n  --alpha <P>                    Override Mann-Whitney alpha\n  --path <DIR>                   Target repository directory\n  --json                         Emit raw JSON output"
@@ -137,7 +149,7 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
             "USAGE:\n  oa man [-o|--out <FILE>]\n\nGenerates a groff-clean Unix man(1) roff manual page for oa and writes it to stdout or FILE."
         ),
         "mcp" => println!(
-            "USAGE:\n  oa mcp\n\nRuns the stdio JSON-RPC 2.0 MCP server (exposes 17 tools: oa_init, oa_profile, oa_evaluate, oa_checkpoint, oa_ledger, oa_report, oa_status, oa_compare, oa_compare_matrix, oa_bisect, oa_trend, oa_verify, oa_diff, oa_discover, oa_benchgen, oa_doctor, oa_clean)."
+            "USAGE:\n  oa mcp\n\nRuns the stdio JSON-RPC 2.0 MCP server (exposes 18 tools: oa_init, oa_profile, oa_evaluate, oa_checkpoint, oa_ledger, oa_report, oa_status, oa_compare, oa_compare_matrix, oa_bisect, oa_trend, oa_profile_diff, oa_verify, oa_diff, oa_discover, oa_benchgen, oa_doctor, oa_clean)."
         ),
         _ => return false,
     }
@@ -616,6 +628,119 @@ fn run_cli() -> Result<ExitCode, String> {
                         );
                     }
                 }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "profile-diff" => {
+            let mut positional: Vec<String> = Vec::new();
+            let mut top: usize = 20;
+            let mut min_delta_pp: f64 = 0.5;
+            let mut inclusive = false;
+            let mut format = ProfileDiffFormat::Text;
+            let mut theme = SvgTheme::Dark;
+            let mut out_path: Option<String> = None;
+
+            let mut i = 0;
+            let mut after_dd = false;
+            while i < rest.len() {
+                if after_dd {
+                    positional.push(rest[i].clone());
+                    i += 1;
+                    continue;
+                }
+                if rest[i] == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                let (flag, inline) = split_flag_arg(&rest[i]);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "--top" => {
+                        let v = take_val(rest, &mut i, inline, "--top")?;
+                        top = v
+                            .parse()
+                            .map_err(|_| format!("invalid --top value '{v}'"))?;
+                    }
+                    "--min-delta" => {
+                        let v = take_val(rest, &mut i, inline, "--min-delta")?;
+                        min_delta_pp = v
+                            .parse()
+                            .map_err(|_| format!("invalid --min-delta value '{v}'"))?;
+                    }
+                    "--inclusive" => {
+                        reject_bool_value(flag, inline)?;
+                        inclusive = true;
+                    }
+                    "--format" => {
+                        let v = take_val(rest, &mut i, inline, "--format")?;
+                        format = ProfileDiffFormat::parse_str(&v)?;
+                    }
+                    "--theme" => {
+                        let v = take_val(rest, &mut i, inline, "--theme")?;
+                        theme = SvgTheme::parse_str(&v)?;
+                    }
+                    "-o" | "--out" => {
+                        out_path = Some(take_val(rest, &mut i, inline, flag)?);
+                    }
+                    "--json" => {
+                        reject_bool_value(flag, inline)?;
+                        format = ProfileDiffFormat::Json;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown option '{}' for profile-diff", rest[i]));
+                    }
+                    _ => positional.push(rest[i].clone()),
+                }
+                i += 1;
+            }
+
+            if positional.len() != 2 {
+                return Err(
+                    "profile-diff requires exactly two profile paths: oa profile-diff <BASE> <CAND> [OPTIONS]"
+                        .to_string(),
+                );
+            }
+
+            let rep = run_profile_diff(ProfileDiffParams {
+                base_path: positional[0].clone(),
+                cand_path: positional[1].clone(),
+                top,
+                min_delta_pp,
+                inclusive,
+            })?;
+
+            let rendered = match format {
+                ProfileDiffFormat::Text => render_profile_diff_text(&rep),
+                ProfileDiffFormat::Json => {
+                    let mut s = serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?;
+                    s.push('\n');
+                    s
+                }
+                ProfileDiffFormat::Markdown => render_profile_diff_markdown(&rep),
+                ProfileDiffFormat::Html => render_profile_diff_html(&rep, theme),
+            };
+
+            if let Some(ref file) = out_path {
+                if let Some(parent) = std::path::Path::new(file).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            format!(
+                                "failed to create directory '{}' for profile-diff output: {e}",
+                                parent.display()
+                            )
+                        })?;
+                    }
+                }
+                fs::write(file, &rendered)
+                    .map_err(|e| format!("failed to write profile-diff report to '{file}': {e}"))?;
+                println!("Wrote profile-diff report to {file}");
+            } else {
+                print!("{rendered}");
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1730,6 +1855,9 @@ fn run_cli() -> Result<ExitCode, String> {
                     for w in &res.warnings {
                         println!("Warning : {w}");
                     }
+                    for w in &res.env_warnings {
+                        println!("EnvWarn : {w}");
+                    }
                 }
                 let has_regression = res
                     .candidates
@@ -1984,6 +2112,9 @@ fn run_cli() -> Result<ExitCode, String> {
                 }
                 for w in &res.warnings {
                     println!("Warning : {w}");
+                }
+                for w in &res.env_warnings {
+                    println!("EnvWarn : {w}");
                 }
             }
             if fail_on_regression && res.verdict == BenchVerdict::Slower {
@@ -2674,6 +2805,22 @@ fn run_cli() -> Result<ExitCode, String> {
                 for a in &rep.agents {
                     let mark = if a.available { "ok" } else { "--" };
                     println!("  [{mark}] {:<14} {}", a.name, a.detail);
+                }
+                println!(
+                    "\nEnvironment stability audit ({}):",
+                    if rep.env_audit.stable {
+                        "stable"
+                    } else {
+                        "warnings detected"
+                    }
+                );
+                for f in &rep.env_audit.findings {
+                    let mark = match f.severity {
+                        AuditSeverity::Ok => "ok",
+                        AuditSeverity::Warning => "warn",
+                        AuditSeverity::Info => "info",
+                    };
+                    println!("  [{mark:<4}] {:<18} {}", f.check, f.message);
                 }
             }
             Ok(ExitCode::SUCCESS)

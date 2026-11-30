@@ -3,6 +3,7 @@ use std::fmt::Write as _;
 
 use crate::bisect::{BisectOutcome, BisectResult};
 use crate::guard::hash_prefix;
+use crate::profile_diff::{HotspotStatus, ProfileDiffReport};
 use crate::session::{
     build_session_svg_data, BaselineRecord, CompareMatrixResult, CompareResult, LedgerResponse,
     MetricTarget, SessionConfig,
@@ -10,7 +11,7 @@ use crate::session::{
 use crate::stats::BenchVerdict;
 use crate::svg::{
     render_bisect_svg, render_compare_svg, render_heap_diff_svg, render_matrix_svg,
-    render_session_svg, render_trend_sparkline_svg, SvgTheme,
+    render_profile_hotspot_diff_svg, render_session_svg, render_trend_sparkline_svg, SvgTheme,
 };
 use crate::trend::TrendReport;
 
@@ -1654,6 +1655,236 @@ pub fn render_trend_html(rep: &TrendReport, theme: SvgTheme) -> String {
     out
 }
 
+fn format_profile_sample_html(val: f64, unit: &str) -> String {
+    let v = sanitize_non_negative(val);
+    if unit == "ms" {
+        format!("{v:.2} ms")
+    } else if (v - v.round()).abs() < 1e-6 {
+        format!("{:.0}", v.round())
+    } else {
+        format!("{v:.2}")
+    }
+}
+
+fn write_inline_delta_bar_svg(out: &mut String, delta_pp: f64, max_abs_pp: f64, theme: SvgTheme) {
+    let d = sanitize_signed(delta_pp);
+    let max_abs = if max_abs_pp.is_finite() && max_abs_pp > 1e-6 {
+        max_abs_pp
+    } else {
+        1.0
+    };
+    let (track, axis, good, bad, neutral) = match theme {
+        SvgTheme::Dark => ("#161b22", "#30363d", "#3fb950", "#f85149", "#8b949e"),
+        SvgTheme::Light => ("#f6f8fa", "#d0d7de", "#1a7f37", "#cf222e", "#6e7781"),
+    };
+    let w = 120.0_f64;
+    let mid = w / 2.0;
+    let half = 56.0_f64;
+    let frac = (d.abs() / max_abs).clamp(0.0, 1.0);
+    let bar_w = if frac > 0.0 {
+        (frac * half).max(2.0)
+    } else {
+        0.0
+    };
+    let (bar_x, fill) = if d > 0.005 {
+        (mid, bad)
+    } else if d < -0.005 {
+        (mid - bar_w, good)
+    } else {
+        (mid - 1.0, neutral)
+    };
+    let _ = write!(
+        out,
+        "<svg width=\"120\" height=\"14\" viewBox=\"0 0 120 14\" aria-hidden=\"true\" style=\"vertical-align:middle\">\
+         <rect x=\"2\" y=\"2\" width=\"116\" height=\"10\" rx=\"3\" fill=\"{track}\"/>\
+         <line x1=\"{mid:.1}\" y1=\"1\" x2=\"{mid:.1}\" y2=\"13\" stroke=\"{axis}\" stroke-width=\"1\"/>"
+    );
+    if bar_w > 0.0 {
+        let _ = write!(
+            out,
+            "<rect x=\"{bar_x:.1}\" y=\"3\" width=\"{bar_w:.1}\" height=\"8\" rx=\"2\" fill=\"{fill}\"/>"
+        );
+    }
+    out.push_str("</svg>");
+}
+
+/// Renders a self-contained offline dark or light HTML report for `oa profile-diff`.
+pub fn render_profile_diff_html(rep: &ProfileDiffReport, theme: SvgTheme) -> String {
+    let mode = if rep.inclusive { "inclusive" } else { "self" };
+    let chart_svg = render_profile_hotspot_diff_svg(rep, theme);
+    let reg_total = rep.regressed_count + rep.added_count;
+    let imp_total = rep.improved_count + rep.removed_count;
+    let reg_tone = if reg_total > 0 {
+        "tone-bad"
+    } else {
+        "tone-good"
+    };
+    let imp_tone = if imp_total > 0 {
+        "tone-good"
+    } else {
+        "tone-neutral"
+    };
+
+    let mut out = String::with_capacity(14_336 + chart_svg.len() + rep.entries.len() * 480);
+    write_html_header(
+        &mut out,
+        &format!("oa profile-diff ({mode} share)"),
+        &format!(
+            "Side-by-side profile hotspot comparison ({} -> {}, threshold {:.2}pp, top {})",
+            rep.base_label,
+            rep.cand_label,
+            sanitize_non_negative(rep.min_delta_pp),
+            rep.top
+        ),
+        theme,
+    );
+
+    out.push_str("    <section class=\"kpi-grid\">\n");
+    let _ = write!(
+        out,
+        "      <div class=\"kpi-card\">\n\
+         <div class=\"kpi-label\">Regressed / Added</div>\n\
+         <div class=\"kpi-value {reg_tone}\">{} / {}</div>\n\
+         <div class=\"kpi-sub\">Share increase &gt;= {:.2}pp or new</div>\n\
+         </div>\n",
+        rep.regressed_count,
+        rep.added_count,
+        sanitize_non_negative(rep.min_delta_pp)
+    );
+    let _ = write!(
+        out,
+        "      <div class=\"kpi-card\">\n\
+         <div class=\"kpi-label\">Improved / Removed</div>\n\
+         <div class=\"kpi-value {imp_tone}\">{} / {}</div>\n\
+         <div class=\"kpi-sub\">Share reduction &gt;= {:.2}pp or gone</div>\n\
+         </div>\n",
+        rep.improved_count,
+        rep.removed_count,
+        sanitize_non_negative(rep.min_delta_pp)
+    );
+    out.push_str(
+        "      <div class=\"kpi-card\">\n\
+         <div class=\"kpi-label\">Base Total</div>\n\
+         <div class=\"kpi-value\">",
+    );
+    write_escaped_html(
+        &mut out,
+        &format_profile_sample_html(rep.base_total_samples, &rep.unit),
+    );
+    out.push_str("</div>\n<div class=\"kpi-sub\">");
+    write_escaped_html(&mut out, &rep.base_label);
+    out.push_str(" (");
+    write_escaped_html(&mut out, rep.base_format.as_str());
+    out.push_str(")</div>\n</div>\n");
+
+    out.push_str(
+        "      <div class=\"kpi-card\">\n\
+         <div class=\"kpi-label\">Candidate Total</div>\n\
+         <div class=\"kpi-value\">",
+    );
+    write_escaped_html(
+        &mut out,
+        &format_profile_sample_html(rep.cand_total_samples, &rep.unit),
+    );
+    out.push_str("</div>\n<div class=\"kpi-sub\">");
+    write_escaped_html(&mut out, &rep.cand_label);
+    out.push_str(" (");
+    write_escaped_html(&mut out, rep.cand_format.as_str());
+    out.push_str(")</div>\n</div>\n");
+    out.push_str("    </section>\n");
+
+    if !rep.entries.is_empty() {
+        out.push_str("    <section class=\"chart-wrap\">\n");
+        out.push_str(&chart_svg);
+        out.push_str("    </section>\n");
+    }
+
+    let _ = write!(
+        out,
+        "    <h2>Hotspot Diff Table ({mode} share, {} of {} functions)</h2>\n    <div class=\"table-wrap\">\n",
+        rep.displayed_functions, rep.total_functions
+    );
+
+    if rep.entries.is_empty() {
+        let _ = write!(
+            out,
+            "      <p class=\"kpi-sub\" style=\"padding:16px\">No hotspot shifts &gt;= {:.2}pp detected.</p>\n    </div>\n",
+            sanitize_non_negative(rep.min_delta_pp)
+        );
+        write_html_footer(&mut out);
+        return out;
+    }
+
+    let max_abs_pp = rep
+        .entries
+        .iter()
+        .map(|e| sanitize_signed(e.delta_pp).abs())
+        .fold(0.0_f64, f64::max)
+        .max(1.0);
+
+    out.push_str(
+        "      <table>\n        <thead>\n          <tr>\n\
+         <th>Status</th>\n\
+         <th>Function</th>\n\
+         <th class=\"num\">Base %</th>\n\
+         <th class=\"num\">Cand %</th>\n\
+         <th class=\"num\">Delta</th>\n\
+         <th>Shift</th>\n\
+         <th class=\"num\">Base (",
+    );
+    write_escaped_html(&mut out, &rep.unit);
+    out.push_str(")</th>\n<th class=\"num\">Cand (");
+    write_escaped_html(&mut out, &rep.unit);
+    out.push_str(")</th>\n</tr>\n        </thead>\n        <tbody>\n");
+
+    for e in &rep.entries {
+        let (badge_class, delta_tone) = match e.status {
+            HotspotStatus::Regressed | HotspotStatus::Added => ("badge-bad", "tone-bad"),
+            HotspotStatus::Improved | HotspotStatus::Removed => ("badge-good", "tone-good"),
+            HotspotStatus::Unchanged => ("badge-neutral", "tone-neutral"),
+        };
+        let base_pct = sanitize_non_negative(e.base_pct).min(100.0);
+        let cand_pct = sanitize_non_negative(e.cand_pct).min(100.0);
+        let delta_pp = sanitize_signed(e.delta_pp);
+
+        let _ = write!(
+            out,
+            "          <tr>\n<td><span class=\"badge {badge_class}\">{}</span></td>\n<td><code>",
+            e.status.label()
+        );
+        write_escaped_html(&mut out, &e.function);
+        out.push_str("</code>");
+        if let Some(ref file) = e.file {
+            if !file.is_empty() {
+                out.push_str("<div class=\"kpi-sub\">");
+                write_escaped_html(&mut out, file);
+                out.push_str("</div>");
+            }
+        }
+        let _ = write!(
+            out,
+            "</td>\n<td class=\"num\">{base_pct:.2}%</td>\n<td class=\"num\">{cand_pct:.2}%</td>\n\
+             <td class=\"num {delta_tone}\"><strong>{delta_pp:+.2}pp</strong></td>\n<td>"
+        );
+        write_inline_delta_bar_svg(&mut out, delta_pp, max_abs_pp, theme);
+        out.push_str("</td>\n<td class=\"num\">");
+        write_escaped_html(
+            &mut out,
+            &format_profile_sample_html(e.base_samples, &rep.unit),
+        );
+        out.push_str("</td>\n<td class=\"num\">");
+        write_escaped_html(
+            &mut out,
+            &format_profile_sample_html(e.cand_samples, &rep.unit),
+        );
+        out.push_str("</td>\n</tr>\n");
+    }
+
+    out.push_str("        </tbody>\n      </table>\n    </div>\n");
+    write_html_footer(&mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1853,6 +2084,7 @@ mod tests {
                 },
             ],
             warnings: vec![format!("warn {cmd_a}")],
+            env_warnings: Vec::new(),
         }
     }
 
@@ -1952,6 +2184,7 @@ mod tests {
                 },
             ],
             warnings: vec![format!("note {label_prefix}")],
+            env_warnings: Vec::new(),
         }
     }
 
@@ -2164,6 +2397,95 @@ mod tests {
                 html.contains("&lt;script&gt;alert(&#39;b&#39;)&amp;&quot;q&quot;&lt;/script&gt;")
             );
             assert!(!html.contains("NaN") && !html.contains("Infinity") && !html.contains("inf%"));
+            let without_ns = html.replace("xmlns=\"http://www.w3.org/2000/svg\"", "");
+            assert!(!without_ns.contains("http://") && !without_ns.contains("https://"));
+        }
+    }
+
+    #[test]
+    fn profile_diff_html_escapes_xss_guards_nonfinite_and_supports_themes() {
+        use crate::profile_diff::{ProfileDiffEntry, ProfileSourceFormat};
+
+        let xss = "<script>alert('p')&\"q\"</script>";
+        let rep = ProfileDiffReport {
+            base_label: format!("base-{xss}"),
+            cand_label: format!("cand-{xss}"),
+            base_format: ProfileSourceFormat::FoldedStacks,
+            cand_format: ProfileSourceFormat::FoldedStacks,
+            unit: "samples".to_string(),
+            inclusive: false,
+            top: 20,
+            min_delta_pp: f64::NAN,
+            base_total_samples: f64::INFINITY,
+            cand_total_samples: 100.0,
+            total_functions: 2,
+            displayed_functions: 2,
+            regressed_count: 1,
+            improved_count: 1,
+            added_count: 0,
+            removed_count: 0,
+            unchanged_count: 0,
+            entries: vec![
+                ProfileDiffEntry {
+                    function: format!("hot_{xss}"),
+                    file: Some(format!("src/{xss}.rs")),
+                    status: HotspotStatus::Regressed,
+                    base_samples: 20.0,
+                    cand_samples: 50.0,
+                    delta_samples: 30.0,
+                    base_pct: 20.0,
+                    cand_pct: 50.0,
+                    delta_pp: 30.0,
+                    base_self_samples: 20.0,
+                    cand_self_samples: 50.0,
+                    base_self_pct: 20.0,
+                    cand_self_pct: 50.0,
+                    self_delta_pp: 30.0,
+                    base_inclusive_samples: 20.0,
+                    cand_inclusive_samples: 50.0,
+                    base_inclusive_pct: 20.0,
+                    cand_inclusive_pct: 50.0,
+                    inclusive_delta_pp: 30.0,
+                },
+                ProfileDiffEntry {
+                    function: "cool_fn".to_string(),
+                    file: None,
+                    status: HotspotStatus::Improved,
+                    base_samples: f64::NAN,
+                    cand_samples: f64::NEG_INFINITY,
+                    delta_samples: f64::NAN,
+                    base_pct: f64::INFINITY,
+                    cand_pct: 10.0,
+                    delta_pp: f64::NAN,
+                    base_self_samples: 40.0,
+                    cand_self_samples: 10.0,
+                    base_self_pct: 40.0,
+                    cand_self_pct: 10.0,
+                    self_delta_pp: -30.0,
+                    base_inclusive_samples: 40.0,
+                    cand_inclusive_samples: 10.0,
+                    base_inclusive_pct: 40.0,
+                    cand_inclusive_pct: 10.0,
+                    inclusive_delta_pp: -30.0,
+                },
+            ],
+        };
+
+        for (theme, expected_attr, expected_bg) in [
+            (SvgTheme::Dark, "data-theme=\"dark\"", "#0d1117"),
+            (SvgTheme::Light, "data-theme=\"light\"", "#ffffff"),
+        ] {
+            let html = render_profile_diff_html(&rep, theme);
+            assert!(html.starts_with("<!DOCTYPE html>"));
+            assert!(html.contains(expected_attr));
+            assert!(html.contains(expected_bg));
+            assert!(html.contains("<svg ") && html.contains("</svg>"));
+            assert!(html.contains("viewBox=\"0 0 120 14\""));
+            assert!(!html.contains("<script>"));
+            assert!(
+                html.contains("&lt;script&gt;alert(&#39;p&#39;)&amp;&quot;q&quot;&lt;/script&gt;")
+            );
+            assert!(!html.contains("NaN") && !html.contains("Infinity") && !html.contains("infpp"));
             let without_ns = html.replace("xmlns=\"http://www.w3.org/2000/svg\"", "");
             assert!(!without_ns.contains("http://") && !without_ns.contains("https://"));
         }

@@ -3,13 +3,18 @@ use std::io::Cursor;
 use std::path::Path;
 
 use oa::bisect::{binary_search_first_bad, BisectOutcome, BisectResult, BisectStep};
+use oa::env_audit::{evaluate_env_audit, EnvAuditInputs};
 use oa::guard::{EquivalencePolicy, OutputSnapshot, TamperViolation};
 use oa::heaptrack::{parse_addr2line_line, parse_heaptrack_tsv};
 use oa::html::{
-    escape_html, render_bisect_html, render_compare_html, render_matrix_html, render_session_html,
-    render_trend_html,
+    escape_html, render_bisect_html, render_compare_html, render_matrix_html,
+    render_profile_diff_html, render_session_html, render_trend_html,
 };
 use oa::mcp::serve_rpc;
+use oa::profile_diff::{
+    compare_parsed_profiles, parse_profile_artifact_str, render_profile_diff_markdown,
+    render_profile_diff_text,
+};
 use oa::profiler::{
     parse_go_pprof_mem_top, parse_go_pprof_top, parse_macos_sample, parse_pahole_packable,
     parse_perf_page_faults, parse_perf_report_srcline, parse_v8_cpuprofile, parse_v8_heapprofile,
@@ -26,8 +31,8 @@ use oa::stats::{
     ComparisonStats, SampleSummary,
 };
 use oa::svg::{
-    render_bisect_svg, render_compare_svg, render_matrix_svg, render_session_svg,
-    render_trend_sparkline_svg, SvgChartData, SvgStep, SvgTheme,
+    render_bisect_svg, render_compare_svg, render_matrix_svg, render_profile_hotspot_diff_svg,
+    render_session_svg, render_trend_sparkline_svg, SvgChartData, SvgStep, SvgTheme,
 };
 use oa::trend::{
     parse_snapshot_str, render_trend_csv, render_trend_markdown, render_trend_text, TrendPoint,
@@ -519,6 +524,7 @@ fn fuzz_html_svg_csv_sarif_escaping_and_nonfinite_safety_over_1200_cases() {
                 ratio: f3,
             }],
             warnings: vec![adv_a.clone()],
+            env_warnings: vec![adv_b.clone()],
         };
 
         let cmp_svg = render_compare_svg(&cmp, theme);
@@ -600,6 +606,7 @@ fn fuzz_html_svg_csv_sarif_escaping_and_nonfinite_safety_over_1200_cases() {
                 values: vec![f1, f2],
             }],
             warnings: vec![adv_b.clone()],
+            env_warnings: vec![adv_a.clone()],
         };
         let mat_svg = render_matrix_svg(&mat, theme);
         let mat_html = render_matrix_html(&mat, theme);
@@ -1081,5 +1088,173 @@ fn fuzz_malformed_snapshots_and_trend_renders_over_1500_cases() {
         assert!(md.starts_with("# oa Performance Trend Report"));
         assert!(csv.starts_with("index,label,created_at,"));
         assert!(txt.starts_with("oa trend:"));
+    }
+}
+
+#[test]
+fn fuzz_profile_diff_and_env_audit_over_1500_cases() {
+    let mut rng = Rng::new(0xD1FF_A0D1_7777_4242);
+
+    // 1. 1,000 malformed, truncated, and adversarial folded-stack & JSON profile payloads.
+    let templates = [
+        "",
+        "# comment only\n",
+        "main;parse;lex 42\nmain;parse;parse 10\n",
+        "a;b;c 0\n",
+        "a;b -12\n",
+        "a;b NaN\n",
+        "a;b inf\n",
+        "missing_count_token\n",
+        "{}",
+        "{\"report\":{}}",
+        "{\"profiler\":\"p\",\"wall_ms\":100.0,\"user_ms\":null,\"sys_ms\":null,\"peak_rss_kb\":null,\"peak_alloc_kb\":null,\"bottleneck_class\":\"CPU\",\"diagnosis\":\"d\",\"counters\":null,\"hotspots\":[{\"function\":\"f\",\"file\":\"a.rs\",\"line\":1,\"self_ms\":50.0,\"cum_ms\":60.0,\"self_pct\":50.0,\"cum_pct\":60.0,\"calls\":1,\"in_project\":true,\"snippet\":null}],\"alloc_sites\":[],\"notes\":[]}",
+    ];
+
+    for iter in 0..1000usize {
+        let base = templates[iter % templates.len()];
+        let payload = match iter % 5 {
+            0 => base.to_string(),
+            1 => {
+                let chars: Vec<char> = base.chars().collect();
+                let cut = if chars.is_empty() {
+                    0
+                } else {
+                    rng.next_usize(chars.len() + 1)
+                };
+                chars[..cut].iter().collect()
+            }
+            2 => gen_adversarial_string(&mut rng, 3),
+            3 => format!(
+                "{};{};{} {}\n",
+                gen_adversarial_string(&mut rng, 1).replace(['\n', '\r'], "_"),
+                gen_adversarial_string(&mut rng, 1).replace(['\n', '\r'], "_"),
+                gen_adversarial_string(&mut rng, 1).replace(['\n', '\r'], "_"),
+                if iter % 10 == 0 {
+                    "-5".to_string()
+                } else {
+                    format!("{}", rng.next_usize(10_000) + 1)
+                }
+            ),
+            _ => format!("{base}\n{}", gen_adversarial_string(&mut rng, 2)),
+        };
+
+        if let Ok(parsed) = parse_profile_artifact_str(&payload, "fuzz.prof") {
+            assert!(parsed.total_samples.is_finite() && parsed.total_samples >= 0.0);
+            for m in parsed.functions.values() {
+                assert!(m.self_samples.is_finite() && m.self_samples >= 0.0);
+                assert!(m.inclusive_samples.is_finite() && m.inclusive_samples >= 0.0);
+            }
+        }
+    }
+
+    // 2. 250 adversarial profile-diff comparisons and renders across HTML/SVG/MD/text.
+    for iter in 0..250usize {
+        let fn_a = format!(
+            "fn_a_{}",
+            gen_adversarial_string(&mut rng, 1).replace(['\n', '\r', ';'], "_")
+        );
+        let fn_b = format!(
+            "fn_b_{}",
+            gen_adversarial_string(&mut rng, 1).replace(['\n', '\r', ';'], "_")
+        );
+        let c1 = (rng.next_usize(500) + 1) as f64;
+        let c2 = (rng.next_usize(500) + 1) as f64;
+        let c3 = (rng.next_usize(500) + 1) as f64;
+
+        let base_raw = format!("root;{fn_a} {c1}\nroot;{fn_a};{fn_a} {c2}\n");
+        let cand_raw = format!("root;{fn_a} {c2}\nroot;{fn_b} {c3}\n");
+
+        let base = parse_profile_artifact_str(&base_raw, "base.folded").expect("valid base");
+        let cand = parse_profile_artifact_str(&cand_raw, "cand.folded").expect("valid cand");
+        let inclusive = iter % 2 == 1;
+        let min_delta = if iter % 3 == 0 { 0.0 } else { 0.5 };
+        let theme = if iter % 2 == 0 {
+            SvgTheme::Dark
+        } else {
+            SvgTheme::Light
+        };
+
+        let rep = compare_parsed_profiles(&base, &cand, 10, min_delta, inclusive)
+            .expect("valid profile diff");
+        for e in &rep.entries {
+            assert!(e.base_pct.is_finite() && (0.0..=100.0).contains(&e.base_pct));
+            assert!(e.cand_pct.is_finite() && (0.0..=100.0).contains(&e.cand_pct));
+            assert!(e.delta_pp.is_finite() && (-100.0..=100.0).contains(&e.delta_pp));
+        }
+
+        let txt = render_profile_diff_text(&rep);
+        let md = render_profile_diff_markdown(&rep);
+        let svg = render_profile_hotspot_diff_svg(&rep, theme);
+        let html = render_profile_diff_html(&rep, theme);
+
+        assert!(txt.starts_with("oa profile-diff"));
+        assert!(md.starts_with("### oa profile-diff"));
+        assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>\n"));
+        assert!(!svg.contains("<script>"));
+        assert!(html.starts_with("<!DOCTYPE html>") && !html.contains("<script>"));
+        assert!(!html.contains("NaNpp") && !html.contains("infpp"));
+    }
+
+    // 3. 250 randomized & malformed EnvAuditInputs must never panic and preserve stable == warnings.is_empty().
+    let gov_choices = [
+        "performance",
+        "powersave",
+        "schedutil",
+        "ondemand",
+        "",
+        "  ",
+    ];
+    let turbo_choices = [Some("0"), Some("1"), Some("bad"), None];
+    for iter in 0..250usize {
+        let gov_count = rng.next_usize(5);
+        let cpu_governors = (0..gov_count)
+            .map(|_| rng.pick(&gov_choices).to_string())
+            .collect();
+        let inputs = EnvAuditInputs {
+            logical_cpus: rng.next_usize(17),
+            cpu_governors,
+            intel_no_turbo: rng.pick(&turbo_choices).map(ToString::to_string),
+            cpufreq_boost: rng.pick(&turbo_choices).map(ToString::to_string),
+            proc_loadavg: match iter % 4 {
+                0 => Some(format!(
+                    "{:.2} 0.50 0.25 1/100 10",
+                    rng.next_usize(30) as f64 * 0.5
+                )),
+                1 => Some(gen_adversarial_string(&mut rng, 1)),
+                2 => Some("NaN inf -1.0".to_string()),
+                _ => None,
+            },
+            proc_meminfo: match iter % 4 {
+                0 => Some(format!(
+                    "MemTotal: {} kB\nMemAvailable: {} kB\n",
+                    (rng.next_usize(32) + 1) * 1_048_576,
+                    rng.next_usize(8_000_000)
+                )),
+                1 => Some(gen_adversarial_string(&mut rng, 2)),
+                2 => Some("MemTotal: 0 kB\nMemFree: 100 kB\n".to_string()),
+                _ => None,
+            },
+            proc_cpuinfo: if iter % 3 == 0 {
+                Some(format!(
+                    "flags : fpu {}",
+                    if iter % 2 == 0 { "hypervisor" } else { "avx2" }
+                ))
+            } else {
+                Some(gen_adversarial_string(&mut rng, 1))
+            },
+            dmi_hint: if iter % 3 == 0 {
+                Some(gen_adversarial_string(&mut rng, 1))
+            } else {
+                Some("QEMU Virtual".to_string())
+            },
+            ci_env: if iter % 4 == 0 {
+                Some("GITHUB_ACTIONS".to_string())
+            } else {
+                None
+            },
+            in_container: iter % 5 == 0,
+        };
+        let audit = evaluate_env_audit(&inputs);
+        assert_eq!(audit.stable, audit.warnings.is_empty());
     }
 }
