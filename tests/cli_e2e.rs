@@ -1349,3 +1349,217 @@ fn cli_profile_diff_folded_and_json_all_formats_and_doctor_env_audit() {
     assert!(doc_json["env_audit"]["findings"].is_array());
     assert!(doc_json["env_audit"]["warnings"].is_array());
 }
+
+#[test]
+fn cli_suite_toml_dry_run_filters_budgets_snapshots_and_all_formats() {
+    let py = python_bin();
+    let tmp = TempDir::new("suite_cli");
+
+    let fast_py = tmp.path.join("fast.py");
+    let slow_py = tmp.path.join("slow.py");
+    let diff_py = tmp.path.join("diff.py");
+    fs::write(&fast_py, "print(42)\n").unwrap();
+    fs::write(&slow_py, "import time\ntime.sleep(0.08)\nprint(42)\n").unwrap();
+    fs::write(&diff_py, "print(99)\n").unwrap();
+
+    // 1. Clean passing suite with 2 benchmarks, tags, env, and --save-snapshots.
+    let pass_toml = tmp.path.join("pass.toml");
+    fs::write(
+        &pass_toml,
+        format!(
+            "[defaults]\n\
+             runs = 4\n\
+             warmup = 0\n\
+             metric = \"wall\"\n\
+             threshold = 5.0\n\
+             alpha = 0.05\n\
+             check_output = true\n\
+             env = {{ SUITE_MARKER = \"ok\" }}\n\
+             \n\
+             [[bench]]\n\
+             name = \"parse_fast\"\n\
+             baseline = '{py} fast.py'\n\
+             candidate = '{py} fast.py'\n\
+             max_wall_ms = 60000.0\n\
+             tags = [\"parser\", \"fast\"]\n\
+             \n\
+             [[bench]]\n\
+             name = \"render_fast\"\n\
+             baseline = '{py} fast.py'\n\
+             candidate = '{py} fast.py'\n\
+             tags = [\"render\"]\n"
+        ),
+    )
+    .unwrap();
+
+    // --dry-run with --filter and --tag
+    let dry_out = run_oa(&[
+        "suite",
+        &pass_toml.to_string_lossy(),
+        "--dry-run",
+        "--filter=parse*",
+        "--tag=parser",
+        "--json",
+    ]);
+    assert!(
+        dry_out.status.success(),
+        "suite --dry-run failed: {}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_json: serde_json::Value =
+        serde_json::from_slice(&dry_out.stdout).expect("valid dry-run JSON");
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["passed"], true);
+    assert_eq!(dry_json["total_benches"], 2);
+    assert_eq!(dry_json["selected_benches"], 1);
+    assert_eq!(dry_json["executed_benches"], 0);
+    assert_eq!(dry_json["results"][0]["name"], "parse_fast");
+    assert_eq!(dry_json["results"][0]["status"], "skipped");
+
+    // Live passing suite + --save-snapshots <DIR>
+    let snap_dir = tmp.path.join("snaps");
+    let pass_out = run_oa(&[
+        "suite",
+        &pass_toml.to_string_lossy(),
+        &format!("--save-snapshots={}", snap_dir.display()),
+        "--json",
+    ]);
+    assert!(
+        pass_out.status.success(),
+        "passing suite failed (code {:?}): {}",
+        pass_out.status.code(),
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    let pass_json: serde_json::Value =
+        serde_json::from_slice(&pass_out.stdout).expect("valid pass suite JSON");
+    assert_eq!(pass_json["passed"], true);
+    assert_eq!(pass_json["executed_benches"], 2);
+    let saved_parse = snap_dir.join("parse_fast.json");
+    let saved_render = snap_dir.join("render_fast.json");
+    assert!(saved_parse.is_file(), "parse_fast.json snapshot must exist");
+    assert!(
+        saved_render.is_file(),
+        "render_fast.json snapshot must exist"
+    );
+    let loaded_snap = oa::trend::load_snapshot(&saved_parse).expect("valid saved snapshot");
+    assert_eq!(loaded_snap.label, "parse_fast");
+    assert_eq!(loaded_snap.wall_ms.len(), 4);
+
+    // 2. Multi-failure gating suite: intentional wall regression (OA001), wall+RSS budgets (OA005),
+    //    and stdout SHA-256 mismatch (OA003) + XSS payload inside a benchmark name.
+    let fail_toml = tmp.path.join("fail.toml");
+    fs::write(
+        &fail_toml,
+        format!(
+            "[defaults]\n\
+             runs = 5\n\
+             warmup = 0\n\
+             threshold = 5.0\n\
+             alpha = 0.05\n\
+             check_output = true\n\
+             \n\
+             [[bench]]\n\
+             name = \"regressed_bench\"\n\
+             baseline = '{py} fast.py'\n\
+             candidate = '{py} slow.py'\n\
+             \n\
+             [[bench]]\n\
+             name = \"budget_<script>alert(1)</script>\"\n\
+             baseline = '{py} fast.py'\n\
+             candidate = '{py} fast.py'\n\
+             max_wall_ms = 0.001\n\
+             max_rss_kib = 1\n\
+             \n\
+             [[bench]]\n\
+             name = \"mismatch_bench\"\n\
+             baseline = '{py} fast.py'\n\
+             candidate = '{py} diff.py'\n"
+        ),
+    )
+    .unwrap();
+
+    // SARIF 2.1.0 output must exit code 2 and emit OA001, OA003, and OA005.
+    let sarif_file = tmp.path.join("out").join("suite.sarif");
+    let sarif_out = run_oa(&[
+        "suite",
+        &fail_toml.to_string_lossy(),
+        "--format=sarif",
+        "-o",
+        &sarif_file.to_string_lossy(),
+    ]);
+    assert_eq!(
+        sarif_out.status.code(),
+        Some(2),
+        "failing suite must exit code 2; stderr={}",
+        String::from_utf8_lossy(&sarif_out.stderr)
+    );
+    let sarif_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&sarif_file).expect("read suite.sarif"))
+            .expect("valid SARIF");
+    assert_eq!(sarif_json["version"], "2.1.0");
+    let rule_ids: Vec<&str> = sarif_json["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["ruleId"].as_str())
+        .collect();
+    assert!(
+        rule_ids.contains(&"OA001"),
+        "expected OA001 in {rule_ids:?}"
+    );
+    assert!(
+        rule_ids.contains(&"OA003"),
+        "expected OA003 in {rule_ids:?}"
+    );
+    assert!(
+        rule_ids.contains(&"OA005"),
+        "expected OA005 in {rule_ids:?}"
+    );
+
+    // Offline light HTML dashboard with XSS escaping + --fail-fast check
+    let html_file = tmp.path.join("out").join("suite.html");
+    let html_out = run_oa(&[
+        "suite",
+        &fail_toml.to_string_lossy(),
+        "--filter=budget_*",
+        "--format=html",
+        "--theme=light",
+        "-o",
+        &html_file.to_string_lossy(),
+    ]);
+    assert_eq!(html_out.status.code(), Some(2));
+    let html = fs::read_to_string(&html_file).expect("read suite.html");
+    assert!(html.starts_with("<!DOCTYPE html>"));
+    assert!(html.contains("data-theme=\"light\""));
+    assert!(html.contains("<svg ") && html.contains("</svg>"));
+    assert!(!html.contains("<script>"));
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+    // Markdown and --fail-fast (stops after first failing benchmark, marks rest skipped)
+    let ff_out = run_oa(&[
+        "suite",
+        &fail_toml.to_string_lossy(),
+        "--fail-fast",
+        "--json",
+    ]);
+    assert_eq!(ff_out.status.code(), Some(2));
+    let ff_json: serde_json::Value =
+        serde_json::from_slice(&ff_out.stdout).expect("valid fail-fast JSON");
+    assert_eq!(ff_json["executed_benches"], 1);
+    assert_eq!(ff_json["skipped_count"], 2);
+
+    let md_out = run_oa(&[
+        "suite",
+        &pass_toml.to_string_lossy(),
+        "--filter=parse_fast",
+        "--format=md",
+    ]);
+    assert!(md_out.status.success());
+    let md = String::from_utf8_lossy(&md_out.stdout);
+    assert!(md.contains("# oa Suite Report (`PASS`)") && md.contains("`parse_fast`"));
+
+    // Text output on pass
+    let txt_out = run_oa(&["suite", &pass_toml.to_string_lossy(), "--filter=parse_fast"]);
+    assert!(txt_out.status.success());
+    assert!(String::from_utf8_lossy(&txt_out.stdout).contains("oa suite [PASS]"));
+}

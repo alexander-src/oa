@@ -2770,7 +2770,14 @@ fn run_interleaved_compare(
     pin_core: Option<usize>,
     check_output: bool,
     heap_track: bool,
-) -> Result<(CompareResult, crate::trend::BenchmarkSnapshot), String> {
+) -> Result<
+    (
+        CompareResult,
+        crate::trend::BenchmarkSnapshot,
+        crate::trend::BenchmarkSnapshot,
+    ),
+    String,
+> {
     let min_speedup = validate_min_speedup(min_speedup)?;
     let alpha = validate_alpha(alpha)?;
     let max_rss_regression =
@@ -2968,14 +2975,29 @@ fn run_interleaved_compare(
     } else {
         rss_a_samples.clone()
     };
+    let snap_rss_b: Vec<u64> = if !pair_rss_b.is_empty() {
+        pair_rss_b.iter().map(|&v| v.round() as u64).collect()
+    } else {
+        rss_b_samples.clone()
+    };
+    let host_info = runner::collect_host_info();
     let baseline_snapshot = crate::trend::BenchmarkSnapshot::from_samples(
         label_a.clone(),
         exec_a.to_string(),
         git_sha_a.or_else(|| git::head_sha(dir_a).ok()),
-        runner::collect_host_info(),
+        host_info.clone(),
         wall_a,
         snap_rss,
         Some(sha_a.clone()),
+    )?;
+    let candidate_snapshot = crate::trend::BenchmarkSnapshot::from_samples(
+        label_b.clone(),
+        exec_b.to_string(),
+        git::head_sha(dir_b).ok(),
+        host_info,
+        wall_b,
+        snap_rss_b,
+        Some(sha_b.clone()),
     )?;
 
     Ok((
@@ -2999,6 +3021,7 @@ fn run_interleaved_compare(
             env_warnings: baseline_snapshot.env_warnings.clone(),
         },
         baseline_snapshot,
+        candidate_snapshot,
     ))
 }
 
@@ -3015,7 +3038,7 @@ pub fn compare_commands_with_snapshot(
         Some(p) => PathBuf::from(p),
         None => std::env::current_dir().map_err(|e| format!("failed to get cwd: {e}"))?,
     };
-    run_interleaved_compare(
+    let (res, base_snap, _cand_snap) = run_interleaved_compare(
         &cwd,
         &params.cmd_a,
         params.cmd_a.clone(),
@@ -3035,7 +3058,44 @@ pub fn compare_commands_with_snapshot(
         params.pin_core,
         params.check_output,
         params.heap_track,
-    )
+    )?;
+    Ok((res, base_snap))
+}
+
+/// Runs `compare_commands` and returns the portable `BenchmarkSnapshot` of candidate command B.
+pub(crate) fn compare_commands_with_candidate_snapshot(
+    params: CompareParams,
+    candidate_label: String,
+) -> Result<(CompareResult, crate::trend::BenchmarkSnapshot), String> {
+    let cwd = match params.path {
+        Some(p) => PathBuf::from(p),
+        None => std::env::current_dir().map_err(|e| format!("failed to get cwd: {e}"))?,
+    };
+    let (res, _base_snap, mut cand_snap) = run_interleaved_compare(
+        &cwd,
+        &params.cmd_a,
+        params.cmd_a.clone(),
+        None,
+        &cwd,
+        &params.cmd_b,
+        params.cmd_b.clone(),
+        None,
+        &params.env_vars,
+        params.metric,
+        params.max_rss_regression,
+        params.max_wall_regression,
+        params.pairs,
+        params.warmup,
+        params.min_speedup,
+        params.alpha,
+        params.pin_core,
+        params.check_output,
+        params.heap_track,
+    )?;
+    if !candidate_label.trim().is_empty() {
+        cand_snap.label = candidate_label;
+    }
+    Ok((res, cand_snap))
 }
 
 /// Zero-setup interleaved A/B comparison between two git revisions (or a git revision vs working tree).
@@ -3100,7 +3160,7 @@ pub fn compare_git_revs_with_snapshot(
         }
     }
 
-    run_interleaved_compare(
+    let (res, base_snap, _cand_snap) = run_interleaved_compare(
         &wt_a,
         &params.bench_cmd,
         label_a,
@@ -3120,7 +3180,8 @@ pub fn compare_git_revs_with_snapshot(
         params.pin_core,
         params.check_output,
         params.heap_track,
-    )
+    )?;
+    Ok((res, base_snap))
 }
 
 /// Formats a standalone `oa compare` result as a GitHub-flavored Markdown table.

@@ -16,7 +16,7 @@ use oa::env_audit::AuditSeverity;
 use oa::guard::{hash_prefix, EquivalencePolicy};
 use oa::html::{
     render_bisect_html, render_compare_html, render_matrix_html, render_profile_diff_html,
-    render_trend_html,
+    render_suite_html, render_trend_html,
 };
 use oa::manpage::generate_manpage;
 use oa::mcp;
@@ -37,6 +37,10 @@ use oa::session::{
 };
 use oa::setup;
 use oa::stats::BenchVerdict;
+use oa::suite::{
+    render_suite_markdown, render_suite_sarif, render_suite_text, run_suite, SuiteFormat,
+    SuiteRunParams,
+};
 use oa::svg::{
     render_compare_svg, render_heap_diff_svg, render_matrix_svg, render_profile_diff_svg, SvgTheme,
 };
@@ -68,6 +72,7 @@ COMMANDS:
   diff        Export the clean unified patch between refs/oa/baseline and refs/oa/best
   clean       Remove .oa/ shadow worktrees and session state (preserves working tree edits)
   compare     Standalone interleaved A/B, snapshot, or multi-candidate matrix comparison
+  suite       Run a declarative multi-benchmark suite and budgets from oa.toml
   trend       Analyze longitudinal performance and RSS trends across saved benchmark snapshots
   bisect      Statistically bisect a git commit range to pinpoint the first regressing commit
   demo        Run a 4-second self-contained live demo (Cheat Guard, Equivalence Gate, verified speedup)
@@ -127,6 +132,9 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
         "compare" => println!(
             "USAGE:\n  oa compare <CMD_A> <CMD_B> [CMD_C ...] [OPTIONS]\n  oa compare --git <REV_A>[..<REV_B>] --bench <CMD> [OPTIONS]\n  oa compare --git-refs <R1,R2,R3,...> --bench <CMD> [OPTIONS]\n  oa compare --save-snapshot <FILE> [OPTIONS] -- <CMD>\n  oa compare --baseline-snapshot <FILE> [OPTIONS] -- <CMD>\n\nOPTIONS:\n  --git <REV[..REV2]>          Compare git revision vs working tree (or REV1..REV2 in detached worktrees)\n  --git-refs <R1,R2,...>       Compare 2+ comma-separated git revisions in a balanced round-robin matrix\n  --save-snapshot <FILE>       Save baseline (or single-command) benchmark distribution as portable JSON\n  --baseline-snapshot <FILE>   Compare candidate command against a saved baseline JSON snapshot\n  --label <TEXT>               Label recorded in saved snapshot or candidate output\n  --bench <CMD>                Benchmark command to run in each revision or snapshot mode\n  --build <CMD>                Optional build command run once per worktree before timing\n  --copy <PATH>                Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>              Set environment variable for build and benchmark runs (repeatable)\n  --metric <wall|rss|pareto>   Metric to compare: wall (ms, default), rss (peak KiB), or pareto\n  --max-rss-regression <R>     Reject if peak RSS exceeds R x reference\n  --max-wall-regression <R>    Reject if wall time exceeds R x reference\n  --pairs <N>                  Interleaved A/B pairs, snapshot runs, or matrix rounds (default 10)\n  --warmup <N>                 Warmup runs/pairs/rounds (default 2)\n  --min-speedup <RATIO>        Minimum 95% CI lower bound (default 1.03)\n  --alpha <P>                  Mann-Whitney U alpha (default 0.01)\n  --pin-core <ID>              Pin runs to Linux CPU core via taskset\n  --check-output               Fail if stdout SHA-256 differs from baseline or stored snapshot hash\n  --heap-track                 Linux: capture native peak-live heap diff across A and B\n  --fail-on-regression         Exit non-zero (code 2) if verdict is Slower\n  --markdown                   Emit a paste-ready GitHub Markdown comparison table\n  --no-footer                  Omit the one-line attribution footer from --markdown output\n  --svg <FILE>                 Write a dark/light SVG comparison chart to FILE\n  --diff-svg <FILE>            Write a diverging peak-live heap diff SVG to FILE (requires --heap-track)\n  --html <FILE>                Write a self-contained dark/light HTML report to FILE\n  --theme <dark|light>         Color theme for --svg / --diff-svg / --html (default dark)\n  --csv <FILE>                 Write raw samples as CSV to FILE\n  --sarif <FILE>               Write SARIF 2.1.0 regression/equivalence report to FILE\n  --path <DIR>                 Working directory or git repository path\n  --json                       Emit raw JSON output"
         ),
+        "suite" => println!(
+            "USAGE:\n  oa suite [CONFIG] [OPTIONS]\n\nRuns a declarative multi-benchmark suite defined in CONFIG (defaults to oa.toml).\nExits 0 when all gates pass or 2 when any benchmark fails regression, budget, or output-equivalence checks.\n\nOPTIONS:\n  --config <FILE>                           Path to oa.toml suite config (alternative to positional CONFIG)\n  --filter <NAME_OR_GLOB>                   Run only benchmarks matching name or glob (repeatable)\n  --tag <TAG>                               Run only benchmarks with TAG (repeatable)\n  --dry-run                                 Validate oa.toml and print execution plan without running commands\n  --fail-fast                               Stop after the first failing benchmark\n  --save-snapshots <DIR>                    Save each candidate snapshot to <DIR>/<name>.json for oa trend\n  --format <text|json|md|html|sarif>        Output format (default text; md/markdown accepted)\n  --theme <dark|light>                      Color theme for --format html (default dark)\n  -o, --out <FILE>                          Write suite report to FILE instead of stdout\n  --json                                    Shorthand for --format json"
+        ),
         "trend" => println!(
             "USAGE:\n  oa trend <SNAPSHOT_OR_DIR...> [OPTIONS]\n\nOPTIONS:\n  --sort <time|name|none>              Snapshot ordering: time (default), name, or none (CLI order)\n  --metric <wall|rss|pareto>           Metric tracked for regressions: wall (default), rss, or pareto\n  --threshold <PCT>                    Regression threshold in percent (default 5.0)\n  --alpha <P>                          Mann-Whitney U two-sided alpha threshold (default 0.05)\n  --fail-on-regression                 Exit non-zero (code 2) if any snapshot regresses past threshold\n  --format <text|json|md|csv|html>     Output format (default text; md/markdown accepted)\n  --theme <dark|light>                 Color theme for --format html (default dark)\n  -o, --out <FILE>                     Write trend report to FILE instead of stdout\n  --json                               Shorthand for --format json"
         ),
@@ -149,7 +157,7 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
             "USAGE:\n  oa man [-o|--out <FILE>]\n\nGenerates a groff-clean Unix man(1) roff manual page for oa and writes it to stdout or FILE."
         ),
         "mcp" => println!(
-            "USAGE:\n  oa mcp\n\nRuns the stdio JSON-RPC 2.0 MCP server (exposes 18 tools: oa_init, oa_profile, oa_evaluate, oa_checkpoint, oa_ledger, oa_report, oa_status, oa_compare, oa_compare_matrix, oa_bisect, oa_trend, oa_profile_diff, oa_verify, oa_diff, oa_discover, oa_benchgen, oa_doctor, oa_clean)."
+            "USAGE:\n  oa mcp\n\nRuns the stdio JSON-RPC 2.0 MCP server (exposes 19 tools: oa_init, oa_profile, oa_evaluate, oa_checkpoint, oa_ledger, oa_report, oa_status, oa_compare, oa_compare_matrix, oa_bisect, oa_trend, oa_profile_diff, oa_suite, oa_verify, oa_diff, oa_discover, oa_benchgen, oa_doctor, oa_clean)."
         ),
         _ => return false,
     }
@@ -2223,6 +2231,139 @@ fn run_cli() -> Result<ExitCode, String> {
                 Ok(ExitCode::from(2))
             } else {
                 Ok(ExitCode::SUCCESS)
+            }
+        }
+        "suite" => {
+            let mut config_path: Option<String> = None;
+            let mut filters: Vec<String> = Vec::new();
+            let mut tags: Vec<String> = Vec::new();
+            let mut dry_run = false;
+            let mut fail_fast = false;
+            let mut save_snapshots_dir: Option<String> = None;
+            let mut format = SuiteFormat::Text;
+            let mut theme = SvgTheme::Dark;
+            let mut out_path: Option<String> = None;
+
+            let mut i = 0;
+            let mut after_dd = false;
+            while i < rest.len() {
+                if after_dd {
+                    if config_path.is_some() {
+                        return Err(format!(
+                            "unexpected extra positional argument '{}' for suite",
+                            rest[i]
+                        ));
+                    }
+                    config_path = Some(rest[i].clone());
+                    i += 1;
+                    continue;
+                }
+                if rest[i] == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                let (flag, inline) = split_flag_arg(&rest[i]);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "--config" => {
+                        config_path = Some(take_val(rest, &mut i, inline, "--config")?);
+                    }
+                    "--filter" => {
+                        filters.push(take_val(rest, &mut i, inline, "--filter")?);
+                    }
+                    "--tag" => {
+                        tags.push(take_val(rest, &mut i, inline, "--tag")?);
+                    }
+                    "--dry-run" => {
+                        reject_bool_value(flag, inline)?;
+                        dry_run = true;
+                    }
+                    "--fail-fast" => {
+                        reject_bool_value(flag, inline)?;
+                        fail_fast = true;
+                    }
+                    "--save-snapshots" => {
+                        save_snapshots_dir =
+                            Some(take_val(rest, &mut i, inline, "--save-snapshots")?);
+                    }
+                    "--format" => {
+                        let v = take_val(rest, &mut i, inline, "--format")?;
+                        format = SuiteFormat::parse_str(&v)?;
+                    }
+                    "--theme" => {
+                        let v = take_val(rest, &mut i, inline, "--theme")?;
+                        theme = SvgTheme::parse_str(&v)?;
+                    }
+                    "-o" | "--out" => {
+                        out_path = Some(take_val(rest, &mut i, inline, flag)?);
+                    }
+                    "--json" => {
+                        reject_bool_value(flag, inline)?;
+                        format = SuiteFormat::Json;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown option '{}' for suite", rest[i]));
+                    }
+                    _ => {
+                        if config_path.is_some() {
+                            return Err(format!(
+                                "unexpected extra positional argument '{}' for suite",
+                                rest[i]
+                            ));
+                        }
+                        config_path = Some(rest[i].clone());
+                    }
+                }
+                i += 1;
+            }
+
+            let rep = run_suite(SuiteRunParams {
+                config_path: config_path.unwrap_or_else(|| "oa.toml".to_string()),
+                filters,
+                tags,
+                dry_run,
+                fail_fast,
+                save_snapshots_dir,
+            })?;
+
+            let rendered = match format {
+                SuiteFormat::Text => render_suite_text(&rep),
+                SuiteFormat::Json => format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+                ),
+                SuiteFormat::Markdown => render_suite_markdown(&rep),
+                SuiteFormat::Html => render_suite_html(&rep, theme),
+                SuiteFormat::Sarif => render_suite_sarif(&rep),
+            };
+
+            if let Some(ref file) = out_path {
+                if let Some(parent) = std::path::Path::new(file).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            format!(
+                                "failed to create directory '{}' for suite output: {e}",
+                                parent.display()
+                            )
+                        })?;
+                    }
+                }
+                fs::write(file, &rendered)
+                    .map_err(|e| format!("failed to write suite report to '{file}': {e}"))?;
+                println!("Wrote suite report to {file}");
+            } else {
+                print!("{rendered}");
+            }
+
+            if rep.passed {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(2))
             }
         }
         "bisect" => {

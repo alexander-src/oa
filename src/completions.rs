@@ -48,7 +48,7 @@ _oa_completions() {
         prev="${COMP_WORDS[COMP_CWORD-1]}"
     fi
 
-    local subcommands="init discover benchgen run profile profile-diff evaluate bench checkpoint verify status ledger report diff clean compare trend bisect demo doctor setup completions man mcp help"
+    local subcommands="init discover benchgen run profile profile-diff evaluate bench checkpoint verify status ledger report diff clean compare suite trend bisect demo doctor setup completions man mcp help"
 
     if [ "${COMP_CWORD}" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "${subcommands} --help --version" -- "${cur}") )
@@ -72,6 +72,7 @@ _oa_completions() {
             --format)
                 case "${cmd}" in
                     report) choices="md markdown json svg html csv sarif" ;;
+                    suite) choices="text json md markdown html sarif" ;;
                     trend) choices="text json md markdown csv html" ;;
                     profile-diff) choices="text json md markdown html" ;;
                     diff) choices="patch json stat" ;;
@@ -83,11 +84,11 @@ _oa_completions() {
                     run) choices="claude codex gemini opencode cmd" ;;
                 esac
                 ;;
-            --path)
+            --path|--save-snapshots)
                 COMPREPLY=( $(compgen -d -P "${flag}=" -- "${val}") )
                 return 0
                 ;;
-            --out|--patch|--svg|--diff-svg|--html|--csv|--sarif|--output-file|--lock|--copy|--save-snapshot|--baseline-snapshot)
+            --config|--out|--patch|--svg|--diff-svg|--html|--csv|--sarif|--output-file|--lock|--copy|--save-snapshot|--baseline-snapshot)
                 COMPREPLY=( $(compgen -f -P "${flag}=" -- "${val}") )
                 return 0
                 ;;
@@ -133,6 +134,7 @@ _oa_completions() {
         --format)
             case "${cmd}" in
                 report) COMPREPLY=( $(compgen -W "md markdown json svg html csv sarif" -- "${cur}") ) ;;
+                suite) COMPREPLY=( $(compgen -W "text json md markdown html sarif" -- "${cur}") ) ;;
                 trend) COMPREPLY=( $(compgen -W "text json md markdown csv html" -- "${cur}") ) ;;
                 profile-diff) COMPREPLY=( $(compgen -W "text json md markdown html" -- "${cur}") ) ;;
                 diff) COMPREPLY=( $(compgen -W "patch json stat" -- "${cur}") ) ;;
@@ -146,11 +148,11 @@ _oa_completions() {
             esac
             return 0
             ;;
-        --path)
+        --path|--save-snapshots)
             COMPREPLY=( $(compgen -d -- "${cur}") )
             return 0
             ;;
-        -o|--out|--patch|--svg|--diff-svg|--html|--csv|--sarif|--output-file|--lock|--copy|--save-snapshot|--baseline-snapshot)
+        -o|--config|--out|--patch|--svg|--diff-svg|--html|--csv|--sarif|--output-file|--lock|--copy|--save-snapshot|--baseline-snapshot)
             COMPREPLY=( $(compgen -f -- "${cur}") )
             return 0
             ;;
@@ -212,6 +214,13 @@ _oa_completions() {
         compare)
             COMPREPLY=( $(compgen -W "-a --a --cmd-a -b --b --cmd-b --git --git-refs --save-snapshot --baseline-snapshot --label --bench --build --copy --env --metric --max-rss-regression --max-wall-regression --pairs --warmup --min-speedup --alpha --pin-core --check-output --heap-track --fail-on-regression --markdown --md --no-footer --svg --diff-svg --html --theme --csv --sarif --path --json --help" -- "${cur}") )
             ;;
+        suite)
+            if [[ "${cur}" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--config --filter --tag --dry-run --fail-fast --save-snapshots --format --theme -o --out --json --help" -- "${cur}") )
+            else
+                COMPREPLY=( $(compgen -f -- "${cur}") )
+            fi
+            ;;
         trend)
             if [[ "${cur}" == -* ]]; then
                 COMPREPLY=( $(compgen -W "--sort --metric --threshold --alpha --fail-on-regression --format --theme -o --out --json --help" -- "${cur}") )
@@ -272,6 +281,7 @@ _oa() {
         'diff:Export unified patch between baseline and best'
         'clean:Remove .oa/ shadow worktrees and session state'
         'compare:Standalone interleaved A/B, snapshot, or matrix comparison of commands or git revisions'
+        'suite:Run a declarative multi-benchmark suite and budgets from oa.toml'
         'trend:Analyze longitudinal performance and RSS trends across saved benchmark snapshots'
         'bisect:Statistically bisect a git commit range to find the first regression'
         'demo:Run a self-contained live demo'
@@ -475,6 +485,21 @@ _oa() {
                 '--json[Emit raw JSON output]' \
                 '(-h --help)'{-h,--help}'[Show help]'
             ;;
+        suite)
+            _arguments \
+                '--config=[Path to oa.toml suite config]:file:_files' \
+                '*--filter=[Filter benchmarks by name or glob]:pattern:' \
+                '*--tag=[Filter benchmarks by tag]:tag:' \
+                '--dry-run[Validate config and print execution plan]' \
+                '--fail-fast[Stop after first failing benchmark]' \
+                '--save-snapshots=[Directory to save candidate snapshots]:directory:_directories' \
+                '--format=[Output format]:format:(text json md markdown html sarif)' \
+                '--theme=[Color theme for HTML output]:theme:(dark light)' \
+                '(-o --out)'{-o,--out}'=[Write suite report to file]:file:_files' \
+                '--json[Emit raw JSON output]' \
+                '(-h --help)'{-h,--help}'[Show help]' \
+                '1:config:_files'
+            ;;
         trend)
             _arguments \
                 '--sort=[Snapshot ordering]:sort:(time name none)' \
@@ -567,7 +592,7 @@ fi
 const FISH_COMPLETIONS: &str = r#"# Fish completion for oa (Optimize Anything)
 # Load with: oa completions fish | source
 
-set -l oa_subcommands init discover benchgen run profile profile-diff evaluate bench checkpoint verify status ledger report diff clean compare trend bisect demo doctor setup completions man mcp help
+set -l oa_subcommands init discover benchgen run profile profile-diff evaluate bench checkpoint verify status ledger report diff clean compare suite trend bisect demo doctor setup completions man mcp help
 
 complete -c oa -f
 
@@ -588,6 +613,7 @@ complete -c oa -n "__fish_use_subcommand" -a report -d "Generate Markdown, JSON,
 complete -c oa -n "__fish_use_subcommand" -a diff -d "Export unified patch between baseline and best"
 complete -c oa -n "__fish_use_subcommand" -a clean -d "Remove .oa/ shadow worktrees and session state"
 complete -c oa -n "__fish_use_subcommand" -a compare -d "Standalone interleaved A/B, snapshot, or matrix comparison"
+complete -c oa -n "__fish_use_subcommand" -a suite -d "Run a declarative multi-benchmark suite and budgets from oa.toml"
 complete -c oa -n "__fish_use_subcommand" -a trend -d "Analyze longitudinal performance and RSS trends across snapshots"
 complete -c oa -n "__fish_use_subcommand" -a bisect -d "Statistically bisect a git commit range to find the first regression"
 complete -c oa -n "__fish_use_subcommand" -a demo -d "Run a self-contained live demo"
@@ -770,6 +796,20 @@ complete -c oa -n "__fish_seen_subcommand_from compare" -l path -r -a "(__fish_c
 complete -c oa -n "__fish_seen_subcommand_from compare" -l json -d "Emit raw JSON output"
 complete -c oa -n "__fish_seen_subcommand_from compare" -s h -l help -d "Show help"
 
+# suite
+complete -c oa -n "__fish_seen_subcommand_from suite" -F
+complete -c oa -n "__fish_seen_subcommand_from suite" -l config -r -F -d "Path to oa.toml config"
+complete -c oa -n "__fish_seen_subcommand_from suite" -l filter -r -d "Filter benchmarks by name or glob"
+complete -c oa -n "__fish_seen_subcommand_from suite" -l tag -r -d "Filter benchmarks by tag"
+complete -c oa -n "__fish_seen_subcommand_from suite" -l dry-run -d "Validate oa.toml and print execution plan"
+complete -c oa -n "__fish_seen_subcommand_from suite" -l fail-fast -d "Stop after first failing benchmark"
+complete -c oa -n "__fish_seen_subcommand_from suite" -l save-snapshots -r -d "Directory to save candidate snapshots"
+complete -c oa -n "__fish_seen_subcommand_from suite" -l format -x -a "text json md markdown html sarif" -d "Output format"
+complete -c oa -n "__fish_seen_subcommand_from suite" -l theme -x -a "dark light" -d "Color theme for HTML output"
+complete -c oa -n "__fish_seen_subcommand_from suite" -s o -l out -r -F -d "Write suite report to file"
+complete -c oa -n "__fish_seen_subcommand_from suite" -l json -d "Emit raw JSON output"
+complete -c oa -n "__fish_seen_subcommand_from suite" -s h -l help -d "Show help"
+
 # trend
 complete -c oa -n "__fish_seen_subcommand_from trend" -F
 complete -c oa -n "__fish_seen_subcommand_from trend" -l sort -x -a "time name none" -d "Snapshot ordering"
@@ -877,6 +917,7 @@ mod tests {
             "diff",
             "clean",
             "compare",
+            "suite",
             "trend",
             "bisect",
             "demo",

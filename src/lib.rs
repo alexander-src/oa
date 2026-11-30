@@ -21,5 +21,6 @@ pub mod session;
 pub mod setup;
 pub mod sha256;
 pub mod stats;
+pub mod suite;
 pub mod svg;
 pub mod trend;

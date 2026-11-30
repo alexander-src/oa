@@ -9,9 +9,11 @@ use crate::session::{
     MetricTarget, SessionConfig,
 };
 use crate::stats::BenchVerdict;
+use crate::suite::{SuiteBenchStatus, SuiteReport};
 use crate::svg::{
     render_bisect_svg, render_compare_svg, render_heap_diff_svg, render_matrix_svg,
-    render_profile_hotspot_diff_svg, render_session_svg, render_trend_sparkline_svg, SvgTheme,
+    render_profile_hotspot_diff_svg, render_session_svg, render_suite_svg,
+    render_trend_sparkline_svg, SvgTheme,
 };
 use crate::trend::TrendReport;
 
@@ -1885,6 +1887,201 @@ pub fn render_profile_diff_html(rep: &ProfileDiffReport, theme: SvgTheme) -> Str
     out
 }
 
+/// Renders a self-contained offline dark or light HTML dashboard for `oa suite --format html`.
+pub fn render_suite_html(rep: &SuiteReport, theme: SvgTheme) -> String {
+    let chart_svg = render_suite_svg(rep, theme);
+    let has_chart_rows = rep.results.iter().any(|r| r.wall_delta_pct.is_some());
+    let status_label = if rep.dry_run {
+        "DRY RUN"
+    } else if rep.passed {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    let status_tone = if rep.dry_run {
+        "tone-neutral"
+    } else if rep.passed {
+        "tone-good"
+    } else {
+        "tone-bad"
+    };
+    let fail_total = rep.regressed_count
+        + rep.budget_exceeded_count
+        + rep.output_mismatch_count
+        + rep.error_count;
+    let fail_tone = if fail_total > 0 {
+        "tone-bad"
+    } else {
+        "tone-good"
+    };
+
+    let mut out = String::with_capacity(14_336 + chart_svg.len() + rep.results.len() * 480);
+    write_html_header(
+        &mut out,
+        &format!("oa Suite Report ({status_label}): {}", rep.config_path),
+        &format!(
+            "{}/{} benchmarks selected | Host: {} {} ({}, {} CPUs)",
+            rep.selected_benches,
+            rep.total_benches,
+            rep.host.os,
+            rep.host.arch,
+            rep.host.cpu_model,
+            rep.host.logical_cpus
+        ),
+        theme,
+    );
+
+    out.push_str("    <section class=\"kpi-grid\">\n");
+    let _ = write!(
+        out,
+        "      <div class=\"kpi-card\">\n\
+         <div class=\"kpi-label\">Suite Gate</div>\n\
+         <div class=\"kpi-value {status_tone}\">{status_label}</div>\n\
+         <div class=\"kpi-sub\">{} executed of {} selected</div>\n\
+         </div>\n",
+        rep.executed_benches, rep.selected_benches
+    );
+    let _ = write!(
+        out,
+        "      <div class=\"kpi-card\">\n\
+         <div class=\"kpi-label\">Improved / Passed</div>\n\
+         <div class=\"kpi-value tone-good\">{} / {}</div>\n\
+         <div class=\"kpi-sub\">Verified speedup / within noise</div>\n\
+         </div>\n",
+        rep.improved_count, rep.passed_count
+    );
+    let _ = write!(
+        out,
+        "      <div class=\"kpi-card\">\n\
+         <div class=\"kpi-label\">Gate Failures</div>\n\
+         <div class=\"kpi-value {fail_tone}\">{fail_total}</div>\n\
+         <div class=\"kpi-sub\">{} regressed | {} budget | {} mismatch | {} error</div>\n\
+         </div>\n",
+        rep.regressed_count, rep.budget_exceeded_count, rep.output_mismatch_count, rep.error_count
+    );
+    out.push_str("    </section>\n");
+
+    if has_chart_rows {
+        out.push_str("    <section class=\"chart-wrap\">\n");
+        out.push_str(&chart_svg);
+        out.push_str("    </section>\n");
+    }
+
+    write_warnings_section(&mut out, &rep.env_warnings);
+
+    out.push_str("    <h2>Benchmark Suite Results</h2>\n    <div class=\"table-wrap\">\n");
+    out.push_str(
+        "      <table>\n        <thead>\n          <tr>\n\
+         <th>Status</th>\n\
+         <th>Benchmark</th>\n\
+         <th>Metric</th>\n\
+         <th class=\"num\">Base (ms)</th>\n\
+         <th class=\"num\">Cand (ms)</th>\n\
+         <th class=\"num\">Ratio</th>\n\
+         <th class=\"num\">p-value</th>\n\
+         <th class=\"num\">Peak RSS</th>\n\
+         <th>Budgets &amp; Output</th>\n\
+         </tr>\n        </thead>\n        <tbody>\n",
+    );
+
+    for r in &rep.results {
+        let badge_class = match r.status {
+            SuiteBenchStatus::Improved => "badge-good",
+            SuiteBenchStatus::Passed => "badge-accent",
+            SuiteBenchStatus::Skipped => "badge-neutral",
+            SuiteBenchStatus::Regressed
+            | SuiteBenchStatus::BudgetExceeded
+            | SuiteBenchStatus::OutputMismatch
+            | SuiteBenchStatus::Error => "badge-bad",
+        };
+        let _ = write!(
+            out,
+            "          <tr>\n<td><span class=\"badge {badge_class}\">{}</span></td>\n<td><code>",
+            r.status.label()
+        );
+        write_escaped_html(&mut out, &r.name);
+        out.push_str("</code>");
+        if !r.tags.is_empty() {
+            out.push_str("<div class=\"kpi-sub\">tags: ");
+            write_escaped_html(&mut out, &r.tags.join(", "));
+            out.push_str("</div>");
+        }
+        let _ = write!(out, "</td>\n<td>{:?}</td>\n<td class=\"num\">", r.metric);
+        match r.baseline_median_ms {
+            Some(v) => {
+                let _ = write!(out, "{:.2}", sanitize_non_negative(v));
+            }
+            None => out.push('-'),
+        }
+        out.push_str("</td>\n<td class=\"num\">");
+        match r.candidate_median_ms {
+            Some(v) => {
+                let _ = write!(out, "{:.2}", sanitize_non_negative(v));
+            }
+            None => out.push('-'),
+        }
+        out.push_str("</td>\n<td class=\"num\">");
+        match r.speedup_ratio {
+            Some(v) => {
+                let ratio = sanitize_ratio(v);
+                let tone = ratio_tone_class(ratio);
+                let _ = write!(
+                    out,
+                    "<span class=\"{tone}\"><strong>{ratio:.2}x</strong></span>"
+                );
+            }
+            None => out.push('-'),
+        }
+        out.push_str("</td>\n<td class=\"num\">");
+        match r.mann_whitney_p {
+            Some(p) => {
+                let _ = write!(out, "{:.4}", sanitize_prob(p));
+            }
+            None => out.push('-'),
+        }
+        out.push_str("</td>\n<td class=\"num\">");
+        match r.candidate_peak_rss_kib {
+            Some(kb) => {
+                let _ = write!(out, "{kb} KiB");
+                if let Some(d) = r.rss_delta_pct {
+                    let _ = write!(out, " ({:+.1}%)", sanitize_signed(d));
+                }
+            }
+            None => out.push('-'),
+        }
+        out.push_str("</td>\n<td>");
+        let mut notes: Vec<String> = Vec::new();
+        if let Some(eq) = r.outputs_identical {
+            notes.push(if eq {
+                "output: identical".to_string()
+            } else {
+                "output: DIFFERS".to_string()
+            });
+        }
+        if let Some(w) = r.max_wall_ms {
+            notes.push(format!("wall<={:.1}ms", sanitize_non_negative(w)));
+        }
+        if let Some(m) = r.max_rss_kib {
+            notes.push(format!("rss<={m}KiB"));
+        }
+        if notes.is_empty() {
+            out.push('-');
+        } else {
+            write_escaped_html(&mut out, &notes.join(" | "));
+        }
+        if !r.failure_reasons.is_empty() {
+            out.push_str("<div class=\"kpi-sub tone-bad\">");
+            write_escaped_html(&mut out, &r.failure_reasons.join("; "));
+            out.push_str("</div>");
+        }
+        out.push_str("</td>\n</tr>\n");
+    }
+
+    out.push_str("        </tbody>\n      </table>\n    </div>\n");
+    write_html_footer(&mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -2486,6 +2683,87 @@ mod tests {
                 html.contains("&lt;script&gt;alert(&#39;p&#39;)&amp;&quot;q&quot;&lt;/script&gt;")
             );
             assert!(!html.contains("NaN") && !html.contains("Infinity") && !html.contains("infpp"));
+            let without_ns = html.replace("xmlns=\"http://www.w3.org/2000/svg\"", "");
+            assert!(!without_ns.contains("http://") && !without_ns.contains("https://"));
+        }
+    }
+
+    #[test]
+    fn suite_html_escapes_xss_guards_nonfinite_and_supports_themes() {
+        use crate::suite::SuiteBenchResult;
+
+        let xss = "<script>alert('s')&\"q\"</script>";
+        let rep = SuiteReport {
+            config_path: format!("oa-{xss}.toml"),
+            host: sample_host(xss),
+            dry_run: false,
+            passed: false,
+            total_benches: 1,
+            selected_benches: 1,
+            executed_benches: 1,
+            improved_count: 0,
+            passed_count: 0,
+            regressed_count: 0,
+            budget_exceeded_count: 1,
+            output_mismatch_count: 0,
+            error_count: 0,
+            skipped_count: 0,
+            results: vec![SuiteBenchResult {
+                name: format!("bench_{xss}"),
+                status: SuiteBenchStatus::BudgetExceeded,
+                passed: false,
+                metric: MetricTarget::Wall,
+                runs: 5,
+                warmup: 1,
+                threshold: 5.0,
+                alpha: 0.05,
+                check_output: true,
+                baseline: Some("echo a".into()),
+                baseline_snapshot: None,
+                candidate: "echo b".into(),
+                tags: vec![format!("tag_{xss}")],
+                max_wall_ms: Some(f64::NAN),
+                max_rss_kib: Some(1024),
+                verdict: Some(BenchVerdict::Slower),
+                baseline_median_ms: Some(f64::INFINITY),
+                candidate_median_ms: Some(f64::NAN),
+                wall_delta_pct: Some(f64::INFINITY),
+                speedup_ratio: Some(f64::NAN),
+                ci95_low: Some(f64::NAN),
+                ci95_high: Some(f64::INFINITY),
+                mann_whitney_p: Some(f64::NAN),
+                baseline_peak_rss_kib: Some(1024),
+                candidate_peak_rss_kib: Some(2048),
+                rss_delta_pct: Some(f64::INFINITY),
+                outputs_identical: Some(true),
+                stdout_sha256_a: Some("abcd".into()),
+                stdout_sha256_b: Some("abcd".into()),
+                wall_regressed: false,
+                rss_regressed: false,
+                wall_budget_exceeded: true,
+                rss_budget_exceeded: true,
+                output_mismatch: false,
+                failure_reasons: vec![format!("budget {xss}")],
+                warnings: Vec::new(),
+                snapshot_path: None,
+            }],
+            env_warnings: vec![format!("env {xss}")],
+        };
+
+        for (theme, expected_attr, expected_bg) in [
+            (SvgTheme::Dark, "data-theme=\"dark\"", "#0d1117"),
+            (SvgTheme::Light, "data-theme=\"light\"", "#ffffff"),
+        ] {
+            let html = render_suite_html(&rep, theme);
+            assert!(html.starts_with("<!DOCTYPE html>"));
+            assert!(html.contains(expected_attr));
+            assert!(html.contains(expected_bg));
+            assert!(html.contains("<svg ") && html.contains("</svg>"));
+            assert!(!html.contains("<script>"));
+            assert!(
+                html.contains("&lt;script&gt;alert(&#39;s&#39;)&amp;&quot;q&quot;&lt;/script&gt;")
+            );
+            assert!(!html.contains("NaN") && !html.contains("Infinity") && !html.contains("inf%"));
             let without_ns = html.replace("xmlns=\"http://www.w3.org/2000/svg\"", "");
             assert!(!without_ns.contains("http://") && !without_ns.contains("https://"));
         }
