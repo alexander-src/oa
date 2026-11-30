@@ -2,6 +2,18 @@
 
 All notable changes to `oa` are documented in this file.
 
+## [0.15.0] - 2026-11-30
+
+### Standards-compliant JUnit XML reports and GitHub Action `junit-path`
+- Added a zero-dependency XML 1.0 JUnit renderer (`src/junit.rs`) with strict XML 1.0 entity escaping, illegal control-character stripping (`0x00..0x08`, `0x0B`, `0x0C`, `0x0E..0x1F`, `0xFFFE`, `0xFFFF`), non-finite float guards, and deterministic `<testsuites>/<testsuite>/<testcase>` output with `<properties>` (wall speedup, RSS delta, 95% CI, Mann-Whitney p-value, output SHA-256) and `<failure type="OA001..OA005">` / `<skipped>` elements (#38).
+- Wired `--format junit` and sidecar `--junit <FILE>` across `oa compare` (including new `--matrix`, `--format`, and `-o|--out`), `oa suite` (recording filtered-out, dry-run, and fail-fast benchmarks as `<skipped>`), `oa trend`, and `oa report`, plus `format: "junit"` on MCP tool `oa_suite`, synced across Bash/Zsh/Fish/PowerShell completions, `oa man`, and `README.md` (#38).
+- Extended `action.yml` with zero-injection `junit-path` input and output wired strictly through `env: OA_JUNIT_PATH` across `verify`, `suite`, `compare`, `git-compare`, `baseline-snapshot`, and `save-snapshot` modes, backed by Python `xml.etree.ElementTree` CLI E2E validation and 1,500-case adversarial JUnit fuzz tests (#38).
+
+### Complete `oa trend` export parity and streaming `oa profile-diff` speedup
+- Added SARIF 2.1.0 output (`--format sarif`, `render_trend_sarif`) to `oa trend` emitting `OA001` (wall regression), `OA002` (peak RSS regression), and `OA003` (stdout SHA-256 divergence warning) findings with per-snapshot artifact URIs, hardened RFC 4180 CSV non-finite float sanitization, added `--csv`, `--html`, and `--sarif` sidecars alongside `--junit`, exposed `format` and `theme` on MCP tool `oa_trend`, and updated Bash/Zsh/Fish/PowerShell completions and `oa man` (#39).
+- Optimized `oa profile-diff` (`src/profile_diff.rs`) with a 64 KiB chunked streaming folded-stack reader, zero-unsafe `FxHashMap` with borrowed `&str` cache-hit lookups, reusable frame-offset buffer with inline <=24-frame deduplication, fast ASCII unsigned integer count parsing, direct folded-to-folded diffing, two-pointer sorted `BTreeMap` merging, and `O(N + K log K)` `select_nth_unstable_by` top-K selection (#39).
+- Verified with `oa compare --pairs 9 --warmup 2 --check-output` on a 60,000-line / 360k-frame folded-stack pair (2 x 8.9 MB, 100% SHA-256 identical across HTML, JSON, and text): `--metric wall` improved from `90.02 ms` to `21.95 ms` (`4.16x` paired, 95% CI `[4.08x, 4.20x]`, `p = 0.0004`, Peak RSS `-13.3%`), while `--metric pareto --heap-track` reduced peak live heap by `93.4%` (`9,593.2 KiB` -> `634.4 KiB`) and total heap churn by `98.7%` (`87,039.2 KiB` -> `1,139.3 KiB`) (#39).
+
 ## [0.14.0] - 2026-11-30
 
 ### Side-by-side profile hotspot diffing (`oa profile-diff`) and host stability audit (`env_audit`)
