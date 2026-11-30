@@ -1019,6 +1019,58 @@ fn mcp_matrix_bisect_trend_and_snapshots() {
     assert_eq!(trend_json["latest_label"], "v2");
     assert_eq!(trend_json["points"].as_array().unwrap().len(), 2);
 
+    // 3b. Live oa_trend with format="csv" and format="sarif"
+    let trend_csv_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 601,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_trend",
+                "arguments": {
+                    "paths": [snap1.to_string_lossy(), snap2.to_string_lossy()],
+                    "sort": "none",
+                    "format": "csv"
+                }
+            }
+        }),
+    );
+    assert_eq!(trend_csv_resp["result"]["isError"], false);
+    let trend_csv = trend_csv_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(trend_csv.starts_with("index,label,created_at,git_sha,"));
+    assert_eq!(trend_csv.lines().count(), 3);
+
+    let trend_sarif_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 602,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_trend",
+                "arguments": {
+                    "paths": [snap1.to_string_lossy(), snap2.to_string_lossy()],
+                    "sort": "none",
+                    "format": "sarif"
+                }
+            }
+        }),
+    );
+    assert_eq!(trend_sarif_resp["result"]["isError"], false);
+    let trend_sarif: Value = serde_json::from_str(
+        trend_sarif_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(trend_sarif["version"], "2.1.0");
+    assert!(trend_sarif["runs"][0]["results"].is_array());
+
     // 4. Live oa_bisect over the 3-commit repo (deterministic check_output culprit)
     let bisect_resp = send_recv(
         &mut stdin,

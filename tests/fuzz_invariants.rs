@@ -1085,6 +1085,8 @@ fn fuzz_malformed_snapshots_and_trend_renders_over_1500_cases() {
         let md = render_trend_markdown(&rep);
         let csv = render_trend_csv(&rep);
         let txt = render_trend_text(&rep);
+        let sarif = oa::trend::render_trend_sarif(&rep);
+        let junit = oa::junit::render_trend_junit(&rep);
 
         assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>\n"));
         assert!(!svg.contains("<script>"));
@@ -1093,6 +1095,16 @@ fn fuzz_malformed_snapshots_and_trend_renders_over_1500_cases() {
         assert!(md.starts_with("# oa Performance Trend Report"));
         assert!(csv.starts_with("index,label,created_at,"));
         assert!(txt.starts_with("oa trend:"));
+        let sarif_val: serde_json::Value =
+            serde_json::from_str(&sarif).expect("valid trend SARIF JSON");
+        assert_eq!(sarif_val["version"], "2.1.0");
+        assert!(junit.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
+        assert!(junit.ends_with("</testsuites>\n"));
+        assert!(!junit.contains("<script>"));
+        assert!(junit.chars().all(|c| matches!(
+            c as u32,
+            0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+        )));
     }
 }
 

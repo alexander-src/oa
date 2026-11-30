@@ -78,7 +78,7 @@ _oa_completions() {
                     report) choices="md markdown json svg html csv sarif junit" ;;
                     compare) choices="text json md markdown sarif junit" ;;
                     suite) choices="text json md markdown html sarif junit" ;;
-                    trend) choices="text json md markdown csv html junit" ;;
+                    trend) choices="text json md markdown csv html sarif junit" ;;
                     profile-diff) choices="text json md markdown html" ;;
                     diff) choices="patch json stat" ;;
                 esac
@@ -141,7 +141,7 @@ _oa_completions() {
                 report) COMPREPLY=( $(compgen -W "md markdown json svg html csv sarif junit" -- "${cur}") ) ;;
                 compare) COMPREPLY=( $(compgen -W "text json md markdown sarif junit" -- "${cur}") ) ;;
                 suite) COMPREPLY=( $(compgen -W "text json md markdown html sarif junit" -- "${cur}") ) ;;
-                trend) COMPREPLY=( $(compgen -W "text json md markdown csv html junit" -- "${cur}") ) ;;
+                trend) COMPREPLY=( $(compgen -W "text json md markdown csv html sarif junit" -- "${cur}") ) ;;
                 profile-diff) COMPREPLY=( $(compgen -W "text json md markdown html" -- "${cur}") ) ;;
                 diff) COMPREPLY=( $(compgen -W "patch json stat" -- "${cur}") ) ;;
             esac
@@ -229,7 +229,7 @@ _oa_completions() {
             ;;
         trend)
             if [[ "${cur}" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--sort --metric --threshold --alpha --fail-on-regression --format --junit --theme -o --out --json --help" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "--sort --metric --threshold --alpha --fail-on-regression --format --csv --html --sarif --junit --theme -o --out --json --help" -- "${cur}") )
             else
                 COMPREPLY=( $(compgen -f -- "${cur}") )
             fi
@@ -523,7 +523,10 @@ _oa() {
                 '--threshold=[Regression threshold in percent]:pct:' \
                 '--alpha=[Mann-Whitney U alpha threshold]:alpha:' \
                 '--fail-on-regression[Exit code 2 if any snapshot regresses]' \
-                '--format=[Output format]:format:(text json md markdown csv html junit)' \
+                '--format=[Output format]:format:(text json md markdown csv html sarif junit)' \
+                '--csv=[Also write RFC 4180 CSV report]:file:_files' \
+                '--html=[Also write offline HTML report]:file:_files' \
+                '--sarif=[Also write SARIF 2.1.0 report]:file:_files' \
                 '--junit=[Also write JUnit XML report]:file:_files' \
                 '--theme=[Color theme for HTML output]:theme:(dark light)' \
                 '(-o --out)'{-o,--out}'=[Write trend report to file]:file:_files' \
@@ -844,7 +847,10 @@ complete -c oa -n "__fish_seen_subcommand_from trend" -l metric -x -a "wall rss 
 complete -c oa -n "__fish_seen_subcommand_from trend" -l threshold -r -d "Regression threshold in percent"
 complete -c oa -n "__fish_seen_subcommand_from trend" -l alpha -r -d "Mann-Whitney U alpha"
 complete -c oa -n "__fish_seen_subcommand_from trend" -l fail-on-regression -d "Exit code 2 if any snapshot regresses"
-complete -c oa -n "__fish_seen_subcommand_from trend" -l format -x -a "text json md markdown csv html junit" -d "Output format"
+complete -c oa -n "__fish_seen_subcommand_from trend" -l format -x -a "text json md markdown csv html sarif junit" -d "Output format"
+complete -c oa -n "__fish_seen_subcommand_from trend" -l csv -r -F -d "Also write RFC 4180 CSV report"
+complete -c oa -n "__fish_seen_subcommand_from trend" -l html -r -F -d "Also write offline HTML report"
+complete -c oa -n "__fish_seen_subcommand_from trend" -l sarif -r -F -d "Also write SARIF 2.1.0 report"
 complete -c oa -n "__fish_seen_subcommand_from trend" -l junit -r -F -d "Also write JUnit XML report"
 complete -c oa -n "__fish_seen_subcommand_from trend" -l theme -x -a "dark light" -d "Color theme for HTML output"
 complete -c oa -n "__fish_seen_subcommand_from trend" -s o -l out -r -F -d "Write trend report to file"
@@ -963,7 +969,7 @@ Register-ArgumentCompleter -Native -CommandName oa -ScriptBlock {
         'clean'        = @('--refs', '--path', '--json', '--help')
         'compare'      = @('-a', '--a', '--cmd-a', '-b', '--b', '--cmd-b', '--matrix', '--git', '--git-refs', '--save-snapshot', '--baseline-snapshot', '--label', '--bench', '--build', '--copy', '--env', '--metric', '--max-rss-regression', '--max-wall-regression', '--pairs', '--warmup', '--min-speedup', '--alpha', '--pin-core', '--check-output', '--heap-track', '--fail-on-regression', '--format', '-o', '--out', '--markdown', '--md', '--no-footer', '--svg', '--diff-svg', '--html', '--theme', '--csv', '--sarif', '--junit', '--path', '--json', '--help')
         'suite'        = @('--init', '--force', '--config', '--filter', '--tag', '--dry-run', '--fail-fast', '--save-snapshots', '--format', '--html', '--sarif', '--junit', '--theme', '-o', '--out', '--json', '--help')
-        'trend'        = @('--sort', '--metric', '--threshold', '--alpha', '--fail-on-regression', '--format', '--junit', '--theme', '-o', '--out', '--json', '--help')
+        'trend'        = @('--sort', '--metric', '--threshold', '--alpha', '--fail-on-regression', '--format', '--csv', '--html', '--sarif', '--junit', '--theme', '-o', '--out', '--json', '--help')
         'bisect'       = @('--good', '--bad', '--bench', '--build', '--runs', '--warmup', '--threshold', '--alpha', '--max-rss-regression', '--check-output', '--pin-core', '--copy', '--env', '--markdown', '--html', '--theme', '--path', '--json', '--help')
         'demo'         = @('--json', '--help')
         'doctor'       = @('--json', '--help')
@@ -1011,7 +1017,7 @@ Register-ArgumentCompleter -Native -CommandName oa -ScriptBlock {
                     'report'       { return @('md', 'markdown', 'json', 'svg', 'html', 'csv', 'sarif', 'junit') }
                     'compare'      { return @('text', 'json', 'md', 'markdown', 'sarif', 'junit') }
                     'suite'        { return @('text', 'json', 'md', 'markdown', 'html', 'sarif', 'junit') }
-                    'trend'        { return @('text', 'json', 'md', 'markdown', 'csv', 'html', 'junit') }
+                    'trend'        { return @('text', 'json', 'md', 'markdown', 'csv', 'html', 'sarif', 'junit') }
                     'profile-diff' { return @('text', 'json', 'md', 'markdown', 'html') }
                     'diff'         { return @('patch', 'json', 'stat') }
                     default        { return @() }
