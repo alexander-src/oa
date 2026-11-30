@@ -6,18 +6,20 @@ use std::process::ExitCode;
 
 use oa::autorun::{run_autonomous_loop, AutoRunParams};
 use oa::benchgen::{generate_benchmark, BenchGenParams};
+use oa::bisect::{bisect_regression, render_bisect_markdown, BisectOutcome, BisectParams};
 use oa::completions::{generate_completions, Shell};
 use oa::demo;
 use oa::discover::discover_repo;
 use oa::doctor;
 use oa::guard::{hash_prefix, EquivalencePolicy};
-use oa::html::{render_compare_html, render_matrix_html};
+use oa::html::{render_bisect_html, render_compare_html, render_matrix_html};
 use oa::mcp;
 use oa::session::{
     checkpoint_session, clean_session, compare_commands, compare_git_matrix, compare_git_revs,
     compare_matrix, evaluate_session, export_diff, get_ledger, init_session, parse_env_pair,
-    profile_session, render_compare_csv, render_compare_markdown_with_footer, render_html_report,
-    render_markdown_report, render_matrix_csv, render_matrix_markdown_with_footer,
+    profile_session, render_compare_csv, render_compare_markdown_with_footer, render_compare_sarif,
+    render_csv_report, render_html_report, render_markdown_report, render_matrix_csv,
+    render_matrix_markdown_with_footer, render_matrix_sarif, render_sarif_report,
     render_svg_report, session_status, verify_session, CheckpointAction, CheckpointParams,
     CompareGitMatrixParams, CompareGitParams, CompareMatrixParams, CompareParams, EvalVerdict,
     EvaluateParams, InitParams, MetricTarget, ProfileParams, VerifyParams,
@@ -45,10 +47,11 @@ COMMANDS:
   verify      Fresh end-to-end verification of HEAD vs baseline (CI / PR gate, non-zero exit on fail)
   status      Inspect live session health, Cheat Guard locks, cumulative gain, and diff stat
   ledger      Inspect the experiment ledger, Pareto frontier, and dead ends
-  report      Generate a PR-ready Markdown, JSON, HTML, or dark/light SVG chart report
+  report      Generate a PR-ready Markdown, JSON, HTML, CSV, SARIF 2.1.0, or dark/light SVG report
   diff        Export the clean unified patch between refs/oa/baseline and refs/oa/best
   clean       Remove .oa/ shadow worktrees and session state (preserves working tree edits)
   compare     Standalone interleaved A/B or multi-candidate matrix comparison (no session required)
+  bisect      Statistically bisect a git commit range to pinpoint the first regressing commit
   demo        Run a 4-second self-contained live demo (Cheat Guard, Equivalence Gate, verified speedup)
   doctor      Inspect local profilers (Python, Node, Go, perf, sample), RSS, and agent configs
   setup       Register the oa MCP server and SKILL.md for Claude Code, Antigravity, Cursor, Codex, Gemini CLI
@@ -76,7 +79,7 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
             "USAGE:\n  oa ledger [--path <DIR>] [--json]"
         ),
         "report" => println!(
-            "USAGE:\n  oa report [--format md|json|svg|html] [--theme dark|light] [--out <FILE>] [--path <DIR>]"
+            "USAGE:\n  oa report [--format md|markdown|json|svg|html|csv|sarif] [--theme dark|light] [--out <FILE>] [--path <DIR>]"
         ),
         "diff" => println!(
             "USAGE:\n  oa diff [--format patch|json|stat] [--out <FILE>] [--stat] [--path <DIR>] [--json]\n\nExports the unified git diff between refs/oa/baseline and refs/oa/best."
@@ -100,7 +103,10 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
             "USAGE:\n  oa status [--path <DIR>] [--json]"
         ),
         "compare" => println!(
-            "USAGE:\n  oa compare <CMD_A> <CMD_B> [CMD_C ...] [OPTIONS]\n  oa compare --git <REV_A>[..<REV_B>] --bench <CMD> [OPTIONS]\n  oa compare --git-refs <R1,R2,R3,...> --bench <CMD> [OPTIONS]\n\nOPTIONS:\n  --git <REV[..REV2]>        Compare git revision vs working tree (or REV1..REV2 in detached worktrees)\n  --git-refs <R1,R2,...>     Compare 2+ comma-separated git revisions in a balanced round-robin matrix\n  --bench <CMD>              Benchmark command to run in each revision (required with --git / --git-refs)\n  --build <CMD>              Optional build command run once per worktree before timing\n  --copy <PATH>              Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>            Set environment variable for build and benchmark runs (repeatable)\n  --metric <wall|rss|pareto> Metric to compare: wall (ms, default), rss (peak KiB), or pareto\n  --max-rss-regression <R>   Reject if peak RSS exceeds R x reference\n  --max-wall-regression <R>  Reject if wall time exceeds R x reference\n  --pairs <N>                Interleaved A/B pairs or matrix rounds (default 10)\n  --warmup <N>               Warmup pairs or rounds (default 2)\n  --min-speedup <RATIO>      Minimum 95% CI lower bound (default 1.03)\n  --alpha <P>                Mann-Whitney U alpha (default 0.01)\n  --pin-core <ID>            Pin runs to Linux CPU core via taskset\n  --check-output             Fail if stdout SHA-256 differs from baseline\n  --heap-track               Linux: capture native peak-live heap diff across A and B\n  --fail-on-regression       Exit non-zero (code 2) if verdict is Slower\n  --markdown                 Emit a paste-ready GitHub Markdown comparison table\n  --no-footer                Omit the one-line attribution footer from --markdown output\n  --svg <FILE>               Write a dark/light SVG comparison chart to FILE\n  --diff-svg <FILE>          Write a diverging peak-live heap diff SVG to FILE (requires --heap-track)\n  --html <FILE>              Write a self-contained dark/light HTML report to FILE\n  --theme <dark|light>       Color theme for --svg / --diff-svg / --html (default dark)\n  --csv <FILE>               Write raw interleaved samples as CSV to FILE\n  --path <DIR>               Working directory or git repository path\n  --json                     Emit raw JSON output"
+            "USAGE:\n  oa compare <CMD_A> <CMD_B> [CMD_C ...] [OPTIONS]\n  oa compare --git <REV_A>[..<REV_B>] --bench <CMD> [OPTIONS]\n  oa compare --git-refs <R1,R2,R3,...> --bench <CMD> [OPTIONS]\n\nOPTIONS:\n  --git <REV[..REV2]>        Compare git revision vs working tree (or REV1..REV2 in detached worktrees)\n  --git-refs <R1,R2,...>     Compare 2+ comma-separated git revisions in a balanced round-robin matrix\n  --bench <CMD>              Benchmark command to run in each revision (required with --git / --git-refs)\n  --build <CMD>              Optional build command run once per worktree before timing\n  --copy <PATH>              Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>            Set environment variable for build and benchmark runs (repeatable)\n  --metric <wall|rss|pareto> Metric to compare: wall (ms, default), rss (peak KiB), or pareto\n  --max-rss-regression <R>   Reject if peak RSS exceeds R x reference\n  --max-wall-regression <R>  Reject if wall time exceeds R x reference\n  --pairs <N>                Interleaved A/B pairs or matrix rounds (default 10)\n  --warmup <N>               Warmup pairs or rounds (default 2)\n  --min-speedup <RATIO>      Minimum 95% CI lower bound (default 1.03)\n  --alpha <P>                Mann-Whitney U alpha (default 0.01)\n  --pin-core <ID>            Pin runs to Linux CPU core via taskset\n  --check-output             Fail if stdout SHA-256 differs from baseline\n  --heap-track               Linux: capture native peak-live heap diff across A and B\n  --fail-on-regression       Exit non-zero (code 2) if verdict is Slower\n  --markdown                 Emit a paste-ready GitHub Markdown comparison table\n  --no-footer                Omit the one-line attribution footer from --markdown output\n  --svg <FILE>               Write a dark/light SVG comparison chart to FILE\n  --diff-svg <FILE>          Write a diverging peak-live heap diff SVG to FILE (requires --heap-track)\n  --html <FILE>              Write a self-contained dark/light HTML report to FILE\n  --theme <dark|light>       Color theme for --svg / --diff-svg / --html (default dark)\n  --csv <FILE>               Write raw interleaved samples as CSV to FILE\n  --sarif <FILE>             Write SARIF 2.1.0 regression/equivalence report to FILE\n  --path <DIR>               Working directory or git repository path\n  --json                     Emit raw JSON output"
+        ),
+        "bisect" => println!(
+            "USAGE:\n  oa bisect --good <REF> --bad <REF> --bench <CMD> [OPTIONS]\n\nOPTIONS:\n  --good <REF>               Known-good ancestor git revision (required)\n  --bad <REF>                Known-bad descendant git revision (required)\n  --bench <CMD>              Benchmark command executed per candidate commit (required)\n  --build <CMD>              Optional build command executed once per checked-out commit\n  --runs <N>                 Interleaved good-vs-commit runs per step (default 7, min 4)\n  --warmup <N>               Interleaved warmup pairs per step (default 1)\n  --threshold <PCT>          Wall-time regression threshold in percent (default 5.0)\n  --alpha <P>                Mann-Whitney U two-sided alpha threshold (default 0.05)\n  --max-rss-regression <PCT> Flag peak RSS regressions exceeding PCT percent\n  --check-output             Flag stdout SHA-256 divergence from --good as a regression\n  --pin-core <ID>            Pin runs to Linux CPU core via taskset\n  --copy <PATH>              Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>            Set environment variable for build and benchmark runs (repeatable)\n  --markdown <FILE>          Write a Markdown bisection report to FILE\n  --html <FILE>              Write a self-contained dark/light HTML bisection report to FILE\n  --theme <dark|light>       Color theme for --html (default dark)\n  --path <DIR>               Git repository directory\n  --json                     Emit raw JSON output"
         ),
         "demo" => println!(
             "USAGE:\n  oa demo [--json]\n\nRuns a self-contained 4-second demo in a temporary git repository and cleans up on exit."
@@ -852,6 +858,14 @@ fn run_cli() -> Result<ExitCode, String> {
                         format = "html".to_string();
                         out_path = Some(take_val(rest, &mut i, inline, "--html")?);
                     }
+                    "--csv" => {
+                        format = "csv".to_string();
+                        out_path = Some(take_val(rest, &mut i, inline, "--csv")?);
+                    }
+                    "--sarif" => {
+                        format = "sarif".to_string();
+                        out_path = Some(take_val(rest, &mut i, inline, "--sarif")?);
+                    }
                     "--out" => out_path = Some(take_val(rest, &mut i, inline, "--out")?),
                     "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
                     _ => return Err(format!("unknown option '{}' for report", rest[i])),
@@ -866,10 +880,12 @@ fn run_cli() -> Result<ExitCode, String> {
                 }
                 "svg" => render_svg_report(path.as_deref(), theme)?,
                 "html" => render_html_report(path.as_deref(), theme)?,
+                "csv" => render_csv_report(path.as_deref())?,
+                "sarif" => render_sarif_report(path.as_deref())?,
                 "md" | "markdown" => render_markdown_report(path.as_deref())?,
                 _ => {
                     return Err(format!(
-                        "invalid --format '{format}' for report: expected md, markdown, json, svg, or html"
+                        "invalid --format '{format}' for report: expected md, markdown, json, svg, html, csv, or sarif"
                     ));
                 }
             };
@@ -1223,6 +1239,7 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut html_path = None;
             let mut theme = SvgTheme::Dark;
             let mut csv_path = None;
+            let mut sarif_path = None;
             let mut path = None;
             let mut as_json = false;
 
@@ -1335,6 +1352,7 @@ fn run_cli() -> Result<ExitCode, String> {
                         theme = SvgTheme::parse_str(&v)?;
                     }
                     "--csv" => csv_path = Some(take_val(rest, &mut i, inline, "--csv")?),
+                    "--sarif" => sarif_path = Some(take_val(rest, &mut i, inline, "--sarif")?),
                     "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
                     "--json" => {
                         reject_bool_value(flag, inline)?;
@@ -1442,6 +1460,11 @@ fn run_cli() -> Result<ExitCode, String> {
                     fs::write(file, &csv)
                         .map_err(|e| format!("failed to write CSV samples to '{file}': {e}"))?;
                 }
+                if let Some(ref file) = sarif_path {
+                    let sarif = render_matrix_sarif(&res);
+                    fs::write(file, &sarif)
+                        .map_err(|e| format!("failed to write SARIF report to '{file}': {e}"))?;
+                }
 
                 if as_json {
                     println!(
@@ -1512,6 +1535,9 @@ fn run_cli() -> Result<ExitCode, String> {
                     }
                     if let Some(ref file) = csv_path {
                         println!("CSV     : {file}");
+                    }
+                    if let Some(ref file) = sarif_path {
+                        println!("SARIF   : {file}");
                     }
                     for w in &res.warnings {
                         println!("Warning : {w}");
@@ -1625,6 +1651,11 @@ fn run_cli() -> Result<ExitCode, String> {
                 fs::write(file, &csv)
                     .map_err(|e| format!("failed to write CSV samples to '{file}': {e}"))?;
             }
+            if let Some(ref file) = sarif_path {
+                let sarif = render_compare_sarif(&res);
+                fs::write(file, &sarif)
+                    .map_err(|e| format!("failed to write SARIF report to '{file}': {e}"))?;
+            }
 
             if as_json {
                 println!(
@@ -1717,6 +1748,9 @@ fn run_cli() -> Result<ExitCode, String> {
                 if let Some(ref file) = csv_path {
                     println!("CSV     : {file}");
                 }
+                if let Some(ref file) = sarif_path {
+                    println!("SARIF   : {file}");
+                }
                 for w in &res.warnings {
                     println!("Warning : {w}");
                 }
@@ -1726,6 +1760,199 @@ fn run_cli() -> Result<ExitCode, String> {
             } else {
                 Ok(ExitCode::SUCCESS)
             }
+        }
+        "bisect" => {
+            let mut good_ref = None;
+            let mut bad_ref = None;
+            let mut bench_cmd = None;
+            let mut build_cmd = None;
+            let mut copy_files = Vec::new();
+            let mut env_vars = Vec::new();
+            let mut runs = 7usize;
+            let mut warmup = 1usize;
+            let mut threshold_pct = 5.0f64;
+            let mut alpha = 0.05f64;
+            let mut max_rss_regression_pct = None;
+            let mut pin_core = None;
+            let mut check_output = false;
+            let mut markdown_path = None;
+            let mut html_path = None;
+            let mut theme = SvgTheme::Dark;
+            let mut path = None;
+            let mut as_json = false;
+
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag_arg(&rest[i]);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "--good" => good_ref = Some(take_val(rest, &mut i, inline, "--good")?),
+                    "--bad" => bad_ref = Some(take_val(rest, &mut i, inline, "--bad")?),
+                    "--bench" => bench_cmd = Some(take_val(rest, &mut i, inline, "--bench")?),
+                    "--build" => build_cmd = Some(take_val(rest, &mut i, inline, "--build")?),
+                    "--copy" => copy_files.push(take_val(rest, &mut i, inline, "--copy")?),
+                    "--env" => {
+                        let v = take_val(rest, &mut i, inline, "--env")?;
+                        env_vars.push(parse_env_pair(&v)?);
+                    }
+                    "--runs" => {
+                        let v = take_val(rest, &mut i, inline, "--runs")?;
+                        runs = v
+                            .parse()
+                            .map_err(|_| format!("invalid --runs value '{v}'"))?;
+                    }
+                    "--warmup" => {
+                        let v = take_val(rest, &mut i, inline, "--warmup")?;
+                        warmup = v
+                            .parse()
+                            .map_err(|_| format!("invalid --warmup value '{v}'"))?;
+                    }
+                    "--threshold" => {
+                        let v = take_val(rest, &mut i, inline, "--threshold")?;
+                        threshold_pct = v
+                            .parse()
+                            .map_err(|_| format!("invalid --threshold value '{v}'"))?;
+                    }
+                    "--alpha" => {
+                        let v = take_val(rest, &mut i, inline, "--alpha")?;
+                        alpha = v
+                            .parse()
+                            .map_err(|_| format!("invalid --alpha value '{v}'"))?;
+                    }
+                    "--max-rss-regression" => {
+                        let v = take_val(rest, &mut i, inline, "--max-rss-regression")?;
+                        max_rss_regression_pct =
+                            Some(v.parse().map_err(|_| {
+                                format!("invalid --max-rss-regression value '{v}'")
+                            })?);
+                    }
+                    "--pin-core" => {
+                        let v = take_val(rest, &mut i, inline, "--pin-core")?;
+                        pin_core = Some(
+                            v.parse()
+                                .map_err(|_| format!("invalid --pin-core value '{v}'"))?,
+                        );
+                    }
+                    "--check-output" => {
+                        reject_bool_value(flag, inline)?;
+                        check_output = true;
+                    }
+                    "--markdown" => {
+                        markdown_path = Some(take_val(rest, &mut i, inline, "--markdown")?)
+                    }
+                    "--html" => html_path = Some(take_val(rest, &mut i, inline, "--html")?),
+                    "--theme" => {
+                        let v = take_val(rest, &mut i, inline, "--theme")?;
+                        theme = SvgTheme::parse_str(&v)?;
+                    }
+                    "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
+                    "--json" => {
+                        reject_bool_value(flag, inline)?;
+                        as_json = true;
+                    }
+                    _ => return Err(format!("unknown option '{}' for bisect", rest[i])),
+                }
+                i += 1;
+            }
+
+            let good_ref = good_ref.ok_or_else(|| "bisect requires --good <REF>".to_string())?;
+            let bad_ref = bad_ref.ok_or_else(|| "bisect requires --bad <REF>".to_string())?;
+            let bench_cmd = bench_cmd.ok_or_else(|| "bisect requires --bench <CMD>".to_string())?;
+
+            let res = bisect_regression(BisectParams {
+                path,
+                good_ref,
+                bad_ref,
+                bench_cmd,
+                build_cmd,
+                copy_files,
+                env_vars,
+                runs,
+                warmup,
+                threshold_pct,
+                alpha,
+                max_rss_regression_pct,
+                pin_core,
+                check_output,
+            })?;
+
+            if let Some(ref file) = markdown_path {
+                let md = render_bisect_markdown(&res);
+                fs::write(file, &md)
+                    .map_err(|e| format!("failed to write bisect Markdown to '{file}': {e}"))?;
+            }
+            if let Some(ref file) = html_path {
+                let html = render_bisect_html(&res, theme);
+                fs::write(file, &html)
+                    .map_err(|e| format!("failed to write bisect HTML to '{file}': {e}"))?;
+            }
+
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "oa bisect: {} ({}) .. {} ({}) [{} commit(s), {} step(s)]",
+                    res.good_ref,
+                    hash_prefix(&res.good_sha, 10),
+                    res.bad_ref,
+                    hash_prefix(&res.bad_sha, 10),
+                    res.total_commits,
+                    res.steps.len()
+                );
+                if let Some(ref c) = res.culprit {
+                    println!("Culprit : {}  {}", c.short_sha, c.subject);
+                    println!("Author  : {}  ({})", c.author, c.date);
+                    println!(
+                        "Impact  : {:.2} ms -> {:.2} ms ({:+.1}%, {:.2}x, 95% CI [{:.2}x, {:.2}x], p={:.4})",
+                        c.good_median_ms,
+                        c.commit_median_ms,
+                        c.wall_delta_pct,
+                        c.paired_ratio_median,
+                        c.ci95_low,
+                        c.ci95_high,
+                        c.mann_whitney_p
+                    );
+                    if let (Some(g_rss), Some(c_rss), Some(pct)) =
+                        (c.good_peak_rss_kb, c.commit_peak_rss_kb, c.rss_delta_pct)
+                    {
+                        println!("PeakRSS : {g_rss} KiB -> {c_rss} KiB ({pct:+.1}%)");
+                    }
+                } else {
+                    println!("Result  : {}", res.summary);
+                }
+                println!("Steps:");
+                for s in &res.steps {
+                    let tag = match s.outcome {
+                        BisectOutcome::Good => "GOOD",
+                        BisectOutcome::Bad => "BAD ",
+                    };
+                    println!(
+                        "  #{} [{}] {} {:>+6.1}% ({:.2} -> {:.2} ms, p={:.4})  {}",
+                        s.step,
+                        tag,
+                        s.short_sha,
+                        s.wall_delta_pct,
+                        s.good_median_ms,
+                        s.commit_median_ms,
+                        s.mann_whitney_p,
+                        s.subject
+                    );
+                }
+                if let Some(ref file) = markdown_path {
+                    println!("Markdown: {file}");
+                }
+                if let Some(ref file) = html_path {
+                    println!("HTML    : {file}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
         }
         "discover" => {
             let mut path = None;

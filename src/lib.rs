@@ -2,6 +2,7 @@
 
 pub mod autorun;
 pub mod benchgen;
+pub mod bisect;
 pub mod completions;
 pub mod demo;
 pub mod discover;
