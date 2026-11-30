@@ -150,6 +150,32 @@ fn cli_version_help_subcommand_doctor_and_completions() {
     let bad_shell = run_oa(&["completions", "tcsh"]);
     assert!(!bad_shell.status.success());
     assert!(String::from_utf8_lossy(&bad_shell.stderr).contains("unsupported shell"));
+
+    // `oa help man`, `oa man --help`, `oa man`, and `oa man -o <file>`
+    let help_man = run_oa(&["help", "man"]);
+    assert!(help_man.status.success());
+    assert!(String::from_utf8_lossy(&help_man.stdout).contains("oa man [-o|--out <FILE>]"));
+
+    let man_help = run_oa(&["man", "--help"]);
+    assert!(man_help.status.success());
+    assert!(String::from_utf8_lossy(&man_help.stdout).contains("oa man [-o|--out <FILE>]"));
+
+    let man_stdout = run_oa(&["man"]);
+    assert!(man_stdout.status.success());
+    let man_txt = String::from_utf8_lossy(&man_stdout.stdout);
+    assert!(man_txt.starts_with(".TH OA 1 "));
+    assert!(man_txt.contains(".SH COMMANDS"));
+    assert!(man_txt.contains("bisect"));
+
+    let man_file = tmp.path.join("oa.1");
+    let man_written = run_oa(&["man", "-o", &man_file.to_string_lossy()]);
+    assert!(
+        man_written.status.success(),
+        "oa man -o failed: {}",
+        String::from_utf8_lossy(&man_written.stderr)
+    );
+    let man_file_txt = fs::read_to_string(&man_file).expect("read written manpage");
+    assert_eq!(man_file_txt, man_txt.as_ref());
 }
 
 #[test]

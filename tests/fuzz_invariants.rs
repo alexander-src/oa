@@ -1,0 +1,916 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Cursor;
+use std::path::Path;
+
+use oa::bisect::{binary_search_first_bad, BisectOutcome, BisectResult, BisectStep};
+use oa::guard::{EquivalencePolicy, OutputSnapshot, TamperViolation};
+use oa::heaptrack::{parse_addr2line_line, parse_heaptrack_tsv};
+use oa::html::{
+    escape_html, render_bisect_html, render_compare_html, render_matrix_html, render_session_html,
+};
+use oa::mcp::serve_rpc;
+use oa::profiler::{
+    parse_go_pprof_mem_top, parse_go_pprof_top, parse_macos_sample, parse_pahole_packable,
+    parse_perf_page_faults, parse_perf_report_srcline, parse_v8_cpuprofile, parse_v8_heapprofile,
+};
+use oa::runner::HostInfo;
+use oa::session::{
+    escape_csv_field, render_compare_sarif, render_matrix_sarif, render_session_csv,
+    render_session_sarif, BaselineRecord, CompareMatrixResult, ComparePairSample, CompareResult,
+    LedgerEntry, LedgerResponse, MatrixCandidateResult, MatrixRoundSample, MetricTarget,
+    SessionConfig,
+};
+use oa::stats::{
+    bootstrap_speedup_ci, compare_samples, mann_whitney_u_pvalue, summarize, BenchVerdict,
+    ComparisonStats, SampleSummary,
+};
+use oa::svg::{
+    render_bisect_svg, render_compare_svg, render_matrix_svg, render_session_svg, SvgChartData,
+    SvgStep, SvgTheme,
+};
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(if seed == 0 { 0x9e3779b97f4a7c15 } else { seed })
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn next_usize(&mut self, bound: usize) -> usize {
+        if bound == 0 {
+            0
+        } else {
+            (self.next_u64() as usize) % bound
+        }
+    }
+
+    fn next_f64_unit(&mut self) -> f64 {
+        // 53 bits of precision in [0.0, 1.0)
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[self.next_usize(items.len())]
+    }
+}
+
+fn gen_adversarial_float(rng: &mut Rng) -> f64 {
+    match rng.next_usize(12) {
+        0 => 0.0,
+        1 => -0.0,
+        2 => f64::NAN,
+        3 => f64::INFINITY,
+        4 => f64::NEG_INFINITY,
+        5 => f64::MIN_POSITIVE / 1024.0, // subnormal
+        6 => f64::MIN_POSITIVE,
+        7 => -(rng.next_f64_unit() * 100.0 + 1e-6),
+        8 => 10f64.powf(rng.next_f64_unit() * 15.0 - 6.0), // 1e-6 .. 1e9
+        9 => 1e300,
+        _ => rng.next_f64_unit() * 500.0 + 0.001,
+    }
+}
+
+fn gen_sample_vec(rng: &mut Rng, mode: usize, len: usize) -> Vec<f64> {
+    match mode % 8 {
+        0 => {
+            // Normal positive timings
+            let base = rng.next_f64_unit() * 200.0 + 1.0;
+            (0..len)
+                .map(|_| base * (0.85 + 0.3 * rng.next_f64_unit()))
+                .collect()
+        }
+        1 => {
+            // Constant / zero-variance values
+            let v = if rng.next_usize(3) == 0 {
+                0.0
+            } else {
+                rng.next_f64_unit() * 100.0 + 0.1
+            };
+            vec![v; len]
+        }
+        2 => {
+            // Heavy ties from a small discrete bucket
+            let buckets = [1.0, 2.0, 5.0, 10.0];
+            (0..len).map(|_| rng.pick(&buckets)).collect()
+        }
+        3 => {
+            // Tiny subnormal / near-zero magnitudes
+            (0..len)
+                .map(|_| f64::MIN_POSITIVE * (rng.next_f64_unit() * 4.0))
+                .collect()
+        }
+        4 => {
+            // Huge magnitudes
+            (0..len)
+                .map(|_| 1e9 * (1.0 + rng.next_f64_unit() * 10.0))
+                .collect()
+        }
+        5 => {
+            // Mixed NaN / Inf / negative / subnormal / normal
+            (0..len).map(|_| gen_adversarial_float(rng)).collect()
+        }
+        6 => {
+            // Outlier-contaminated timings
+            let base = rng.next_f64_unit() * 50.0 + 5.0;
+            (0..len)
+                .map(|i| {
+                    if i == 0 && len > 2 {
+                        base * 100.0
+                    } else {
+                        base * (0.95 + 0.1 * rng.next_f64_unit())
+                    }
+                })
+                .collect()
+        }
+        _ => {
+            // All non-finite
+            let bad = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+            (0..len).map(|_| rng.pick(&bad)).collect()
+        }
+    }
+}
+
+fn gen_adversarial_string(rng: &mut Rng, max_chunks: usize) -> String {
+    const TOKENS: &[&str] = &[
+        "<script>alert('x')</script>",
+        "</script><img src=x onerror=1>",
+        "]]>",
+        "<!-- comment -->",
+        "&amp; & < > \" '",
+        "plain_ident",
+        "a,b,c",
+        "quote\"inside\"cell",
+        "line1\nline2",
+        "crlf\r\nnext",
+        "pipe | `backtick` ``double``",
+        "NaN inf -inf Infinity",
+        "path/to/file.rs:42",
+        "данные/测试/🚀",
+        "\t\x07\x1b[31m",
+        "===",
+    ];
+    let n = 1 + rng.next_usize(max_chunks.max(1));
+    let mut s = String::new();
+    for i in 0..n {
+        if i > 0 && rng.next_usize(2) == 0 {
+            s.push(' ');
+        }
+        s.push_str(rng.pick(TOKENS));
+    }
+    s
+}
+
+/// Strict RFC 4180 single-field decoder to verify round-trip fidelity of `escape_csv_field`.
+fn parse_rfc4180_single_field(encoded: &str) -> Result<String, String> {
+    if !encoded.starts_with('"') {
+        if encoded.contains([',', '"', '\n', '\r']) {
+            return Err(format!("unquoted RFC 4180 special char in {encoded:?}"));
+        }
+        return Ok(encoded.to_string());
+    }
+    if encoded.len() < 2 || !encoded.ends_with('"') {
+        return Err(format!("unterminated quoted CSV field {encoded:?}"));
+    }
+    let inner = &encoded[1..encoded.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            if chars.peek() == Some(&'"') {
+                chars.next();
+                out.push('"');
+            } else {
+                return Err(format!("unescaped quote inside CSV field {encoded:?}"));
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
+#[test]
+fn fuzz_stats_invariants_over_2500_randomized_pairs() {
+    let mut rng = Rng::new(0x5EED_CAFE_BEEF_1337);
+
+    for iter in 0..2500usize {
+        let len_a = if iter % 25 == 0 {
+            0
+        } else {
+            1 + rng.next_usize(50)
+        };
+        let len_b = if iter % 3 == 0 {
+            len_a
+        } else if iter % 29 == 0 {
+            0
+        } else {
+            1 + rng.next_usize(50)
+        };
+        let mode_a = rng.next_usize(8);
+        let mode_b = if iter % 5 == 0 {
+            mode_a
+        } else {
+            rng.next_usize(8)
+        };
+
+        let a = gen_sample_vec(&mut rng, mode_a, len_a);
+        let b = gen_sample_vec(&mut rng, mode_b, len_b);
+
+        // 1. summarize invariants
+        for s in [summarize(&a), summarize(&b)] {
+            assert!(s.min_ms.is_finite());
+            assert!(s.median_ms.is_finite());
+            assert!(s.mean_ms.is_finite());
+            assert!(s.p95_ms.is_finite());
+            assert!(s.max_ms.is_finite());
+            assert!(s.mad_ms.is_finite() && s.mad_ms >= 0.0);
+            assert!(s.iqr_ms.is_finite() && s.iqr_ms >= 0.0);
+            assert!(s.cv_pct.is_finite() && s.cv_pct >= 0.0);
+            if s.count > 0 {
+                assert!(s.min_ms <= s.median_ms + 1e-12);
+                assert!(s.median_ms <= s.max_ms + 1e-12);
+                assert!(s.min_ms <= s.p95_ms + 1e-12);
+                assert!(s.p95_ms <= s.max_ms + 1e-12);
+            }
+        }
+
+        // 2. Mann-Whitney U bounds & symmetry
+        let p_ab = mann_whitney_u_pvalue(&a, &b);
+        let p_ba = mann_whitney_u_pvalue(&b, &a);
+        assert!(
+            p_ab.is_finite() && (0.0..=1.0).contains(&p_ab),
+            "iter {iter}: invalid p_ab={p_ab}"
+        );
+        assert!(
+            p_ba.is_finite() && (0.0..=1.0).contains(&p_ba),
+            "iter {iter}: invalid p_ba={p_ba}"
+        );
+        assert!(
+            (p_ab - p_ba).abs() <= 1e-12,
+            "iter {iter}: Mann-Whitney asymmetry p_ab={p_ab} vs p_ba={p_ba}"
+        );
+
+        // 3. Bootstrap CI finite, non-negative, ordered
+        let resamples = if iter % 37 == 0 { 0 } else { 32 };
+        let (lo, hi) = bootstrap_speedup_ci(&a, &b, resamples);
+        assert!(
+            lo.is_finite() && hi.is_finite() && lo >= 0.0 && lo <= hi,
+            "iter {iter}: invalid bootstrap CI ({lo}, {hi})"
+        );
+
+        // 4. Full 2000-resample compare_samples on 100 diverse cases
+        if iter < 100 {
+            let min_speedup = match iter % 5 {
+                0 => f64::NAN,
+                1 => -1.0,
+                2 => 0.5,
+                3 => 1.05,
+                _ => 1.25,
+            };
+            let alpha = match iter % 4 {
+                0 => f64::NAN,
+                1 => 0.0,
+                2 => 0.01,
+                _ => 0.05,
+            };
+            let cmp = compare_samples(&a, &b, min_speedup, alpha);
+            assert!(cmp.speedup_median.is_finite());
+            assert!(cmp.paired_ratio_median.is_finite());
+            assert!(cmp.ci95_low.is_finite() && cmp.ci95_high.is_finite());
+            assert!(cmp.ci95_low <= cmp.ci95_high);
+            assert!(cmp.mann_whitney_p.is_finite() && (0.0..=1.0).contains(&cmp.mann_whitney_p));
+            if cmp.verdict == BenchVerdict::Faster {
+                assert!(cmp.ci95_low > 1.0);
+            }
+            if cmp.verdict == BenchVerdict::Slower {
+                assert!(cmp.ci95_high < 1.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn fuzz_profiler_heaptrack_and_stack_parsers_over_2500_mutated_inputs() {
+    let mut rng = Rng::new(0xA11C_E55E_D00D_4242);
+    let cwd = Path::new("/tmp/oa_fuzz_cwd");
+
+    const SEEDS: &[&str] = &[
+        "  42.50%\tapp\t[.] hot_loop\t/tmp/oa_fuzz_cwd/src/lib.rs:42\n  12.1%\tlibc.so.6\t[.] memcpy\t??:0\n",
+        "  NaN%\tapp\t[.] nan_fn\tsrc/a.rs:1\n  inf%\tapp\t[.] inf_fn\tsrc/b.rs:99999999999999999999\n",
+        "  38.10%  app  app  [.] compute_sum\n  # comment line\n  5.0% a b [k] sym\n",
+        "  55.0%\t12\t1200\tapp\t[.] alloc_buf\t/tmp/oa_fuzz_cwd/src/buf.rs:17\t1.2\n",
+        "struct Node {\n    int a;\n    /* XXX 4 bytes hole, try to pack */\n    long b;\n    /* size: 24, cachelines: 1, members: 2 */\n    /* sum members: 12, holes: 1, sum holes: 4 */\n};\n",
+        "{\"nodes\":[{\"id\":1,\"callFrame\":{\"functionName\":\"root\",\"url\":\"\",\"lineNumber\":0},\"children\":[2]},{\"id\":2,\"callFrame\":{\"functionName\":\"hot\",\"url\":\"/tmp/oa_fuzz_cwd/app.js\",\"lineNumber\":9},\"children\":[1]}],\"samples\":[2,2,1],\"timeDeltas\":[1000,-50,2000]}",
+        "{\"head\":{\"callFrame\":{\"functionName\":\"(root)\",\"url\":\"\",\"lineNumber\":0},\"selfSize\":0,\"children\":[{\"callFrame\":{\"functionName\":\"alloc\",\"url\":\"/tmp/oa_fuzz_cwd/app.js\",\"lineNumber\":3},\"selfSize\":65536,\"children\":[]}]},\"samples\":[]}",
+        "Showing nodes accounting for 120ms, 100% of 120ms total\n      flat  flat%   sum%        cum   cum%   \n     80ms 66.67% 66.67%      120ms   100%  main.work /tmp/oa_fuzz_cwd/main.go:12\n",
+        "Showing nodes accounting for 1024kB, 100% of 1024kB total\n      flat  flat%   sum%        cum   cum%   \n    512kB 50.00% 50.00%     1024kB   100%  main.alloc\n",
+        "Call graph:\n    100 Thread_1\n      100 start\n        80 hot_fn  (in app) + 12\nSort by top of stack, same collapsed (when >= 5):\n        hot_fn  (in app)        80\n        libc_fn  (in libSystem.B.dylib)        20\n",
+        "SUMMARY\t/tmp/oa_fuzz_cwd/app\t65536\t262144\t128\t1024\nSITE\t32768\t131072\t64\t/tmp/oa_fuzz_cwd/app\t0x1000\t0x100\thot_alloc\tlibc.so.6\t0x2000\t0x200\tmalloc\n",
+        "hot_fn at /tmp/oa_fuzz_cwd/src/main.c:42 (discriminator 3)\n",
+    ];
+
+    const MUT_CHARS: &[char] = &[
+        '\t', '\n', '\r', ' ', '%', ':', '.', '/', '\\', '{', '}', '[', ']', '"', ',', '-', '0',
+        '9', 'a', 'N', 'n', 'i', 'f', '#', '(', ')', '+', '?', '\0', 'λ',
+    ];
+
+    for iter in 0..2600usize {
+        let base = rng.pick(SEEDS);
+        let mut mutated = String::from(base);
+
+        // Apply 1..=5 random mutations (truncate, splice, inject delimiters/bytes).
+        let ops = 1 + rng.next_usize(5);
+        for _ in 0..ops {
+            match rng.next_usize(4) {
+                0 => {
+                    // Truncate at a valid char boundary
+                    let char_count = mutated.chars().count();
+                    if char_count > 1 {
+                        let cut = rng.next_usize(char_count);
+                        mutated = mutated.chars().take(cut).collect();
+                    }
+                }
+                1 => {
+                    // Append mutated fragment
+                    let frag_len = 1 + rng.next_usize(24);
+                    for _ in 0..frag_len {
+                        mutated.push(rng.pick(MUT_CHARS));
+                    }
+                }
+                2 => {
+                    // Combine two seeds
+                    mutated.push('\n');
+                    mutated.push_str(rng.pick(SEEDS));
+                }
+                _ => {
+                    // Prefix with random garbage
+                    let mut pfx = String::new();
+                    for _ in 0..rng.next_usize(12) {
+                        pfx.push(rng.pick(MUT_CHARS));
+                    }
+                    pfx.push_str(&mutated);
+                    mutated = pfx;
+                }
+            }
+        }
+
+        let top_k = 1 + rng.next_usize(12);
+        let wall_ms = gen_adversarial_float(&mut rng);
+
+        match iter % 10 {
+            0 => {
+                let hs = parse_perf_report_srcline(&mutated, wall_ms, cwd, top_k);
+                assert!(hs.len() <= top_k);
+            }
+            1 => {
+                let (_, sites) = parse_perf_page_faults(&mutated, cwd, top_k);
+                assert!(sites.len() <= top_k);
+            }
+            2 => {
+                let st = parse_pahole_packable(&mutated, top_k);
+                assert!(st.len() <= top_k);
+            }
+            3 => {
+                if let Ok(rep) = parse_v8_cpuprofile(&mutated, wall_ms, cwd, top_k) {
+                    assert!(rep.hotspots.len() <= top_k);
+                }
+            }
+            4 => {
+                let _ = parse_v8_heapprofile(&mutated, cwd, top_k);
+            }
+            5 => {
+                if let Ok(rep) = parse_go_pprof_top(&mutated, wall_ms, cwd, top_k) {
+                    assert!(rep.hotspots.len() <= top_k);
+                }
+            }
+            6 => {
+                let _ = parse_go_pprof_mem_top(&mutated, cwd, top_k);
+            }
+            7 => {
+                if let Ok(rep) = parse_macos_sample(&mutated, wall_ms, top_k) {
+                    assert!(rep.hotspots.len() <= top_k);
+                }
+            }
+            8 => {
+                let _ = parse_heaptrack_tsv(&mutated);
+            }
+            _ => {
+                let _ = parse_addr2line_line(&mutated, cwd, cwd);
+            }
+        }
+    }
+}
+
+#[test]
+fn fuzz_html_svg_csv_sarif_escaping_and_nonfinite_safety_over_1200_cases() {
+    let mut rng = Rng::new(0xD00D_F00D_1234_5678);
+
+    // 1. 1,200 adversarial strings for HTML escaping and RFC 4180 CSV round-trip
+    for iter in 0..1200usize {
+        let s = gen_adversarial_string(&mut rng, 4);
+
+        let html_esc = escape_html(&s);
+        assert!(
+            !html_esc.contains('<')
+                && !html_esc.contains('>')
+                && !html_esc.contains('"')
+                && !html_esc.contains('\''),
+            "iter {iter}: raw HTML char leaked in {html_esc:?}"
+        );
+
+        let csv_esc = escape_csv_field(&s);
+        let decoded = parse_rfc4180_single_field(&csv_esc)
+            .unwrap_or_else(|e| panic!("iter {iter}: RFC 4180 violation: {e}"));
+        assert_eq!(
+            decoded, s,
+            "iter {iter}: CSV round-trip mismatch for {s:?} -> {csv_esc:?}"
+        );
+    }
+
+    // 2. 120 full end-to-end renders across HTML, SVG, CSV, and SARIF with adversarial strings + non-finite floats
+    for iter in 0..120usize {
+        let adv_a = gen_adversarial_string(&mut rng, 2);
+        let adv_b = gen_adversarial_string(&mut rng, 2);
+        let theme = if iter % 2 == 0 {
+            SvgTheme::Dark
+        } else {
+            SvgTheme::Light
+        };
+        let metric = match iter % 3 {
+            0 => MetricTarget::Wall,
+            1 => MetricTarget::Rss,
+            _ => MetricTarget::Pareto,
+        };
+        let f1 = gen_adversarial_float(&mut rng);
+        let f2 = gen_adversarial_float(&mut rng);
+        let f3 = gen_adversarial_float(&mut rng);
+        let f4 = gen_adversarial_float(&mut rng);
+
+        let summary_a = SampleSummary {
+            count: 5,
+            min_ms: f1,
+            median_ms: f2,
+            mean_ms: f3,
+            p95_ms: f4,
+            max_ms: f1,
+            mad_ms: f2,
+            iqr_ms: f3,
+            cv_pct: f4,
+        };
+        let summary_b = SampleSummary {
+            count: 5,
+            min_ms: f4,
+            median_ms: f3,
+            mean_ms: f2,
+            p95_ms: f1,
+            max_ms: f4,
+            mad_ms: f3,
+            iqr_ms: f2,
+            cv_pct: f1,
+        };
+        let cmp = CompareResult {
+            cmd_a: adv_a.clone(),
+            cmd_b: adv_b.clone(),
+            bench_cmd: Some(adv_a.clone()),
+            metric,
+            verdict: match iter % 3 {
+                0 => BenchVerdict::Faster,
+                1 => BenchVerdict::Slower,
+                _ => BenchVerdict::Noise,
+            },
+            reason: Some(adv_b.clone()),
+            stats: ComparisonStats {
+                baseline: summary_a.clone(),
+                candidate: summary_b.clone(),
+                speedup_median: f1,
+                paired_ratio_median: f2,
+                ci95_low: f3,
+                ci95_high: f4,
+                mann_whitney_p: f1,
+                verdict: BenchVerdict::Slower,
+                reason: adv_b.clone(),
+            },
+            secondary_stats: None,
+            peak_rss_a_kb: Some(4096),
+            peak_rss_b_kb: Some(8192),
+            heap_diff: None,
+            stdout_sha256_a: adv_a.clone(),
+            stdout_sha256_b: adv_b.clone(),
+            outputs_identical: iter % 2 == 0,
+            pair_samples: vec![ComparePairSample {
+                pair: 1,
+                order: "AB".to_string(),
+                value_a: f1,
+                value_b: f2,
+                ratio: f3,
+            }],
+            warnings: vec![adv_a.clone()],
+        };
+
+        let cmp_svg = render_compare_svg(&cmp, theme);
+        let cmp_html = render_compare_html(&cmp, theme);
+        let cmp_sarif = render_compare_sarif(&cmp);
+
+        assert!(cmp_svg.starts_with("<svg ") && cmp_svg.ends_with("</svg>\n"));
+        assert!(!cmp_svg.contains("<script>"));
+        assert!(!cmp_html.contains("<script>"));
+        assert!(
+            !cmp_html.contains("NaN ms")
+                && !cmp_html.contains("inf ms")
+                && !cmp_html.contains("infx")
+        );
+        let sarif_json: serde_json::Value =
+            serde_json::from_str(&cmp_sarif).expect("valid compare SARIF JSON");
+        assert_eq!(sarif_json["version"], "2.1.0");
+
+        let mat = CompareMatrixResult {
+            bench_cmd: Some(adv_a.clone()),
+            metric,
+            host: HostInfo {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                cpu_model: adv_b.clone(),
+                logical_cpus: 4,
+            },
+            baseline_label: adv_a.clone(),
+            baseline_stdout_sha256: "0123456789abcdef".to_string(),
+            rounds: 3,
+            warmup: 1,
+            all_outputs_identical: iter % 2 == 0,
+            fastest_label: adv_b.clone(),
+            candidates: vec![
+                MatrixCandidateResult {
+                    index: 0,
+                    rank: 1,
+                    label: adv_a.clone(),
+                    is_baseline: true,
+                    verdict: BenchVerdict::Noise,
+                    reason: Some(adv_a.clone()),
+                    summary: summary_a.clone(),
+                    vs_baseline: None,
+                    secondary_vs_baseline: None,
+                    speedup_vs_baseline: f1,
+                    ci95_low: f2,
+                    ci95_high: f3,
+                    mann_whitney_p: f4,
+                    median_wall_ms: f1,
+                    peak_rss_kb: Some(4096),
+                    rss_delta_pct: Some(f2),
+                    stdout_sha256: "0123456789abcdef".to_string(),
+                    matches_baseline_output: true,
+                },
+                MatrixCandidateResult {
+                    index: 1,
+                    rank: 2,
+                    label: adv_b.clone(),
+                    is_baseline: false,
+                    verdict: BenchVerdict::Slower,
+                    reason: Some(adv_b.clone()),
+                    summary: summary_b.clone(),
+                    vs_baseline: None,
+                    secondary_vs_baseline: None,
+                    speedup_vs_baseline: f2,
+                    ci95_low: f3,
+                    ci95_high: f4,
+                    mann_whitney_p: f1,
+                    median_wall_ms: f2,
+                    peak_rss_kb: Some(8192),
+                    rss_delta_pct: Some(f3),
+                    stdout_sha256: "fedcba9876543210".to_string(),
+                    matches_baseline_output: iter % 2 == 0,
+                },
+            ],
+            round_samples: vec![MatrixRoundSample {
+                round: 1,
+                order: vec![0, 1],
+                values: vec![f1, f2],
+            }],
+            warnings: vec![adv_b.clone()],
+        };
+        let mat_svg = render_matrix_svg(&mat, theme);
+        let mat_html = render_matrix_html(&mat, theme);
+        let mat_sarif = render_matrix_sarif(&mat);
+        assert!(mat_svg.starts_with("<svg ") && mat_svg.ends_with("</svg>\n"));
+        assert!(!mat_svg.contains("<script>"));
+        assert!(!mat_html.contains("<script>"));
+        let mat_sarif_json: serde_json::Value =
+            serde_json::from_str(&mat_sarif).expect("valid matrix SARIF JSON");
+        assert_eq!(mat_sarif_json["version"], "2.1.0");
+
+        let config = SessionConfig {
+            version: "0.11.0".to_string(),
+            created_at_unix: 0,
+            host: mat.host.clone(),
+            bench_cmd: adv_a.clone(),
+            test_cmd: Some(adv_b.clone()),
+            build_cmd: None,
+            profile_cmd: adv_a.clone(),
+            metric,
+            max_rss_regression: None,
+            max_wall_regression: None,
+            output_files: Vec::new(),
+            equivalence: EquivalencePolicy::Exact,
+            min_speedup: 1.03,
+            alpha: 0.01,
+            warmup: 1,
+            pairs: 5,
+            pin_core: None,
+            initial_head: "1111".to_string(),
+            baseline_commit: "1111".to_string(),
+            best_commit: "2222".to_string(),
+            best_median_ms: f2,
+            best_peak_rss_kb: Some(4096),
+            best_cumulative_gain: Some(f3),
+            pre_session_ref: None,
+        };
+        let baseline = BaselineRecord {
+            commit: "1111".to_string(),
+            output_snapshot: OutputSnapshot {
+                exit_code: 0,
+                stdout_sha256: "abcdef0123456789".to_string(),
+                stdout_bytes: 4,
+                stdout_preview: adv_a.clone(),
+                output_file_hashes: BTreeMap::new(),
+            },
+            timing: summary_a.clone(),
+            peak_rss_kb: Some(4096),
+            test_passed: Some(true),
+        };
+        let ledger = LedgerResponse {
+            repo_root: "/tmp/r".to_string(),
+            baseline_commit: "1111".to_string(),
+            best_commit: "2222".to_string(),
+            baseline_median_ms: f1,
+            best_median_ms: f2,
+            cumulative_speedup: f3,
+            total_experiments: 1,
+            kept_count: 1,
+            reverted_count: 0,
+            pareto_frontier_ids: vec![1],
+            dead_ends: vec![adv_b.clone()],
+            entries: vec![LedgerEntry {
+                id: 1,
+                timestamp_unix: 0,
+                action: "KEPT".to_string(),
+                verdict: "KeepRecommended".to_string(),
+                hypothesis: adv_a.clone(),
+                dead_end: None,
+                commit: Some("2222".to_string()),
+                changed_files: vec![adv_b.clone()],
+                speedup_vs_prev: Some(f1),
+                speedup_vs_baseline: Some(f2),
+                ci95_low: Some(f3),
+                ci95_high: Some(f4),
+                mann_whitney_p: Some(f1),
+                candidate_median_ms: Some(f2),
+                candidate_peak_rss_kb: Some(4096),
+                stdout_sha256: Some("abcdef0123456789".to_string()),
+            }],
+        };
+
+        let sess_svg = render_session_svg(
+            &SvgChartData {
+                repo_name: adv_a.clone(),
+                metric,
+                baseline_value: f1,
+                best_value: f2,
+                cumulative_gain: f3,
+                rss_before_kb: Some(4096),
+                rss_after_kb: Some(2048),
+                sha256_prefix: adv_b.clone(),
+                locked_files: 1,
+                kept_count: 1,
+                reverted_count: 0,
+                steps: vec![SvgStep {
+                    label: adv_a.clone(),
+                    subtitle: adv_b.clone(),
+                    value: f2,
+                    gain: f3,
+                    p_value: Some(f4),
+                }],
+            },
+            theme,
+        );
+        let sess_html = render_session_html(&adv_a, &config, &baseline, &ledger, 1, theme);
+        let sess_csv = render_session_csv(&config, &baseline, &ledger);
+        let sess_sarif = render_session_sarif(
+            &config,
+            &baseline,
+            &ledger,
+            &[TamperViolation {
+                path: adv_b.clone(),
+                reason: adv_a.clone(),
+            }],
+            None,
+        );
+        assert!(sess_svg.starts_with("<svg ") && sess_svg.ends_with("</svg>\n"));
+        assert!(!sess_svg.contains("<script>"));
+        assert!(!sess_html.contains("<script>"));
+        assert!(sess_csv.starts_with("id,label,commit,"));
+        let sess_sarif_json: serde_json::Value =
+            serde_json::from_str(&sess_sarif).expect("valid session SARIF JSON");
+        assert_eq!(sess_sarif_json["version"], "2.1.0");
+
+        let bstep = BisectStep {
+            step: 1,
+            commit_index: 0,
+            sha: "abcdef123456".to_string(),
+            short_sha: "abcdef12".to_string(),
+            author: adv_a.clone(),
+            date: "2026-11-30T00:00:00Z".to_string(),
+            subject: adv_b.clone(),
+            outcome: BisectOutcome::Bad,
+            reason: adv_a.clone(),
+            good_median_ms: f1,
+            commit_median_ms: f2,
+            wall_delta_pct: f3,
+            paired_ratio_median: f4,
+            ci95_low: f1,
+            ci95_high: f2,
+            mann_whitney_p: f3,
+            good_peak_rss_kb: Some(4096),
+            commit_peak_rss_kb: Some(8192),
+            rss_delta_pct: Some(f4),
+            stdout_sha256: "0123456789abcdef".to_string(),
+            outputs_identical: iter % 2 == 0,
+        };
+        let bres = BisectResult {
+            repo_root: "/tmp/r".to_string(),
+            host: mat.host.clone(),
+            good_ref: adv_a.clone(),
+            good_sha: "11111111".to_string(),
+            bad_ref: adv_b.clone(),
+            bad_sha: "abcdef123456".to_string(),
+            bench_cmd: adv_a.clone(),
+            total_commits: 4,
+            runs: 5,
+            warmup: 1,
+            threshold_pct: f1,
+            alpha: f2,
+            max_rss_regression_pct: Some(f3),
+            check_output: true,
+            good_stdout_sha256: "0123456789abcdef".to_string(),
+            regression_found: true,
+            culprit: Some(bstep.clone()),
+            steps: vec![bstep],
+            summary: adv_b.clone(),
+        };
+        let b_svg = render_bisect_svg(&bres, theme);
+        let b_html = render_bisect_html(&bres, theme);
+        assert!(b_svg.starts_with("<svg ") && b_svg.ends_with("</svg>\n"));
+        assert!(!b_svg.contains("<script>"));
+        assert!(!b_html.contains("<script>"));
+    }
+}
+
+#[test]
+fn fuzz_mcp_jsonrpc_parser_over_1200_malformed_and_nested_payloads() {
+    let mut rng = Rng::new(0xC0DE_BABE_9999_0001);
+
+    const TEMPLATES: &[&str] = &[
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"unknown_method\"}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"tools/call\",\"params\":{\"name\":\"oa_nonexistent\",\"arguments\":{}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"oa_report\",\"arguments\":{\"format\":12345}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"oa_init\",\"arguments\":{\"bench_cmd\":null}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"tools/call\",\"params\":\"bad\"}\n",
+        "{not valid json at all\n",
+        "Content-Length: 9999999999999999\r\n\r\n{}",
+        "Content-Length: -5\r\n\r\n{}",
+        "Content-Length: abc\r\n\r\n{}",
+        "Content-Length: 10\r\nContent-Length: 20\r\n\r\n{\"jsonrpc\":\"2.0\"}",
+        "Content-Length: 50\r\n\r\n{\"truncated\":",
+        "Content-Type: application/json\r\n\r\n{}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+        "[]\n",
+        "null\n",
+        "42\n",
+    ];
+
+    for iter in 0..1200usize {
+        let payload: Vec<u8> = match iter % 6 {
+            0 => {
+                // Direct malformed / edge-case template
+                rng.pick(TEMPLATES).as_bytes().to_vec()
+            }
+            1 => {
+                // Deeply nested JSON (depth 20..120)
+                let depth = 20 + rng.next_usize(100);
+                let mut s = String::from(
+                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":",
+                );
+                for _ in 0..depth {
+                    s.push('[');
+                }
+                s.push('1');
+                for _ in 0..depth {
+                    s.push(']');
+                }
+                s.push_str("}\n");
+                s.into_bytes()
+            }
+            2 => {
+                // Random byte-mutated template (truncated or corrupted)
+                let mut bytes = rng.pick(TEMPLATES).as_bytes().to_vec();
+                if !bytes.is_empty() {
+                    let cut = rng.next_usize(bytes.len());
+                    bytes.truncate(cut);
+                    if rng.next_usize(2) == 0 {
+                        bytes.push(b'\n');
+                    }
+                }
+                bytes
+            }
+            3 => {
+                // Valid Content-Length framing around malformed body
+                let body = gen_adversarial_string(&mut rng, 2);
+                format!("Content-Length: {}\r\n\r\n{}", body.len(), body).into_bytes()
+            }
+            4 => {
+                // Multi-line mixed garbage + valid ping
+                let mut s = gen_adversarial_string(&mut rng, 2).replace('\r', "");
+                s.push_str("\n{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\"}\n");
+                s.into_bytes()
+            }
+            _ => {
+                // Random UTF-8 printable/control noise line
+                let len = 1 + rng.next_usize(64);
+                let mut bytes = Vec::with_capacity(len + 1);
+                for _ in 0..len {
+                    bytes.push((32 + rng.next_usize(95)) as u8);
+                }
+                bytes.push(b'\n');
+                bytes
+            }
+        };
+
+        let mut reader = Cursor::new(payload);
+        let mut out = Vec::new();
+        // Must never panic; clean Ok(()) or Err(_) are both valid outcomes on malformed framing.
+        let _ = serve_rpc(&mut reader, &mut out);
+
+        // If any NDJSON responses were emitted, verify they parse as valid JSON-RPC 2.0 objects.
+        if !out.is_empty() {
+            let text = String::from_utf8_lossy(&out);
+            if !text.starts_with("Content-Length:") {
+                for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                    let v: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| {
+                        panic!("iter {iter}: invalid JSON-RPC output line {line:?}: {e}")
+                    });
+                    assert_eq!(v["jsonrpc"], "2.0");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fuzz_bisect_binary_search_invariants_over_1000_random_ranges() {
+    let mut rng = Rng::new(0xB15E_C700_0000_7777);
+
+    for iter in 0..1000usize {
+        let len = 1 + rng.next_usize(200);
+        let commits: Vec<usize> = (0..len).collect();
+        let first_bad = if rng.next_usize(10) == 0 {
+            None
+        } else {
+            Some(rng.next_usize(len))
+        };
+        let max_steps = 1 + (len as f64).log2().ceil() as usize;
+
+        let (found, visited) = binary_search_first_bad(&commits, |idx, &val, step_no| {
+            assert_eq!(idx, val);
+            assert!(step_no >= 1);
+            let outcome = match first_bad {
+                Some(fb) if idx >= fb => BisectOutcome::Bad,
+                _ => BisectOutcome::Good,
+            };
+            Ok((outcome, idx))
+        })
+        .expect("bisect search should succeed");
+
+        assert_eq!(
+            found, first_bad,
+            "iter {iter}: len={len}, expected {first_bad:?}, got {found:?}"
+        );
+        if first_bad.is_none() {
+            assert_eq!(visited, vec![len - 1]);
+        } else {
+            assert!(
+                visited.len() <= max_steps,
+                "iter {iter}: len={len} took {} steps > max {max_steps}",
+                visited.len()
+            );
+            let unique: BTreeSet<usize> = visited.iter().copied().collect();
+            assert_eq!(unique.len(), visited.len(), "iter {iter}: duplicate evals");
+        }
+    }
+}

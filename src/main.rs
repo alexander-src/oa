@@ -13,6 +13,7 @@ use oa::discover::discover_repo;
 use oa::doctor;
 use oa::guard::{hash_prefix, EquivalencePolicy};
 use oa::html::{render_bisect_html, render_compare_html, render_matrix_html};
+use oa::manpage::generate_manpage;
 use oa::mcp;
 use oa::session::{
     checkpoint_session, clean_session, compare_commands, compare_git_matrix, compare_git_revs,
@@ -56,6 +57,7 @@ COMMANDS:
   doctor      Inspect local profilers (Python, Node, Go, perf, sample), RSS, and agent configs
   setup       Register the oa MCP server and SKILL.md for Claude Code, Antigravity, Cursor, Codex, Gemini CLI
   completions Generate bash, zsh, or fish shell completions
+  man         Generate a Unix man(1) roff manual page for oa
   mcp         Run the stdio JSON-RPC 2.0 MCP server
 
 Run 'oa <COMMAND> --help' or 'oa help <COMMAND>' for command-specific options.
@@ -119,6 +121,9 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
         ),
         "completions" => println!(
             "USAGE:\n  oa completions <bash|zsh|fish> [--out <FILE>]\n\nGenerates a self-contained shell completion script for bash, zsh, or fish."
+        ),
+        "man" => println!(
+            "USAGE:\n  oa man [-o|--out <FILE>]\n\nGenerates a groff-clean Unix man(1) roff manual page for oa and writes it to stdout or FILE."
         ),
         "mcp" => println!(
             "USAGE:\n  oa mcp\n\nRuns the stdio JSON-RPC 2.0 MCP server (exposes 14 tools: oa_init, oa_profile, oa_evaluate, oa_checkpoint, oa_ledger, oa_report, oa_status, oa_compare, oa_verify, oa_diff, oa_discover, oa_benchgen, oa_doctor, oa_clean)."
@@ -2435,6 +2440,32 @@ fn run_cli() -> Result<ExitCode, String> {
                 println!("Wrote {} completions to {file}", shell.name());
             } else {
                 print!("{script}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "man" => {
+            let mut out_path: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag_arg(&rest[i]);
+                match flag {
+                    "-h" | "--help" => {
+                        reject_bool_value(flag, inline)?;
+                        print_subcommand_help(cmd);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    "-o" | "--out" => out_path = Some(take_val(rest, &mut i, inline, flag)?),
+                    _ => return Err(format!("unknown option '{}' for man", rest[i])),
+                }
+                i += 1;
+            }
+            let page = generate_manpage();
+            if let Some(file) = out_path {
+                fs::write(&file, &page)
+                    .map_err(|e| format!("failed to write manpage to '{file}': {e}"))?;
+                println!("Wrote manpage to {file}");
+            } else {
+                print!("{page}");
             }
             Ok(ExitCode::SUCCESS)
         }

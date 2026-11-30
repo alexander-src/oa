@@ -48,7 +48,7 @@ _oa_completions() {
         prev="${COMP_WORDS[COMP_CWORD-1]}"
     fi
 
-    local subcommands="init discover benchgen run profile evaluate bench checkpoint verify status ledger report diff clean compare bisect demo doctor setup completions mcp help"
+    local subcommands="init discover benchgen run profile evaluate bench checkpoint verify status ledger report diff clean compare bisect demo doctor setup completions man mcp help"
 
     if [ "${COMP_CWORD}" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "${subcommands} --help --version" -- "${cur}") )
@@ -141,7 +141,7 @@ _oa_completions() {
             COMPREPLY=( $(compgen -d -- "${cur}") )
             return 0
             ;;
-        --out|--patch|--svg|--diff-svg|--html|--csv|--sarif|--output-file|--lock|--copy)
+        -o|--out|--patch|--svg|--diff-svg|--html|--csv|--sarif|--output-file|--lock|--copy)
             COMPREPLY=( $(compgen -f -- "${cur}") )
             return 0
             ;;
@@ -211,6 +211,9 @@ _oa_completions() {
         completions)
             COMPREPLY=( $(compgen -W "bash zsh fish --out --help" -- "${cur}") )
             ;;
+        man)
+            COMPREPLY=( $(compgen -W "-o --out --help" -- "${cur}") )
+            ;;
         mcp)
             COMPREPLY=( $(compgen -W "--help" -- "${cur}") )
             ;;
@@ -250,6 +253,7 @@ _oa() {
         'doctor:Inspect local profilers, RSS support, and agent configs'
         'setup:Register oa MCP server and SKILL.md for supported coding agents'
         'completions:Generate bash, zsh, or fish shell completions'
+        'man:Generate a Unix man(1) roff manual page'
         'mcp:Run the stdio JSON-RPC 2.0 MCP server'
         'help:Print top-level or subcommand help'
     )
@@ -484,6 +488,11 @@ _oa() {
                 '--out=[Write completion script to file]:file:_files' \
                 '(-h --help)'{-h,--help}'[Show help]'
             ;;
+        man)
+            _arguments \
+                '(-o --out)'{-o,--out}'=[Write manpage to file]:file:_files' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
         mcp)
             _arguments '(-h --help)'{-h,--help}'[Show help]'
             ;;
@@ -503,7 +512,7 @@ fi
 const FISH_COMPLETIONS: &str = r#"# Fish completion for oa (Optimize Anything)
 # Load with: oa completions fish | source
 
-set -l oa_subcommands init discover benchgen run profile evaluate bench checkpoint verify status ledger report diff clean compare bisect demo doctor setup completions mcp help
+set -l oa_subcommands init discover benchgen run profile evaluate bench checkpoint verify status ledger report diff clean compare bisect demo doctor setup completions man mcp help
 
 complete -c oa -f
 
@@ -528,6 +537,7 @@ complete -c oa -n "__fish_use_subcommand" -a demo -d "Run a self-contained live 
 complete -c oa -n "__fish_use_subcommand" -a doctor -d "Inspect local profilers, RSS support, and agent configs"
 complete -c oa -n "__fish_use_subcommand" -a setup -d "Register oa MCP server and SKILL.md for coding agents"
 complete -c oa -n "__fish_use_subcommand" -a completions -d "Generate bash, zsh, or fish shell completions"
+complete -c oa -n "__fish_use_subcommand" -a man -d "Generate a Unix man(1) roff manual page"
 complete -c oa -n "__fish_use_subcommand" -a mcp -d "Run the stdio JSON-RPC 2.0 MCP server"
 complete -c oa -n "__fish_use_subcommand" -a help -d "Print top-level or subcommand help"
 complete -c oa -n "__fish_use_subcommand" -s h -l help -d "Show help"
@@ -737,6 +747,10 @@ complete -c oa -n "__fish_seen_subcommand_from completions" -a "bash zsh fish" -
 complete -c oa -n "__fish_seen_subcommand_from completions" -l out -r -F -d "Write completion script to file"
 complete -c oa -n "__fish_seen_subcommand_from completions" -s h -l help -d "Show help"
 
+# man
+complete -c oa -n "__fish_seen_subcommand_from man" -s o -l out -r -F -d "Write manpage to file"
+complete -c oa -n "__fish_seen_subcommand_from man" -s h -l help -d "Show help"
+
 # mcp
 complete -c oa -n "__fish_seen_subcommand_from mcp" -s h -l help -d "Show help"
 
@@ -783,6 +797,7 @@ mod tests {
             "doctor",
             "setup",
             "completions",
+            "man",
             "mcp",
             "help",
         ];
