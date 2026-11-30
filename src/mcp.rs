@@ -1,19 +1,26 @@
 use std::io::{self, BufRead, BufReader, Write};
+use std::path::Path;
 
 use serde_json::{json, Value};
 
 use crate::benchgen::{generate_benchmark, BenchGenParams};
+use crate::bisect::{bisect_regression, BisectParams};
 use crate::discover::discover_repo;
 use crate::doctor::run_doctor;
 use crate::guard::EquivalencePolicy;
 use crate::session::{
-    checkpoint_session, clean_session, compare_commands, compare_git_revs, evaluate_session,
-    export_diff, get_ledger, init_session, profile_session, render_markdown_report,
-    render_svg_report, session_status, verify_session, CheckpointAction, CheckpointParams,
-    CompareGitParams, CompareParams, EvaluateParams, InitParams, MetricTarget, ProfileParams,
+    checkpoint_session, clean_session, compare_commands_with_snapshot, compare_git_matrix,
+    compare_git_revs_with_snapshot, compare_matrix, evaluate_session, export_diff, get_ledger,
+    init_session, profile_session, render_markdown_report, render_svg_report, session_status,
+    verify_session, CheckpointAction, CheckpointParams, CompareGitMatrixParams, CompareGitParams,
+    CompareMatrixParams, CompareParams, EvaluateParams, InitParams, MetricTarget, ProfileParams,
     VerifyParams,
 };
 use crate::svg::SvgTheme;
+use crate::trend::{
+    capture_snapshot, compare_against_snapshot, run_trend, save_snapshot, CaptureSnapshotParams,
+    CompareSnapshotParams, TrendParams, TrendSort,
+};
 
 /// Maximum allowed `Content-Length` payload size (16 MiB) to prevent OOM on corrupt framing.
 const MAX_RPC_CONTENT_LENGTH: usize = 16 * 1024 * 1024;
@@ -163,8 +170,8 @@ fn write_rpc_message<W: Write>(writer: &mut W, msg: &Value, framing: Framing) ->
 }
 
 fn tool_schemas() -> Value {
-    json!([
-        {
+    Value::Array(vec![
+        json!({
             "name": "oa_init",
             "description": "Initialize an oa optimization session in a git repository: locks protected test/bench files, snapshots baseline/best shadow worktrees, captures baseline timing and output SHA-256, and returns the initial hotspot profile.",
             "inputSchema": {
@@ -192,8 +199,8 @@ fn tool_schemas() -> Value {
                 },
                 "required": ["bench_cmd"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "oa_profile",
             "description": "Profile an active session or any standalone command (via cmd) and return ranked hotspots with source snippets, allocation sites, bottleneck classification, and optional hotspot deltas vs baseline or best.",
             "inputSchema": {
@@ -208,8 +215,8 @@ fn tool_schemas() -> Value {
                     "heap_track": { "type": "boolean", "description": "Linux only: attach native LD_PRELOAD peak-live heap interposer for exact file:line allocation attribution." }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "oa_evaluate",
             "description": "Evaluate the current working tree: enforces Cheat Guard locks, runs build/tests/equivalence gate, then runs balanced interleaved A/B pairs against best or baseline to return a statistically grounded verdict.",
             "inputSchema": {
@@ -226,8 +233,8 @@ fn tool_schemas() -> Value {
                     "alpha": { "type": "number" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "oa_checkpoint",
             "description": "Keep a verified optimization (advancing refs/oa/best and the shadow worktree) or revert the working tree to refs/oa/best and record the dead end in the experiment ledger.",
             "inputSchema": {
@@ -241,8 +248,8 @@ fn tool_schemas() -> Value {
                 },
                 "required": ["action", "hypothesis"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "oa_ledger",
             "description": "Return the full optimization experiment ledger, Pareto frontier IDs, cumulative speedup, and ruled-out dead ends.",
             "inputSchema": {
@@ -251,8 +258,8 @@ fn tool_schemas() -> Value {
                     "path": { "type": "string" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "oa_report",
             "description": "Generate a PR-ready Markdown, JSON, or shareable dark/light SVG optimization report with host specs, verified SHA-256 equivalence, experiment table, and reproduce command.",
             "inputSchema": {
@@ -263,8 +270,8 @@ fn tool_schemas() -> Value {
                     "theme": { "type": "string", "enum": ["dark", "light"], "description": "SVG color theme when format is 'svg' (default dark)." }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "oa_status",
             "description": "Inspect live session status: metric target, cumulative gain, Cheat Guard lock health, modified files vs best, and diff stat vs baseline.",
             "inputSchema": {
@@ -273,36 +280,104 @@ fn tool_schemas() -> Value {
                     "path": { "type": "string" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "oa_compare",
-            "description": "Run a standalone balanced interleaved A/B comparison of any two commands (cmd_a + cmd_b) OR two git revisions (git_a + optional git_b + bench_cmd) with Mann-Whitney U p-value, 95% bootstrap CI, Peak RSS, and stdout SHA-256 equivalence.",
+            "description": "Run a standalone balanced interleaved A/B comparison of two commands (cmd_a + cmd_b), two git revisions (git_a + optional git_b + bench_cmd), a candidate vs a saved baseline snapshot (baseline_snapshot + cmd_b/bench_cmd), or capture a portable single-command baseline snapshot (save_snapshot + cmd_a/bench_cmd).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
-                    "cmd_a": { "type": "string", "description": "Baseline/reference shell command (when not using git_a)." },
+                    "cmd_a": { "type": "string", "description": "Baseline/reference shell command (when not using git_a or baseline_snapshot)." },
                     "cmd_b": { "type": "string", "description": "Candidate shell command (when not using git_a)." },
                     "git_a": { "type": "string", "description": "Base git revision (e.g. 'main' or commit SHA) for detached worktree comparison." },
                     "git_b": { "type": "string", "description": "Optional candidate git revision (defaults to current working tree)." },
-                    "bench_cmd": { "type": "string", "description": "Benchmark command executed in both revisions when git_a is set." },
+                    "bench_cmd": { "type": "string", "description": "Benchmark command executed in both revisions (when git_a is set) or snapshot mode." },
                     "build_cmd": { "type": "string", "description": "Optional build command executed once per worktree when git_a is set." },
                     "copy_files": { "type": "array", "items": { "type": "string" }, "description": "Optional untracked relative files to copy into detached worktrees." },
                     "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional environment variables (KEY -> VALUE) applied to build and benchmark runs." },
+                    "baseline_snapshot": { "type": "string", "description": "Optional path to a saved baseline JSON snapshot file to compare a candidate command against." },
+                    "save_snapshot": { "type": "string", "description": "Optional path to save the captured baseline (or single-command) portable JSON snapshot." },
+                    "label": { "type": "string", "description": "Optional label stored in saved snapshot or candidate output." },
                     "metric": { "type": "string", "enum": ["wall", "rss", "pareto"] },
                     "max_rss_regression": { "type": "number" },
                     "max_wall_regression": { "type": "number" },
-                    "pairs": { "type": "integer", "description": "Interleaved A/B pairs (default 10)." },
-                    "warmup": { "type": "integer", "description": "Warmup pairs (default 2)." },
+                    "pairs": { "type": "integer", "description": "Interleaved A/B pairs or snapshot runs (default 10)." },
+                    "warmup": { "type": "integer", "description": "Warmup runs/pairs (default 2)." },
                     "min_speedup": { "type": "number" },
                     "alpha": { "type": "number" },
                     "pin_core": { "type": "integer" },
-                    "check_output": { "type": "boolean", "description": "Fail if stdout SHA-256 differs between A and B." },
+                    "check_output": { "type": "boolean", "description": "Fail if stdout SHA-256 differs between baseline/snapshot and candidate." },
                     "heap_track": { "type": "boolean", "description": "Linux: capture native LD_PRELOAD peak-live heap diff across A and B." }
                 }
             }
-        },
-        {
+        }),
+        json!({
+            "name": "oa_compare_matrix",
+            "description": "Run a multi-candidate cyclic round-robin interleaved matrix comparison across 2+ shell commands (candidates) or 2+ git revisions (git_refs + bench) to cancel host drift and rank implementations statistically.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Working directory or git repository path." },
+                    "candidates": { "type": "array", "items": { "type": "string" }, "description": "Array of 2+ shell commands to compare in cyclic round-robin order (first entry is the baseline)." },
+                    "git_refs": { "type": "array", "items": { "type": "string" }, "description": "Array of 2+ git revisions to benchmark in detached shadow worktrees (requires bench)." },
+                    "bench": { "type": "string", "description": "Benchmark command executed in each revision when git_refs is set." },
+                    "build_cmd": { "type": "string", "description": "Optional build command executed once per worktree when git_refs is set." },
+                    "copy_files": { "type": "array", "items": { "type": "string" }, "description": "Optional untracked relative files to copy into detached worktrees." },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional environment variables (KEY -> VALUE)." },
+                    "metric": { "type": "string", "enum": ["wall", "rss", "pareto"] },
+                    "max_rss_regression": { "type": "number" },
+                    "max_wall_regression": { "type": "number" },
+                    "pairs": { "type": "integer", "description": "Number of round-robin rounds (default 10)." },
+                    "warmup": { "type": "integer", "description": "Warmup rounds (default 2)." },
+                    "min_speedup": { "type": "number" },
+                    "alpha": { "type": "number" },
+                    "pin_core": { "type": "integer" },
+                    "check_output": { "type": "boolean", "description": "Fail if any candidate stdout SHA-256 differs from baseline." }
+                }
+            }
+        }),
+        json!({
+            "name": "oa_bisect",
+            "description": "Statistically bisect the first-parent git commit range good..bad in O(log N) interleaved evaluations using detached shadow worktrees to pinpoint the exact first regressing commit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Git repository path (defaults to current working directory)." },
+                    "good": { "type": "string", "description": "Known-good ancestor git revision." },
+                    "bad": { "type": "string", "description": "Known-bad descendant git revision." },
+                    "bench": { "type": "string", "description": "Benchmark command executed per candidate commit." },
+                    "build_cmd": { "type": "string", "description": "Optional build command executed once per checked-out commit." },
+                    "copy_files": { "type": "array", "items": { "type": "string" }, "description": "Optional untracked relative files to copy into detached worktrees." },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional environment variables (KEY -> VALUE)." },
+                    "metric": { "type": "string", "enum": ["wall", "rss", "pareto"], "description": "Optional metric mode (wall default; rss/pareto also enables peak RSS regression checks at threshold percent)." },
+                    "threshold": { "type": "number", "description": "Regression threshold in percent (default 5.0)." },
+                    "max_rss_regression": { "type": "number", "description": "Optional peak RSS regression threshold in percent." },
+                    "pairs": { "type": "integer", "description": "Interleaved good-vs-commit runs per step (default 7, min 4)." },
+                    "warmup": { "type": "integer", "description": "Interleaved warmup pairs per step (default 1)." },
+                    "alpha": { "type": "number", "description": "Mann-Whitney U two-sided alpha threshold (default 0.05)." },
+                    "pin_core": { "type": "integer" },
+                    "check_output": { "type": "boolean", "description": "Flag stdout SHA-256 divergence from good as a regression." }
+                },
+                "required": ["good", "bad", "bench"]
+            }
+        }),
+        json!({
+            "name": "oa_trend",
+            "description": "Analyze longitudinal wall-time and Peak RSS trends across 2+ saved benchmark snapshot JSON files or snapshot directories, returning baseline-relative and step-to-step deltas, Mann-Whitney U p-values, and regression flags.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Array of 2+ snapshot JSON file paths or 1+ directory path(s) containing .json snapshots." },
+                    "sort": { "type": "string", "enum": ["time", "name", "none"], "description": "Snapshot ordering: time (default), name, or none (input order)." },
+                    "metric": { "type": "string", "enum": ["wall", "rss", "pareto"], "description": "Metric tracked for regressions: wall (default), rss, or pareto." },
+                    "threshold": { "type": "number", "description": "Regression threshold in percent (default 5.0)." },
+                    "alpha": { "type": "number", "description": "Mann-Whitney U two-sided alpha threshold (default 0.05)." }
+                },
+                "required": ["paths"]
+            }
+        }),
+        json!({
             "name": "oa_verify",
             "description": "Run a fresh end-to-end verification of HEAD against refs/oa/baseline (Cheat Guard locks, tests, SHA-256 equivalence, and 15 interleaved A/B pairs) and return a pass/fail verification badge.",
             "inputSchema": {
@@ -318,8 +393,8 @@ fn tool_schemas() -> Value {
                     "alpha": { "type": "number" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "oa_diff",
             "description": "Return the clean unified patch and diff stat between refs/oa/baseline and refs/oa/best.",
             "inputSchema": {
@@ -329,8 +404,8 @@ fn tool_schemas() -> Value {
                     "format": { "type": "string", "enum": ["json", "patch"], "description": "Output format: json (default, includes changed_files, diff_stat, patch) or raw unified patch." }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "oa_discover",
             "description": "Zero-config repository scanner: detects languages, build system, test suite, and benchmark candidates, returning ready-to-run oa init and oa run commands.",
             "inputSchema": {
@@ -339,8 +414,8 @@ fn tool_schemas() -> Value {
                     "path": { "type": "string", "description": "Repository path (defaults to current working directory)." }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "oa_benchgen",
             "description": "Synthesize a deterministic, output-hashed benchmark harness under .oa/ when a repository has no benchmark script, and verify 3-run SHA-256 stability.",
             "inputSchema": {
@@ -353,16 +428,16 @@ fn tool_schemas() -> Value {
                     "skip_verify": { "type": "boolean", "description": "Skip 3-run determinism verification." }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "oa_doctor",
             "description": "Inspect local host hardware, profilers (Python, Node, Go, Cargo, perf, pahole, sample), peak RSS support, and coding agent MCP/SKILL.md configs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
             }
-        },
-        {
+        }),
+        json!({
             "name": "oa_clean",
             "description": "Remove .oa/ shadow worktrees and session state (and optionally refs/oa/* git references) without modifying working tree edits. Requires confirm=true.",
             "inputSchema": {
@@ -374,7 +449,7 @@ fn tool_schemas() -> Value {
                 },
                 "required": ["confirm"]
             }
-        }
+        }),
     ])
 }
 
@@ -388,6 +463,17 @@ fn str_vec_arg(args: &Value, key: &str) -> Vec<String> {
         .map(|arr| {
             arr.iter()
                 .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn env_map_arg(args: &Value) -> Vec<(String, String)> {
+    args.get("env")
+        .and_then(|v| v.as_object())
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
                 .collect()
         })
         .unwrap_or_default()
@@ -597,23 +683,79 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 .get("heap_track")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let env_vars: Vec<(String, String)> = args
-                .get("env")
-                .and_then(|v| v.as_object())
-                .map(|obj| {
-                    obj.iter()
-                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let env_vars = env_map_arg(args);
 
             let max_rss_regression = args.get("max_rss_regression").and_then(|v| v.as_f64());
             let max_wall_regression = args.get("max_wall_regression").and_then(|v| v.as_f64());
-            let res = if let Some(git_a) = str_arg(args, "git_a") {
+            let baseline_snapshot = str_arg(args, "baseline_snapshot");
+            let save_snapshot_path = str_arg(args, "save_snapshot");
+            let label = str_arg(args, "label");
+
+            // Single-command baseline snapshot capture mode via MCP:
+            // save_snapshot + (cmd_a or bench_cmd) without cmd_b, git_a, or baseline_snapshot.
+            if let Some(ref snap_file) = save_snapshot_path {
+                if baseline_snapshot.is_none()
+                    && str_arg(args, "git_a").is_none()
+                    && str_arg(args, "cmd_b").is_none()
+                {
+                    if let Some(single_cmd) =
+                        str_arg(args, "cmd_a").or_else(|| str_arg(args, "bench_cmd"))
+                    {
+                        let require_rss =
+                            metric == MetricTarget::Rss || metric == MetricTarget::Pareto;
+                        let snap = capture_snapshot(CaptureSnapshotParams {
+                            path: str_arg(args, "path"),
+                            cmd: single_cmd,
+                            label,
+                            env_vars,
+                            pairs,
+                            warmup,
+                            pin_core,
+                            require_rss,
+                        })?;
+                        save_snapshot(Path::new(snap_file), &snap)?;
+                        return serde_json::to_string_pretty(&snap).map_err(|e| e.to_string());
+                    }
+                }
+            }
+
+            let (res, mut captured_snap) = if let Some(base_snap) = baseline_snapshot {
+                if str_arg(args, "git_a").is_some() {
+                    return Err("cannot combine 'baseline_snapshot' with 'git_a'".to_string());
+                }
+                if heap_track {
+                    return Err(
+                        "'heap_track' is not supported with 'baseline_snapshot'".to_string()
+                    );
+                }
+                let cand_cmd = str_arg(args, "cmd_b")
+                    .or_else(|| str_arg(args, "bench_cmd"))
+                    .or_else(|| str_arg(args, "cmd_a"))
+                    .ok_or_else(|| {
+                        "missing required candidate command ('cmd_b' or 'bench_cmd') when 'baseline_snapshot' is provided"
+                            .to_string()
+                    })?;
+                compare_against_snapshot(CompareSnapshotParams {
+                    path: str_arg(args, "path"),
+                    baseline_snapshot: base_snap,
+                    cmd: cand_cmd,
+                    label: label.clone(),
+                    env_vars,
+                    metric,
+                    max_rss_regression,
+                    max_wall_regression,
+                    pairs,
+                    warmup,
+                    min_speedup,
+                    alpha,
+                    pin_core,
+                    check_output,
+                })?
+            } else if let Some(git_a) = str_arg(args, "git_a") {
                 let bench_cmd = str_arg(args, "bench_cmd").ok_or_else(|| {
                     "missing required argument 'bench_cmd' when 'git_a' is provided".to_string()
                 })?;
-                compare_git_revs(CompareGitParams {
+                compare_git_revs_with_snapshot(CompareGitParams {
                     path: str_arg(args, "path"),
                     git_a,
                     git_b: str_arg(args, "git_b"),
@@ -637,7 +779,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                     .ok_or_else(|| "missing required argument 'cmd_a' (or 'git_a')".to_string())?;
                 let cmd_b = str_arg(args, "cmd_b")
                     .ok_or_else(|| "missing required argument 'cmd_b'".to_string())?;
-                compare_commands(CompareParams {
+                compare_commands_with_snapshot(CompareParams {
                     path: str_arg(args, "path"),
                     cmd_a,
                     cmd_b,
@@ -654,6 +796,207 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                     heap_track,
                 })?
             };
+
+            if let Some(ref snap_file) = save_snapshot_path {
+                if let Some(ref lbl) = label {
+                    if !lbl.trim().is_empty() {
+                        captured_snap.label = lbl.clone();
+                    }
+                }
+                save_snapshot(Path::new(snap_file), &captured_snap)?;
+            }
+            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+        }
+        "oa_compare_matrix" => {
+            let metric = match str_arg(args, "metric") {
+                Some(m) => MetricTarget::parse_str(&m)?,
+                None => MetricTarget::Wall,
+            };
+            let pairs = args
+                .get("pairs")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(10);
+            let warmup = args
+                .get("warmup")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(2);
+            let min_speedup = args
+                .get("min_speedup")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.03);
+            let alpha = args.get("alpha").and_then(|v| v.as_f64()).unwrap_or(0.01);
+            let pin_core = args
+                .get("pin_core")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
+            let check_output = args
+                .get("check_output")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let env_vars = env_map_arg(args);
+            let max_rss_regression = args.get("max_rss_regression").and_then(|v| v.as_f64());
+            let max_wall_regression = args.get("max_wall_regression").and_then(|v| v.as_f64());
+
+            let git_refs = str_vec_arg(args, "git_refs");
+            let mut candidates = str_vec_arg(args, "candidates");
+            if candidates.is_empty() {
+                candidates = str_vec_arg(args, "commands");
+            }
+
+            if !git_refs.is_empty() && !candidates.is_empty() {
+                return Err(
+                    "cannot combine 'git_refs' and 'candidates' in oa_compare_matrix".to_string(),
+                );
+            }
+
+            let res = if !git_refs.is_empty() {
+                if git_refs.len() < 2 {
+                    return Err(
+                        "oa_compare_matrix requires at least 2 entries in 'git_refs'".to_string(),
+                    );
+                }
+                let bench_cmd = str_arg(args, "bench")
+                    .or_else(|| str_arg(args, "bench_cmd"))
+                    .ok_or_else(|| {
+                        "missing required argument 'bench' when 'git_refs' is provided".to_string()
+                    })?;
+                compare_git_matrix(CompareGitMatrixParams {
+                    path: str_arg(args, "path"),
+                    git_refs,
+                    bench_cmd,
+                    build_cmd: str_arg(args, "build_cmd"),
+                    copy_files: str_vec_arg(args, "copy_files"),
+                    env_vars,
+                    metric,
+                    max_rss_regression,
+                    max_wall_regression,
+                    pairs,
+                    warmup,
+                    min_speedup,
+                    alpha,
+                    pin_core,
+                    check_output,
+                })?
+            } else {
+                if candidates.len() < 2 {
+                    return Err(
+                        "oa_compare_matrix requires at least 2 commands in 'candidates' (or 2+ 'git_refs' + 'bench')"
+                            .to_string(),
+                    );
+                }
+                compare_matrix(CompareMatrixParams {
+                    path: str_arg(args, "path"),
+                    commands: candidates,
+                    env_vars,
+                    metric,
+                    max_rss_regression,
+                    max_wall_regression,
+                    pairs,
+                    warmup,
+                    min_speedup,
+                    alpha,
+                    pin_core,
+                    check_output,
+                })?
+            };
+            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+        }
+        "oa_bisect" => {
+            let good_ref = str_arg(args, "good")
+                .or_else(|| str_arg(args, "good_ref"))
+                .ok_or_else(|| "missing required argument 'good'".to_string())?;
+            let bad_ref = str_arg(args, "bad")
+                .or_else(|| str_arg(args, "bad_ref"))
+                .ok_or_else(|| "missing required argument 'bad'".to_string())?;
+            let bench_cmd = str_arg(args, "bench")
+                .or_else(|| str_arg(args, "bench_cmd"))
+                .ok_or_else(|| "missing required argument 'bench'".to_string())?;
+            let metric = match str_arg(args, "metric") {
+                Some(m) => MetricTarget::parse_str(&m)?,
+                None => MetricTarget::Wall,
+            };
+            let threshold_pct = args
+                .get("threshold")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(5.0);
+            let mut max_rss_regression_pct =
+                args.get("max_rss_regression").and_then(|v| v.as_f64());
+            if max_rss_regression_pct.is_none()
+                && matches!(metric, MetricTarget::Rss | MetricTarget::Pareto)
+            {
+                max_rss_regression_pct = Some(threshold_pct);
+            }
+            let runs = args
+                .get("pairs")
+                .or_else(|| args.get("runs"))
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(7);
+            let warmup = args
+                .get("warmup")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(1);
+            let alpha = args.get("alpha").and_then(|v| v.as_f64()).unwrap_or(0.05);
+            let pin_core = args
+                .get("pin_core")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
+            let check_output = args
+                .get("check_output")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let env_vars = env_map_arg(args);
+
+            let res = bisect_regression(BisectParams {
+                path: str_arg(args, "path"),
+                good_ref,
+                bad_ref,
+                bench_cmd,
+                build_cmd: str_arg(args, "build_cmd"),
+                copy_files: str_vec_arg(args, "copy_files"),
+                env_vars,
+                runs,
+                warmup,
+                threshold_pct,
+                alpha,
+                max_rss_regression_pct,
+                pin_core,
+                check_output,
+            })?;
+            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+        }
+        "oa_trend" => {
+            let paths = str_vec_arg(args, "paths");
+            if paths.is_empty() {
+                return Err(
+                    "missing required argument 'paths' (array of 2+ snapshot files or snapshot directories)"
+                        .to_string(),
+                );
+            }
+            let sort = match str_arg(args, "sort") {
+                Some(s) => TrendSort::parse_str(&s)?,
+                None => TrendSort::Time,
+            };
+            let metric = match str_arg(args, "metric") {
+                Some(m) => MetricTarget::parse_str(&m)?,
+                None => MetricTarget::Wall,
+            };
+            let threshold_pct = args
+                .get("threshold")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(5.0);
+            let alpha = args.get("alpha").and_then(|v| v.as_f64()).unwrap_or(0.05);
+
+            let res = run_trend(TrendParams {
+                inputs: paths,
+                sort,
+                metric,
+                threshold_pct,
+                alpha,
+            })?;
             serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
         }
         "oa_verify" => {
@@ -1121,6 +1464,52 @@ mod tests {
                 "invalid argument 'delete_refs'",
             ),
             (17, "oa_nonexistent", json!({}), "unknown tool"),
+            (18, "oa_compare_matrix", json!({}), "candidates"),
+            (
+                19,
+                "oa_compare_matrix",
+                json!({ "candidates": ["echo a"] }),
+                "at least 2",
+            ),
+            (
+                20,
+                "oa_compare_matrix",
+                json!({ "git_refs": ["HEAD~1", "HEAD"] }),
+                "bench",
+            ),
+            (
+                21,
+                "oa_compare_matrix",
+                json!({ "git_refs": ["HEAD~1", "HEAD"], "candidates": ["a", "b"] }),
+                "cannot combine",
+            ),
+            (22, "oa_bisect", json!({}), "good"),
+            (23, "oa_bisect", json!({ "good": "HEAD~1" }), "bad"),
+            (
+                24,
+                "oa_bisect",
+                json!({ "good": "HEAD~1", "bad": "HEAD" }),
+                "bench",
+            ),
+            (25, "oa_trend", json!({}), "paths"),
+            (
+                26,
+                "oa_trend",
+                json!({ "paths": ["a.json"], "sort": "bogus" }),
+                "invalid --sort",
+            ),
+            (
+                27,
+                "oa_compare",
+                json!({ "baseline_snapshot": "base.json" }),
+                "candidate command",
+            ),
+            (
+                28,
+                "oa_compare",
+                json!({ "baseline_snapshot": "base.json", "git_a": "main", "bench_cmd": "echo hi" }),
+                "cannot combine",
+            ),
         ];
 
         let mut input = String::new();

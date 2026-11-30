@@ -89,6 +89,26 @@ inputs:
     description: "Fail the workflow step if compare mode detects a statistically significant regression."
     required: false
     default: "true"
+  sarif-path:
+    description: "Optional file path to write a SARIF 2.1.0 regression/equivalence report (for GitHub Code Scanning)."
+    required: false
+    default: ""
+  html-path:
+    description: "Optional file path to write a self-contained offline HTML report."
+    required: false
+    default: ""
+  baseline-snapshot:
+    description: "Optional path to a saved baseline JSON snapshot file to compare against in 'compare' mode."
+    required: false
+    default: ""
+  save-snapshot:
+    description: "Optional file path to save a portable JSON benchmark snapshot (baseline A or single-command capture)."
+    required: false
+    default: ""
+  label:
+    description: "Optional label recorded in saved snapshots or snapshot comparisons."
+    required: false
+    default: ""
   version:
     description: "oa release version to download ('latest' or a tag like 'v0.12.0')."
     required: false
@@ -96,7 +116,7 @@ inputs:
 
 outputs:
   verdict:
-    description: "Verdict returned by oa (faster, noise, slower, verified, or failed)."
+    description: "Verdict returned by oa (faster, noise, slower, verified, failed, or captured)."
     value: ${{ steps.run.outputs.verdict }}
   ratio:
     description: "Median paired ratio (A / B)."
@@ -119,6 +139,15 @@ outputs:
   outputs-identical:
     description: "Whether stdout SHA-256 matched between baseline and candidate ('true' or 'false')."
     value: ${{ steps.run.outputs.outputs-identical }}
+  sarif-path:
+    description: "Path to the generated SARIF 2.1.0 report file (empty if not generated)."
+    value: ${{ steps.run.outputs.sarif-path }}
+  html-path:
+    description: "Path to the generated offline HTML report file (empty if not generated)."
+    value: ${{ steps.run.outputs.html-path }}
+  snapshot-path:
+    description: "Path to the saved portable JSON benchmark snapshot file (empty if not generated)."
+    value: ${{ steps.run.outputs.snapshot-path }}
 
 runs:
   using: "composite"
@@ -198,6 +227,11 @@ runs:
         OA_ALPHA: ${{ inputs.alpha }}
         OA_CHECK_OUTPUT: ${{ inputs.check-output }}
         OA_FAIL_REGRESSION: ${{ inputs.fail-on-regression }}
+        OA_SARIF_PATH: ${{ inputs.sarif-path }}
+        OA_HTML_PATH: ${{ inputs.html-path }}
+        OA_BASELINE_SNAPSHOT: ${{ inputs.baseline-snapshot }}
+        OA_SAVE_SNAPSHOT: ${{ inputs.save-snapshot }}
+        OA_LABEL: ${{ inputs.label }}
       run: |
         set -euo pipefail
         PY_BIN="python3"
@@ -206,6 +240,12 @@ runs:
         fi
         OUT_JSON="${RUNNER_TEMP}/oa-result.json"
         rm -f "$OUT_JSON"
+
+        for artifact_path in "$OA_SARIF_PATH" "$OA_HTML_PATH" "$OA_SAVE_SNAPSHOT"; do
+          if [ -n "$artifact_path" ]; then
+            mkdir -p "$(dirname "$artifact_path")"
+          fi
+        done
 
         GUARDRAIL_ARGS=()
         if [ -n "$OA_MAX_RSS_REGRESSION" ]; then
@@ -229,11 +269,20 @@ runs:
           STATUS=$?
           set -e
 
-          "$PY_BIN" - "$OUT_JSON" "$STATUS" <<'PY'
+          if [ -n "$OA_SARIF_PATH" ]; then
+            oa report --format sarif --path "$OA_PATH" --out "$OA_SARIF_PATH" || true
+          fi
+          if [ -n "$OA_HTML_PATH" ]; then
+            oa report --format html --path "$OA_PATH" --out "$OA_HTML_PATH" || true
+          fi
+
+          "$PY_BIN" - "$OUT_JSON" "$STATUS" "$OA_SARIF_PATH" "$OA_HTML_PATH" <<'PY'
         import json, os, sys
 
         path = sys.argv[1]
         status = int(sys.argv[2])
+        sarif_path = sys.argv[3].strip()
+        html_path = sys.argv[4].strip()
         if not os.path.isfile(path) or os.path.getsize(path) == 0:
             print(f"::error::oa verify did not produce JSON output (exit {status}).", file=sys.stderr)
             sys.exit(status or 1)
@@ -274,6 +323,9 @@ runs:
         if isinstance(eq, dict) and "passed" in eq:
             outputs_identical = "true" if eq.get("passed") else "false"
 
+        out_sarif = sarif_path if (sarif_path and os.path.isfile(sarif_path)) else ""
+        out_html = html_path if (html_path and os.path.isfile(html_path)) else ""
+
         gh_out = os.environ.get("GITHUB_OUTPUT")
         if gh_out:
             with open(gh_out, "a", encoding="utf-8") as out:
@@ -285,6 +337,9 @@ runs:
                 out.write(f"peak-rss-a-kb={'' if rss_a is None else rss_a}\n")
                 out.write(f"peak-rss-b-kb={'' if rss_b is None else rss_b}\n")
                 out.write(f"outputs-identical={outputs_identical}\n")
+                out.write(f"sarif-path={out_sarif}\n")
+                out.write(f"html-path={out_html}\n")
+                out.write("snapshot-path=\n")
 
         badge = data.get("badge", "")
         print(badge)
@@ -292,6 +347,10 @@ runs:
         if rss_a is not None and rss_b is not None:
             rss_delta = f"{float(rss_change_pct):+.1f}%" if rss_change_pct else "n/a"
             summary_md += f"\n- Peak RSS: {rss_a} KiB -> {rss_b} KiB ({rss_delta})\n"
+        if out_sarif:
+            summary_md += f"- SARIF report: `{out_sarif}`\n"
+        if out_html:
+            summary_md += f"- HTML report: `{out_html}`\n"
         gh_summary = os.environ.get("GITHUB_STEP_SUMMARY")
         if gh_summary:
             with open(gh_summary, "a", encoding="utf-8") as sm:
@@ -316,6 +375,98 @@ runs:
               EXTRA_ARGS+=(--env "$env_line")
             fi
           done <<< "$OA_ENV_VARS"
+        fi
+        if [ -n "$OA_LABEL" ]; then
+          EXTRA_ARGS+=(--label "$OA_LABEL")
+        fi
+
+        # Single-command portable snapshot capture mode (save-snapshot without baseline-snapshot or 2 commands).
+        if [ "$OA_MODE" = "compare" ] && [ -n "$OA_SAVE_SNAPSHOT" ] && [ -z "$OA_BASELINE_SNAPSHOT" ] && { [ -z "$OA_CMD_A" ] || [ -z "$OA_CMD_B" ]; }; then
+          SINGLE_CMD="${OA_BENCH_CMD:-${OA_CMD_A:-$OA_CMD_B}}"
+          if [ -z "$SINGLE_CMD" ]; then
+            echo "::error::save-snapshot single-command capture requires bench-cmd (or cmd-a)."
+            exit 1
+          fi
+          CAPTURE_ARGS=()
+          if [ -n "$OA_ENV_VARS" ]; then
+            while IFS= read -r env_line || [ -n "$env_line" ]; do
+              env_line="${env_line%$'\r'}"
+              if [ -n "$env_line" ]; then
+                CAPTURE_ARGS+=(--env "$env_line")
+              fi
+            done <<< "$OA_ENV_VARS"
+          fi
+          if [ -n "$OA_LABEL" ]; then
+            CAPTURE_ARGS+=(--label "$OA_LABEL")
+          fi
+          set +e
+          oa compare --save-snapshot "$OA_SAVE_SNAPSHOT" \
+            --path "$OA_PATH" \
+            --metric "$OA_METRIC" \
+            --pairs "$OA_PAIRS" \
+            --warmup "$OA_WARMUP" \
+            "${CAPTURE_ARGS[@]}" \
+            --json -- "$SINGLE_CMD" > "$OUT_JSON"
+          STATUS=$?
+          set -e
+          if [ "$STATUS" -ne 0 ]; then
+            echo "::error::oa compare --save-snapshot exited with status ${STATUS}."
+            exit "$STATUS"
+          fi
+          "$PY_BIN" - "$OUT_JSON" "$OA_SAVE_SNAPSHOT" <<'PY'
+        import json, os, sys
+
+        path = sys.argv[1]
+        snap_path = sys.argv[2].strip()
+        with open(path, encoding="utf-8") as fh:
+            snap = json.load(fh)
+        w_sum = snap.get("wall_summary") or {}
+        med = float(w_sum.get("median_ms", 0.0))
+        p95 = float(w_sum.get("p95_ms", 0.0))
+        count = len(snap.get("wall_ms") or [])
+        rss = snap.get("peak_rss_median_kib")
+        label = snap.get("label", "snapshot")
+        out_snap = snap_path if (snap_path and os.path.isfile(snap_path)) else ""
+
+        gh_out = os.environ.get("GITHUB_OUTPUT")
+        if gh_out:
+            with open(gh_out, "a", encoding="utf-8") as out:
+                out.write("verdict=captured\n")
+                out.write("ratio=1.0000\n")
+                out.write("p-value=1.000000\n")
+                out.write("wall-change-pct=0.00\n")
+                out.write("rss-change-pct=\n")
+                out.write(f"peak-rss-a-kb={'' if rss is None else rss}\n")
+                out.write("peak-rss-b-kb=\n")
+                out.write("outputs-identical=true\n")
+                out.write("sarif-path=\n")
+                out.write("html-path=\n")
+                out.write(f"snapshot-path={out_snap}\n")
+
+        md = (
+            f"### oa snapshot (`{label}`)\n\n"
+            f"- Median wall time: `{med:.2f} ms` (p95 `{p95:.2f} ms`, n={count})\n"
+            f"- Snapshot saved: `{out_snap}`\n"
+        )
+        if rss is not None:
+            md += f"- Peak RSS: `{rss} KiB`\n"
+        print(md)
+        gh_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if gh_summary:
+            with open(gh_summary, "a", encoding="utf-8") as sm:
+                sm.write(md + "\n")
+        PY
+          exit 0
+        fi
+
+        if [ -n "$OA_SARIF_PATH" ]; then
+          EXTRA_ARGS+=(--sarif "$OA_SARIF_PATH")
+        fi
+        if [ -n "$OA_HTML_PATH" ]; then
+          EXTRA_ARGS+=(--html "$OA_HTML_PATH")
+        fi
+        if [ -n "$OA_SAVE_SNAPSHOT" ]; then
+          EXTRA_ARGS+=(--save-snapshot "$OA_SAVE_SNAPSHOT")
         fi
 
         if [ "$OA_MODE" = "git-compare" ]; then
@@ -355,9 +506,27 @@ runs:
             --json > "$OUT_JSON"
           STATUS=$?
           set -e
+        elif [ -n "$OA_BASELINE_SNAPSHOT" ]; then
+          CAND_CMD="${OA_BENCH_CMD:-${OA_CMD_B:-$OA_CMD_A}}"
+          if [ -z "$CAND_CMD" ]; then
+            echo "::error::baseline-snapshot comparison requires bench-cmd (or cmd-b)."
+            exit 1
+          fi
+          set +e
+          oa compare --baseline-snapshot "$OA_BASELINE_SNAPSHOT" \
+            --path "$OA_PATH" \
+            --metric "$OA_METRIC" \
+            --pairs "$OA_PAIRS" \
+            --warmup "$OA_WARMUP" \
+            --min-speedup "$OA_MIN_SPEEDUP" \
+            --alpha "$OA_ALPHA" \
+            "${EXTRA_ARGS[@]}" \
+            --json -- "$CAND_CMD" > "$OUT_JSON"
+          STATUS=$?
+          set -e
         else
           if [ -z "$OA_CMD_A" ] || [ -z "$OA_CMD_B" ]; then
-            echo "::error::compare mode requires both cmd-a and cmd-b inputs."
+            echo "::error::compare mode requires both cmd-a and cmd-b inputs (or baseline-snapshot / save-snapshot)."
             exit 1
           fi
           set +e
@@ -379,7 +548,7 @@ runs:
           exit "$STATUS"
         fi
 
-        "$PY_BIN" - "$OUT_JSON" "$OA_FAIL_REGRESSION" "$OA_MODE" "$OA_LABEL_A" "$OA_LABEL_B" "$OA_BASE_REF" "$OA_HEAD_REF" <<'PY'
+        "$PY_BIN" - "$OUT_JSON" "$OA_FAIL_REGRESSION" "$OA_MODE" "$OA_LABEL_A" "$OA_LABEL_B" "$OA_BASE_REF" "$OA_HEAD_REF" "$OA_SARIF_PATH" "$OA_HTML_PATH" "$OA_SAVE_SNAPSHOT" <<'PY'
         import json, os, sys
 
         path = sys.argv[1]
@@ -389,6 +558,9 @@ runs:
         custom_label_b = sys.argv[5].strip()
         base_ref = sys.argv[6].strip()
         head_ref = sys.argv[7].strip()
+        sarif_path = sys.argv[8].strip()
+        html_path = sys.argv[9].strip()
+        save_snapshot = sys.argv[10].strip()
 
         if not os.path.isfile(path) or os.path.getsize(path) == 0:
             print("::error::oa compare did not produce JSON output.", file=sys.stderr)
@@ -406,8 +578,8 @@ runs:
         def escape_cell(text):
             return str(text).replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()
 
-        default_a = base_ref if (mode == "git-compare" and base_ref) else "Cmd A"
-        default_b = (head_ref or "working tree") if mode == "git-compare" else "Cmd B"
+        default_a = base_ref if (mode == "git-compare" and base_ref) else (data.get("cmd_a") or "Cmd A")
+        default_b = (head_ref or "working tree") if mode == "git-compare" else (data.get("cmd_b") or "Cmd B")
         label_a = escape_cell(custom_label_a or default_a)
         label_b = escape_cell(custom_label_b or default_b)
 
@@ -439,6 +611,10 @@ runs:
         if isinstance(rss_a, (int, float)) and isinstance(rss_b, (int, float)) and rss_a > 0:
             rss_change_pct = f"{((rss_b - rss_a) / rss_a) * 100.0:.2f}"
 
+        out_sarif = sarif_path if (sarif_path and os.path.isfile(sarif_path)) else ""
+        out_html = html_path if (html_path and os.path.isfile(html_path)) else ""
+        out_snap = save_snapshot if (save_snapshot and os.path.isfile(save_snapshot)) else ""
+
         gh_out = os.environ.get("GITHUB_OUTPUT")
         if gh_out:
             with open(gh_out, "a", encoding="utf-8") as out:
@@ -450,6 +626,9 @@ runs:
                 out.write(f"peak-rss-a-kb={'' if rss_a is None else rss_a}\n")
                 out.write(f"peak-rss-b-kb={'' if rss_b is None else rss_b}\n")
                 out.write(f"outputs-identical={'true' if outputs_identical else 'false'}\n")
+                out.write(f"sarif-path={out_sarif}\n")
+                out.write(f"html-path={out_html}\n")
+                out.write(f"snapshot-path={out_snap}\n")
 
         rows = [
             f"| Median ({unit}) | {float(base.get('median_ms', 0.0)):.2f} | {float(cand.get('median_ms', 0.0)):.2f} | **{ratio:.2f}x** |",
@@ -470,6 +649,15 @@ runs:
         reason = data.get("reason")
         if reason:
             md += f"\n> {escape_cell(reason)}\n"
+        artifacts = []
+        if out_sarif:
+            artifacts.append(f"SARIF: `{out_sarif}`")
+        if out_html:
+            artifacts.append(f"HTML: `{out_html}`")
+        if out_snap:
+            artifacts.append(f"Snapshot: `{out_snap}`")
+        if artifacts:
+            md += "\nArtifacts: " + " | ".join(artifacts) + "\n"
 
         print(md)
         gh_summary = os.environ.get("GITHUB_STEP_SUMMARY")
