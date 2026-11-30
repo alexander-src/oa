@@ -213,10 +213,10 @@ pub fn run_doctor() -> DoctorReport {
     // Peak RSS (--metric rss)
     #[cfg(target_os = "linux")]
     {
-        let has_gnu_time = std::path::Path::new("/usr/bin/time").exists();
+        let has_gnu_time = crate::runner::has_gnu_time();
         let has_py = command_exists("python3");
         let detail = if has_gnu_time {
-            "/usr/bin/time available (--metric rss enabled)".to_string()
+            "GNU /usr/bin/time available (--metric rss enabled)".to_string()
         } else if has_py {
             "python3 resource.getrusage fallback available (--metric rss enabled)".to_string()
         } else {
