@@ -2,6 +2,21 @@
 
 All notable changes to `oa` are documented in this file.
 
+## [0.12.0] - 2026-11-30
+
+### Multi-candidate matrix comparison and statistical git bisection
+- Added multi-candidate cyclic round-robin matrix comparison (`oa compare <BASE> <CAND_1> <CAND_2> ...` and `oa compare --git-refs <R1,R2,...> --bench <CMD>`) rotating execution order every round (`[0,1,2]`, `[1,2,0]`, `[2,0,1]`) with baseline-referenced Mann-Whitney U p-values, 95% bootstrap CIs, Peak RSS deltas, SHA-256 output equivalence checks, fastest-to-slowest ranking, and RAII detached shadow worktree cleanup (#26).
+- Added statistical git regression bisection (`oa bisect --good <REF> --bad <REF> --bench <CMD>`) searching first-parent commit history in `O(log N)` steps over two reusable RAII detached shadow worktrees with interleaved good-vs-commit benchmarking, `--threshold`, `--max-rss-regression`, `--check-output`, `--markdown <FILE>`, and `--html <FILE>` exports (#27).
+
+### Self-contained HTML, RFC 4180 CSV, SARIF 2.1.0, and Unix manpage exports
+- Added a zero-dependency dark/light HTML report renderer (`oa report --format html`, `oa compare --html <FILE>`, and `oa bisect --html <FILE>`) with inline CSS, embedded inline SVG charts (including matrix and bisect bar charts), strict HTML escaping, and non-finite float guards (#26, #27).
+- Added RFC 4180 CSV (`oa report --format csv`) and SARIF 2.1.0 (`oa report --format sarif`, `oa compare --sarif <FILE>`) exporters mapping `OA001` (wall regression), `OA002` (peak RSS regression), `OA003` (equivalence mismatch), and `OA004` (Cheat Guard lock violation) for GitHub Code Scanning (#27).
+- Added built-in Unix `man(1)` roff generation (`oa man [-o|--out <FILE>]`) verified with `groff -Tutf8 -man -ww -z` (zero warnings), updated Bash/Zsh/Fish completions across all subcommands and formats, and bundled `oa.1` at archive root across all Linux (GNU + musl), macOS, and Windows release archives (#28, #29).
+
+### Discovery, Cheat Guard hardening, and deterministic fuzzing
+- Switched `discover::find_files_matching` and `benchgen::detect_go_benchmarks` to `fs::symlink_metadata` so directory symlink cycles cannot loop or OOM, capped Go benchmark scanning at depth 8, removed duplicate `PATH` lookup in `discover.rs`, fixed venv Python path resolution via `Path::with_file_name`, and expanded Cheat Guard auto-lock coverage for root C/C++ test files (`*_test.{c,cc,cpp,cxx}`) and suffix benchmarks (`*_bench.rs`, `*_bench.py`, `*.bench.{js,ts,mjs}`, `*_benchmark.*`) (#25).
+- Added a zero-dependency Xorshift64 deterministic invariant and fuzz stress suite (`tests/fuzz_invariants.rs`) exercising 8,500+ randomized cases across statistics, profiler/heaptrack parsers, HTML/SVG/CSV/SARIF escaping, MCP JSON-RPC framing, and bisection binary search (#28).
+
 ## v0.11.0
 
 ### CLI, completions, and GitHub Action
