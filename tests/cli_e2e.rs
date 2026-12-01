@@ -1360,7 +1360,7 @@ fn cli_suite_toml_dry_run_filters_budgets_snapshots_and_all_formats() {
     let slow_py = tmp.path.join("slow.py");
     let diff_py = tmp.path.join("diff.py");
     fs::write(&fast_py, "print(42)\n").unwrap();
-    fs::write(&slow_py, "import time\ntime.sleep(0.08)\nprint(42)\n").unwrap();
+    fs::write(&slow_py, "import time\ntime.sleep(0.15)\nprint(42)\n").unwrap();
     fs::write(&diff_py, "print(99)\n").unwrap();
 
     // 1. Clean passing suite with 2 benchmarks, tags, env, generous wall/RSS budgets,
@@ -1458,8 +1458,8 @@ fn cli_suite_toml_dry_run_filters_budgets_snapshots_and_all_formats() {
         &fail_toml,
         format!(
             "[defaults]\n\
-             runs = 5\n\
-             warmup = 0\n\
+             runs = 6\n\
+             warmup = 1\n\
              threshold = 5.0\n\
              alpha = 0.05\n\
              check_output = true\n\
@@ -1856,7 +1856,7 @@ print(json.dumps({
 
     let tmp = TempDir::new("junit_cli");
     tmp.write("fast.py", "print(42)\n");
-    tmp.write("slow.py", "import time\ntime.sleep(0.08)\nprint(42)\n");
+    tmp.write("slow.py", "import time\ntime.sleep(0.15)\nprint(42)\n");
     tmp.write("diff.py", "print(99)\n");
     let path_flag = format!("--path={}", tmp.path_str());
     let fast_cmd = format!("{py} fast.py");
@@ -1901,8 +1901,8 @@ print(json.dumps({
         "compare",
         &fast_cmd,
         &slow_cmd,
-        "--pairs=5",
-        "--warmup=0",
+        "--pairs=6",
+        "--warmup=1",
         "--alpha=0.05",
         "--fail-on-regression",
         &format!("--junit={}", reg_junit.display()),
@@ -1951,8 +1951,8 @@ print(json.dumps({
         &fast_cmd,
         &fast_cmd,
         &slow_cmd,
-        "--pairs=5",
-        "--warmup=0",
+        "--pairs=6",
+        "--warmup=1",
         "--alpha=0.05",
         "--format=junit",
         &path_flag,
@@ -2031,8 +2031,8 @@ print(json.dumps({
         &fail_suite_toml,
         format!(
             "[defaults]\n\
-             runs = 5\n\
-             warmup = 0\n\
+             runs = 6\n\
+             warmup = 1\n\
              threshold = 5.0\n\
              alpha = 0.05\n\
              check_output = true\n\
