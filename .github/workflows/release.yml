@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to backfill macOS binaries (e.g. v0.17.0)"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -11,6 +17,7 @@ permissions:
 jobs:
   build:
     name: Build ${{ matrix.target }}
+    if: github.event_name != 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -83,6 +90,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: build
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -110,11 +118,13 @@ jobs:
 
   build-macos:
     name: Build macOS (arm64 + x86_64)
-    runs-on: macos-latest
-    timeout-minutes: 15
+    runs-on: macos-15-intel
+    timeout-minutes: 30
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -141,7 +151,7 @@ jobs:
   attach-macos:
     name: Attach macOS binaries to Release
     needs: [publish, build-macos]
-    if: ${{ needs.publish.result == 'success' && needs.build-macos.result == 'success' }}
+    if: always() && needs.build-macos.result == 'success' && (github.event_name == 'workflow_dispatch' || needs.publish.result == 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -150,6 +160,14 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      - name: Download existing release assets for backfill
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        working-directory: artifacts
+        run: |
+          gh release download "$TAG" --repo "${{ github.repository }}" --pattern 'oa-linux-*' --pattern 'oa-windows-*' --clobber
       - name: Refresh SHA256SUMS with macOS archives
         working-directory: artifacts
         run: |
@@ -161,6 +179,7 @@ jobs:
       - name: Upload macOS assets and updated checksums
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           files: |
             artifacts/oa-macos-arm64.tar.gz
             artifacts/oa-macos-x86_64.tar.gz
