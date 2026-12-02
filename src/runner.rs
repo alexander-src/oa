@@ -1,15 +1,120 @@
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Thread-local default per-command timeout in microseconds (`0` disables timeout).
+    static DEFAULT_TIMEOUT_US: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Maximum allowed per-run timeout (24 hours).
+pub const MAX_TIMEOUT_SECS: f64 = 86_400.0;
+
+/// Parses a human-friendly per-run timeout specification (`5`, `0.5`, `2.5s`, `500ms`) into seconds.
+pub fn parse_timeout_secs(raw: &str) -> Result<f64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "--timeout requires a positive duration in seconds (e.g. 5, 0.5, 500ms)".into(),
+        );
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let secs =
+        if let Some(num_str) = lower.strip_suffix("ms") {
+            let ms: f64 = num_str.trim().parse().map_err(|_| {
+                format!("invalid --timeout '{raw}' (expected positive seconds or ms)")
+            })?;
+            ms / 1000.0
+        } else if let Some(num_str) = lower.strip_suffix('s') {
+            num_str.trim().parse::<f64>().map_err(|_| {
+                format!("invalid --timeout '{raw}' (expected positive seconds or ms)")
+            })?
+        } else {
+            lower.parse::<f64>().map_err(|_| {
+                format!("invalid --timeout '{raw}' (expected positive seconds or ms)")
+            })?
+        };
+    validate_timeout_secs(secs).map_err(|e| format!("invalid --timeout '{raw}': {e}"))
+}
+
+/// Validates a numeric timeout in seconds (`> 0.0`, finite, `<= MAX_TIMEOUT_SECS`).
+pub fn validate_timeout_secs(secs: f64) -> Result<f64, String> {
+    if !secs.is_finite() || secs <= 0.0 {
+        return Err(format!(
+            "invalid timeout {secs}: expected a finite value > 0 seconds"
+        ));
+    }
+    if secs > MAX_TIMEOUT_SECS {
+        return Err(format!(
+            "invalid timeout {secs}s: exceeds maximum allowed timeout ({MAX_TIMEOUT_SECS}s)"
+        ));
+    }
+    Ok(secs)
+}
+
+fn duration_to_micros_nonzero(timeout: Option<Duration>) -> u64 {
+    match timeout {
+        None => 0,
+        Some(d) => {
+            let us = d.as_micros();
+            if us == 0 {
+                1
+            } else if us > u64::MAX as u128 {
+                u64::MAX
+            } else {
+                us as u64
+            }
+        }
+    }
+}
+
+/// Returns the active default per-command timeout for the current thread, if any.
+pub fn default_command_timeout() -> Option<Duration> {
+    let us = DEFAULT_TIMEOUT_US.with(Cell::get);
+    if us == 0 {
+        None
+    } else {
+        Some(Duration::from_micros(us))
+    }
+}
+
+/// RAII guard that scopes a thread-local per-command timeout and restores the previous value on drop.
+pub struct ScopedCommandTimeout {
+    prev_us: u64,
+}
+
+impl ScopedCommandTimeout {
+    pub fn from_secs(timeout_secs: Option<f64>) -> Self {
+        let dur = timeout_secs
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(Duration::from_secs_f64);
+        Self::new(dur)
+    }
+
+    pub fn new(timeout: Option<Duration>) -> Self {
+        let next_us = duration_to_micros_nonzero(timeout);
+        let prev_us = DEFAULT_TIMEOUT_US.with(|slot| slot.replace(next_us));
+        Self { prev_us }
+    }
+}
+
+impl Drop for ScopedCommandTimeout {
+    fn drop(&mut self) {
+        DEFAULT_TIMEOUT_US.with(|slot| slot.set(self.prev_us));
+    }
+}
 
 /// Result of executing a shell command in a target working directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -505,6 +610,141 @@ pub fn run_command_with_env(
     measure_rusage: bool,
     env_vars: &[(String, String)],
 ) -> Result<RunOutcome, String> {
+    run_command_with_timeout(
+        cmd,
+        cwd,
+        pin_core,
+        measure_rusage,
+        env_vars,
+        default_command_timeout(),
+    )
+}
+
+fn kill_child_tree_best_effort(pid: u32) {
+    #[cfg(unix)]
+    {
+        if command_exists("pkill") {
+            let _ = Command::new("pkill")
+                .args(["-KILL", "-P", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn execute_command_with_timeout(
+    command: &mut Command,
+    cmd: &str,
+    cwd: &Path,
+    timeout: Option<Duration>,
+) -> Result<(Output, f64), String> {
+    let start = Instant::now();
+    let Some(limit) = timeout else {
+        let output = command
+            .output()
+            .map_err(|e| format!("failed to execute '{cmd}' in '{}': {e}", cwd.display()))?;
+        return Ok((output, start.elapsed().as_secs_f64() * 1000.0));
+    };
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("failed to execute '{cmd}' in '{}': {e}", cwd.display()))?;
+    let pid = child.id();
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let elapsed = start.elapsed();
+                if elapsed >= limit {
+                    kill_child_tree_best_effort(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(stdout_thread);
+                    drop(stderr_thread);
+                    return Err(format!(
+                        "command '{cmd}' timed out after {:.3}s (limit {:.3}s)",
+                        elapsed.as_secs_f64(),
+                        limit.as_secs_f64()
+                    ));
+                }
+                let remaining = limit.saturating_sub(elapsed);
+                let step = if elapsed < Duration::from_millis(50) {
+                    Duration::from_millis(1)
+                } else if elapsed < Duration::from_millis(500) {
+                    Duration::from_millis(5)
+                } else {
+                    Duration::from_millis(15)
+                };
+                thread::sleep(step.min(remaining));
+            }
+            Err(e) => {
+                kill_child_tree_best_effort(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "failed waiting on '{cmd}' in '{}': {e}",
+                    cwd.display()
+                ));
+            }
+        }
+    };
+
+    let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    Ok((
+        Output {
+            status,
+            stdout,
+            stderr,
+        },
+        wall_ms,
+    ))
+}
+
+/// Runs a command with extra environment variables and an optional per-run wall-clock timeout.
+pub fn run_command_with_timeout(
+    cmd: &str,
+    cwd: &Path,
+    pin_core: Option<usize>,
+    measure_rusage: bool,
+    env_vars: &[(String, String)],
+    timeout: Option<Duration>,
+) -> Result<RunOutcome, String> {
     let mut user_ms = None;
     let mut sys_ms = None;
     let mut peak_rss_kb = None;
@@ -641,11 +881,15 @@ pub fn run_command_with_env(
         command.env(k, v);
     }
 
-    let start = Instant::now();
-    let output = command
-        .output()
-        .map_err(|e| format!("failed to execute '{cmd}' in '{}': {e}", cwd.display()))?;
-    let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let (output, wall_ms) = match execute_command_with_timeout(&mut command, cmd, cwd, timeout) {
+        Ok(res) => res,
+        Err(err) => {
+            if let Some(tf) = time_file {
+                let _ = fs::remove_file(tf);
+            }
+            return Err(err);
+        }
+    };
 
     let mut stderr = output.stderr;
 
@@ -861,5 +1105,70 @@ warning: slow path triggered
         ));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_timeout_secs_accepts_seconds_ms_and_rejects_invalid() {
+        assert!((parse_timeout_secs("5").unwrap() - 5.0).abs() < 1e-9);
+        assert!((parse_timeout_secs("0.25s").unwrap() - 0.25).abs() < 1e-9);
+        assert!((parse_timeout_secs("500ms").unwrap() - 0.5).abs() < 1e-9);
+        assert!((parse_timeout_secs(" 1.5S ").unwrap() - 1.5).abs() < 1e-9);
+        for bad in ["", "0", "-1", "-0.5s", "0ms", "NaN", "inf", "abc", "99999"] {
+            assert!(
+                parse_timeout_secs(bad).is_err(),
+                "expected error for '{bad}'"
+            );
+        }
+    }
+
+    #[test]
+    fn run_command_with_timeout_completes_fast_and_kills_hung_command() {
+        let cwd = std::env::temp_dir();
+        let fast_cmd = if cfg!(windows) {
+            "echo ok"
+        } else {
+            "printf ok"
+        };
+        let out = run_command_with_timeout(
+            fast_cmd,
+            &cwd,
+            None,
+            true,
+            &[],
+            Some(Duration::from_secs(5)),
+        )
+        .expect("fast command should succeed under timeout");
+        assert_eq!(out.exit_code, 0);
+        assert!(String::from_utf8_lossy(&out.stdout).contains("ok"));
+
+        let slow_cmd = if cfg!(windows) {
+            "ping -n 6 127.0.0.1 >nul"
+        } else {
+            "sleep 5"
+        };
+        let t0 = Instant::now();
+        let err = run_command_with_timeout(
+            slow_cmd,
+            &cwd,
+            None,
+            false,
+            &[],
+            Some(Duration::from_millis(120)),
+        )
+        .expect_err("slow command must time out");
+        assert!(err.contains("timed out after"), "unexpected err: {err}");
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "timeout kill took too long: {:?}",
+            t0.elapsed()
+        );
+
+        // Verify ScopedCommandTimeout restores previous value cleanly.
+        assert_eq!(default_command_timeout(), None);
+        {
+            let _guard = ScopedCommandTimeout::from_secs(Some(2.5));
+            assert_eq!(default_command_timeout(), Some(Duration::from_millis(2500)));
+        }
+        assert_eq!(default_command_timeout(), None);
     }
 }

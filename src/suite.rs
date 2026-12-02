@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::env_audit::collect_env_audit;
 use crate::guard::hash_prefix;
-use crate::runner::{collect_host_info, HostInfo};
+use crate::runner::{collect_host_info, validate_timeout_secs, HostInfo, ScopedCommandTimeout};
 use crate::session::{
     compare_commands_with_candidate_snapshot, escape_csv_field, escape_md_table_cell,
     format_md_code_span, CompareParams, CompareResult, MetricTarget,
@@ -63,6 +63,8 @@ pub struct SuiteDefaults {
     pub fail_on_regression: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin_core: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<f64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
 }
@@ -78,6 +80,7 @@ impl Default for SuiteDefaults {
             check_output: true,
             fail_on_regression: true,
             pin_core: None,
+            timeout_secs: None,
             env: BTreeMap::new(),
         }
     }
@@ -108,6 +111,8 @@ pub struct SuiteBenchConfig {
     pub fail_on_regression: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin_core: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_wall_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -307,6 +312,8 @@ pub struct SuiteListEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin_core: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
@@ -371,6 +378,7 @@ pub fn list_suite(
             max_wall_ms: b.max_wall_ms,
             max_rss_kib: b.max_rss_kib,
             pin_core: b.pin_core.or(defaults.pin_core),
+            timeout_secs: b.timeout_secs.or(defaults.timeout_secs),
             cwd: b.cwd.clone(),
             tags: b.tags.clone(),
             env,
@@ -494,6 +502,7 @@ pub struct SuiteRunParams {
     pub dry_run: bool,
     pub fail_fast: bool,
     pub save_snapshots_dir: Option<String>,
+    pub timeout_secs: Option<f64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -904,6 +913,7 @@ struct PendingBench {
     check_output: Option<bool>,
     fail_on_regression: Option<bool>,
     pin_core: Option<usize>,
+    timeout_secs: Option<f64>,
     max_wall_ms: Option<f64>,
     max_rss_kib: Option<u64>,
     cwd: Option<String>,
@@ -928,6 +938,7 @@ impl PendingBench {
             check_output: None,
             fail_on_regression: None,
             pin_core: None,
+            timeout_secs: None,
             max_wall_ms: None,
             max_rss_kib: None,
             cwd: None,
@@ -1110,6 +1121,11 @@ pub fn parse_suite_toml(raw: &str) -> Result<SuiteConfig, String> {
                     "pin_core" => {
                         defaults.pin_core = Some(expect_usize(val, "pin_core", start_line)?);
                     }
+                    "timeout_secs" => {
+                        let v = expect_f64(val, "timeout_secs", start_line)?;
+                        validate_timeout_secs(v).map_err(|e| format!("line {start_line}: {e}"))?;
+                        defaults.timeout_secs = Some(v);
+                    }
                     "env" => {
                         let tbl = expect_env_table(val, "env", start_line)?;
                         for (ek, ev) in tbl {
@@ -1181,6 +1197,11 @@ pub fn parse_suite_toml(raw: &str) -> Result<SuiteConfig, String> {
                     }
                     "pin_core" => {
                         bench.pin_core = Some(expect_usize(val, "pin_core", start_line)?);
+                    }
+                    "timeout_secs" => {
+                        let v = expect_f64(val, "timeout_secs", start_line)?;
+                        validate_timeout_secs(v).map_err(|e| format!("line {start_line}: {e}"))?;
+                        bench.timeout_secs = Some(v);
                     }
                     "max_wall_ms" => {
                         let v = expect_f64(val, "max_wall_ms", start_line)?;
@@ -1262,6 +1283,7 @@ pub fn parse_suite_toml(raw: &str) -> Result<SuiteConfig, String> {
             check_output: pb.check_output,
             fail_on_regression: pb.fail_on_regression,
             pin_core: pb.pin_core,
+            timeout_secs: pb.timeout_secs,
             max_wall_ms: pb.max_wall_ms,
             max_rss_kib: pb.max_rss_kib,
             cwd: pb.cwd,
@@ -1520,6 +1542,11 @@ pub fn run_suite(params: SuiteRunParams) -> Result<SuiteReport, String> {
             .fail_on_regression
             .unwrap_or(defaults.fail_on_regression);
         let pin_core = bench.pin_core.or(defaults.pin_core);
+        let timeout_secs = bench
+            .timeout_secs
+            .or(defaults.timeout_secs)
+            .or(params.timeout_secs);
+        let _timeout_guard = ScopedCommandTimeout::from_secs(timeout_secs);
 
         if params.dry_run || stop_remaining {
             skipped_count += 1;
@@ -3083,6 +3110,61 @@ cwd = "sub/dir"
         )
         .unwrap();
         assert!(list_suite(&bad_path.to_string_lossy(), &[], &[]).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suite_timeout_secs_parses_validates_and_aborts_hung_benchmark() {
+        let dir = std::env::temp_dir().join(format!("oa_suite_timeout_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let bad_toml = "[defaults]\ntimeout_secs = 0.0\n[[bench]]\nname = \"a\"\nbaseline = \"echo a\"\ncandidate = \"echo a\"\n";
+        assert!(parse_suite_toml(bad_toml).is_err());
+
+        let slow_cmd = if cfg!(windows) {
+            "ping -n 6 127.0.0.1 >nul"
+        } else {
+            "sleep 5"
+        };
+        let fast_cmd = if cfg!(windows) {
+            "echo ok"
+        } else {
+            "printf ok"
+        };
+        let cfg_path = dir.join("oa.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                "[defaults]\nruns = 3\nwarmup = 0\ntimeout_secs = 0.3\n\
+                 [[bench]]\nname = \"hung\"\nbaseline = \"{fast_cmd}\"\ncandidate = \"{slow_cmd}\"\n\
+                 [[bench]]\nname = \"fast\"\nbaseline = \"{fast_cmd}\"\ncandidate = \"{fast_cmd}\"\ntimeout_secs = 5.0\n"
+            ),
+        )
+        .unwrap();
+
+        let listed = list_suite(&cfg_path.to_string_lossy(), &[], &[]).expect("list suite");
+        assert_eq!(listed.benches[0].timeout_secs, Some(0.3));
+        assert_eq!(listed.benches[1].timeout_secs, Some(5.0));
+
+        let rep = run_suite(SuiteRunParams {
+            config_path: cfg_path.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .expect("suite returns report on per-bench timeout");
+        assert!(!rep.passed);
+        assert_eq!(rep.error_count, 1);
+        assert_eq!(rep.results[0].status, SuiteBenchStatus::Error);
+        assert!(
+            rep.results[0]
+                .failure_reasons
+                .iter()
+                .any(|r| r.contains("timed out")),
+            "reasons: {:?}",
+            rep.results[0].failure_reasons
+        );
+        assert!(rep.results[1].passed);
 
         let _ = fs::remove_dir_all(&dir);
     }

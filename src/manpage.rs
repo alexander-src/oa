@@ -4,7 +4,7 @@ pub fn generate_manpage() -> String {
     MANPAGE_TEMPLATE.replace("{{VERSION}}", version)
 }
 
-const MANPAGE_TEMPLATE: &str = r#".TH OA 1 "2026-11-30" "oa {{VERSION}}" "User Commands"
+const MANPAGE_TEMPLATE: &str = r#".TH OA 1 "2026-12-02" "oa {{VERSION}}" "User Commands"
 .SH NAME
 oa \- Optimize Anything: cross-language profiling, equivalence-gated benchmarking, regression bisection, and MCP harness
 .SH SYNOPSIS
@@ -112,6 +112,7 @@ Supports
 .BR \-\-max\-stale ,
 .BR \-\-dry\-run ,
 .BR \-\-heap\-track ,
+.BR \-\-timeout ,
 and standard benchmark/metric options.
 .TP
 .B profile [\fICMD\fR] [OPTIONS]
@@ -136,6 +137,7 @@ Supports
 .BR \-\-svg ,
 .BR \-\-theme ,
 .BR \-\-skip\-build ,
+.BR \-\-timeout ,
 .BR \-\-path ,
 and
 .BR \-\-json .
@@ -169,6 +171,9 @@ or
 .RB ( \-\-against
 .IR best|baseline ).
 Enforces Cheat Guard locks, build command, test suite, behavioral equivalence check, and balanced interleaved A/B timing with Mann-Whitney U and 95% bootstrap CI.
+Supports
+.BR \-\-timeout
+to abort hung builds, tests, or benchmark runs.
 .TP
 .B bench [OPTIONS]
 Alias for
@@ -190,6 +195,9 @@ overrides a non-KEEP_RECOMMENDED verdict but never bypasses Cheat Guard.
 Run a fresh end-to-end verification of HEAD against
 .B refs/oa/baseline
 (default 15 interleaved pairs) suitable for CI and pull-request merge gates.
+Supports
+.BR \-\-timeout
+for per-run command bounds.
 Exits non-zero (code 2) if any gate fails.
 .TP
 .B status [\-\-path \fIDIR\fR] [\-\-json]
@@ -279,6 +287,7 @@ Supports
 .BR \-\-min\-speedup ,
 .BR \-\-alpha ,
 .BR \-\-pin\-core ,
+.BR \-\-timeout ,
 .BR \-\-check\-output ,
 .BR \-\-heap\-track ,
 .BR \-\-fail\-on\-regression ,
@@ -356,7 +365,9 @@ table and repeatable
 .B [[bench]]
 entries with baseline commands or
 .B baseline_snapshot
-files, per-benchmark regression thresholds, output-equivalence checks, and absolute
+files, per-benchmark regression thresholds, output-equivalence checks, per-run
+.B timeout_secs
+guards, and absolute
 .B max_wall_ms
 /
 .B max_rss_kib
@@ -372,6 +383,7 @@ Supports
 .BR \-\-dry\-run ,
 .BR \-\-fail\-fast ,
 .BR \-\-summary ,
+.BR \-\-timeout ,
 .BR \-\-save\-snapshots ,
 .BR \-\-format " (" text|json|md|markdown|csv|html|sarif|junit ),
 .BR \-\-csv ,
@@ -424,6 +436,7 @@ Supports
 .BR \-\-warmup ,
 .BR \-\-alpha ,
 .BR \-\-pin\-core ,
+.BR \-\-timeout ,
 .BR \-\-copy ,
 .BR \-\-env ,
 .BR \-\-markdown
@@ -802,6 +815,8 @@ mod tests {
             "\\-\\-summary\\-csv",
             "\\-\\-sort\\-by",
             "\\-\\-list",
+            "\\-\\-timeout",
+            "timeout_secs",
         ] {
             assert!(page.contains(item), "manpage missing '{item}'");
         }

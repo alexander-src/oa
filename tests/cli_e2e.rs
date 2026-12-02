@@ -3461,3 +3461,139 @@ fn cli_suite_list_and_snapshot_info_sort_by() {
     assert_eq!(bad_sort.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&bad_sort.stderr).contains("invalid --sort-by"));
 }
+
+#[test]
+fn cli_timeout_aborts_hung_compare_and_suite_and_rejects_invalid_values() {
+    let py = python_bin();
+    let slow_cmd = format!("{py} -c \"import time; time.sleep(10)\"");
+
+    // 1. Invalid --timeout values are rejected cleanly across CLI commands
+    let bad_zero = run_oa(&[
+        "compare",
+        &slow_cmd,
+        &slow_cmd,
+        "--timeout",
+        "0",
+        "--pairs",
+        "3",
+    ]);
+    assert_eq!(bad_zero.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&bad_zero.stderr).contains("invalid --timeout"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad_zero.stderr)
+    );
+
+    let bad_unit = run_oa(&["suite", "--timeout=abc"]);
+    assert_eq!(bad_unit.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&bad_unit.stderr).contains("invalid --timeout"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad_unit.stderr)
+    );
+
+    // 2. oa compare --timeout 250ms aborts a hanging command quickly
+    let started = std::time::Instant::now();
+    let cmp_out = run_oa(&[
+        "compare",
+        &slow_cmd,
+        &slow_cmd,
+        "--warmup",
+        "0",
+        "--pairs",
+        "3",
+        "--timeout",
+        "250ms",
+    ]);
+    let elapsed = started.elapsed();
+    assert_eq!(
+        cmp_out.status.code(),
+        Some(1),
+        "expected exit 1 on timed-out compare, stdout={}, stderr={}",
+        String::from_utf8_lossy(&cmp_out.stdout),
+        String::from_utf8_lossy(&cmp_out.stderr)
+    );
+    assert!(
+        elapsed.as_secs_f64() < 6.0,
+        "compare --timeout 250ms took too long: {elapsed:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&cmp_out.stderr).contains("timed out"),
+        "expected 'timed out' in stderr, got: {}",
+        String::from_utf8_lossy(&cmp_out.stderr)
+    );
+
+    // 3. oa suite --timeout aborts a hanging benchmark cleanly without hanging CI
+    let tmp = TempDir::new("suite_timeout");
+    let snap = tmp.path.join("base.json");
+    let base_sum = serde_json::to_value(oa::stats::summarize(&[10.0, 10.1, 9.9])).unwrap();
+    fs::write(
+        &snap,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "created_at": "2026-12-02T00:00:00Z",
+            "created_at_unix": 1_796_169_600u64,
+            "label": "base",
+            "command": "bench",
+            "host": { "os": "linux", "arch": "x86_64", "cpu_model": "CI", "logical_cpus": 4 },
+            "wall_ms": [10.0, 10.1, 9.9],
+            "peak_rss_kib": [],
+            "wall_summary": base_sum,
+            "peak_rss_summary": null,
+            "peak_rss_median_kib": null
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let toml_cfg = tmp.path.join("oa.toml");
+    let slow_toml_escaped = slow_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+    fs::write(
+        &toml_cfg,
+        format!(
+            "[defaults]\nwarmup = 0\nruns = 3\n\n[[bench]]\nname = \"hang\"\nbaseline_snapshot = \"base.json\"\ncandidate = \"{slow_toml_escaped}\"\n"
+        ),
+    )
+    .unwrap();
+
+    let suite_started = std::time::Instant::now();
+    let suite_out = run_oa(&[
+        "suite",
+        &toml_cfg.to_string_lossy(),
+        "--timeout=0.25",
+        "--json",
+    ]);
+    let suite_elapsed = suite_started.elapsed();
+    assert_eq!(
+        suite_out.status.code(),
+        Some(2),
+        "expected exit 2 on timed-out suite bench, stdout={}, stderr={}",
+        String::from_utf8_lossy(&suite_out.stdout),
+        String::from_utf8_lossy(&suite_out.stderr)
+    );
+    assert!(
+        suite_elapsed.as_secs_f64() < 6.0,
+        "suite --timeout=0.25 took too long: {suite_elapsed:?}"
+    );
+    let suite_json: serde_json::Value = serde_json::from_slice(&suite_out.stdout).unwrap();
+    assert_eq!(suite_json["passed"], false);
+    assert_eq!(suite_json["error_count"], 1);
+    assert_eq!(suite_json["results"][0]["status"], "error");
+    assert!(
+        suite_json["results"][0]["failure_reasons"][0]
+            .as_str()
+            .unwrap_or("")
+            .contains("timed out"),
+        "expected timeout error in suite JSON: {suite_json}"
+    );
+
+    // 4. All 4 shell completion scripts include --timeout
+    for shell in ["bash", "zsh", "fish", "powershell"] {
+        let comp = run_oa(&["completions", shell]);
+        assert!(comp.status.success());
+        let text = String::from_utf8_lossy(&comp.stdout);
+        assert!(
+            text.contains("timeout"),
+            "{shell} completions missing timeout flag"
+        );
+    }
+}
