@@ -143,7 +143,7 @@ oa profile-diff base.folded cand.folded --top 15 --min-delta 0.5 --format html -
 oa benchgen --out .oa/generated_bench.py
 ```
 
-To optimize memory footprint or both latency and memory together, pass `--metric rss` or `--metric pareto` (with optional `--max-rss-regression 1.05` / `--max-wall-regression 1.05`) to `oa init`, `oa evaluate`, `oa verify`, `oa run`, or `oa compare`. Bundled walkthroughs live under [`examples/slow_log_parser`](examples/slow_log_parser) (`--metric wall`) and [`examples/ram_aggregator`](examples/ram_aggregator) (`--metric rss`).
+To optimize memory footprint or both latency and memory together, pass `--metric rss` or `--metric pareto` (with optional `--max-rss-regression 1.05` / `--max-wall-regression 1.05`) to `oa init`, `oa evaluate`, `oa verify`, `oa run`, or `oa compare`. Pass `--timeout <SECS>` (such as `--timeout 30` or `--timeout 500ms`, or `timeout_secs` in `oa.toml` and MCP calls) on execution commands to abort hung builds or benchmarks cleanly. Bundled walkthroughs live under [`examples/slow_log_parser`](examples/slow_log_parser) (`--metric wall`) and [`examples/ram_aggregator`](examples/ram_aggregator) (`--metric rss`).
 
 ## Upstream PRs
 

@@ -209,7 +209,12 @@ fn mcp_ndjson_roundtrip_and_tools() {
     let compare_props = find_tool("oa_compare")["inputSchema"]["properties"]
         .as_object()
         .unwrap();
-    for key in ["baseline_snapshot", "save_snapshot", "label"] {
+    for key in [
+        "baseline_snapshot",
+        "save_snapshot",
+        "label",
+        "timeout_secs",
+    ] {
         assert!(
             compare_props.contains_key(key),
             "oa_compare schema missing '{key}'"
@@ -225,6 +230,7 @@ fn mcp_ndjson_roundtrip_and_tools() {
         "pairs",
         "metric",
         "check_output",
+        "timeout_secs",
     ] {
         assert!(
             matrix_props.contains_key(key),
@@ -242,10 +248,20 @@ fn mcp_ndjson_roundtrip_and_tools() {
         "threshold",
         "pairs",
         "alpha",
+        "timeout_secs",
     ] {
         assert!(
             bisect_props.contains_key(key),
             "oa_bisect schema missing '{key}'"
+        );
+    }
+    for tool_name in ["oa_evaluate", "oa_verify"] {
+        let props = find_tool(tool_name)["inputSchema"]["properties"]
+            .as_object()
+            .unwrap();
+        assert!(
+            props.contains_key("timeout_secs"),
+            "{tool_name} schema missing 'timeout_secs'"
         );
     }
     let trend_props = find_tool("oa_trend")["inputSchema"]["properties"]
@@ -286,6 +302,7 @@ fn mcp_ndjson_roundtrip_and_tools() {
         "save_snapshots",
         "format",
         "theme",
+        "timeout_secs",
     ] {
         assert!(
             suite_props.contains_key(key),
@@ -1498,6 +1515,28 @@ fn mcp_matrix_bisect_trend_and_snapshots() {
                 "min_effect_pct": 5.0
             }),
             "min_speedup",
+        ),
+        (
+            15,
+            "oa_compare",
+            json!({
+                "cmd_a": "echo a",
+                "cmd_b": "echo b",
+                "timeout_secs": 0.0
+            }),
+            "timeout",
+        ),
+        (
+            16,
+            "oa_compare",
+            json!({
+                "cmd_a": format!("{py} -c \"import time; time.sleep(10)\""),
+                "cmd_b": format!("{py} -c \"import time; time.sleep(10)\""),
+                "warmup": 0,
+                "pairs": 3,
+                "timeout_secs": 0.25
+            }),
+            "timed out",
         ),
     ] {
         let err_resp = send_recv(

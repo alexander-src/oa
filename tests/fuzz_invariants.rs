@@ -1550,6 +1550,7 @@ fn fuzz_suite_toml_and_renders_over_1500_cases() {
                 max_wall_ms: Some(f1),
                 max_rss_kib: Some(1024),
                 pin_core: None,
+                timeout_secs: None,
                 cwd: None,
                 tags: vec![adv_b.clone()],
                 env: BTreeMap::new(),

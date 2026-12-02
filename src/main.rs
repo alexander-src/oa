@@ -27,6 +27,7 @@ use oa::profile_diff::{
     render_profile_diff_csv, render_profile_diff_markdown, render_profile_diff_text,
     run_profile_diff, ProfileDiffFormat, ProfileDiffParams,
 };
+use oa::runner::{parse_timeout_secs, ScopedCommandTimeout};
 use oa::session::{
     checkpoint_session, clean_session, compare_commands_with_snapshot, compare_git_matrix,
     compare_git_revs_with_snapshot, compare_matrix, evaluate_session, export_diff, get_ledger,
@@ -101,13 +102,13 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
             "USAGE:\n  oa init --bench <CMD> [OPTIONS]\n\nOPTIONS:\n  --bench <CMD>                  Benchmark command to optimize (required)\n  --test <CMD>                   Test suite command required before keeping changes\n  --build <CMD>                  Build command run before profiling/evaluating\n  --profile-cmd <CMD>            Optional command for profiling (defaults to --bench)\n  --metric <wall|rss|pareto>     Primary metric: wall (ms, default), rss (KiB), or pareto (joint wall+RSS)\n  --max-rss-regression <RATIO>   Reject if peak RSS exceeds RATIO x reference (e.g. 1.05 = +5%)\n  --max-wall-regression <RATIO>  Reject if wall time exceeds RATIO x reference (e.g. 1.05 = +5%)\n  --output-file <PATH>           Output file path whose SHA-256 must match baseline (repeatable)\n  --lock <PATH>                  Extra file locked by Cheat Guard (repeatable)\n  --no-auto-lock                 Disable automatic locking of tracked test/bench files\n  --ignore-line <SUBSTR>         Ignore lines containing substring during equivalence check (repeatable)\n  --oracle <CMD>                 External oracle command used instead of SHA-256 equivalence\n  --min-speedup <RATIO>          Minimum 95% CI lower bound to accept (default 1.03)\n  --alpha <P>                    Mann-Whitney U alpha threshold (default 0.01)\n  --warmup <N>                   Warmup runs/pairs (default 2)\n  --pairs <N>                    Interleaved A/B pairs (default 10)\n  --pin-core <ID>                Pin benchmark runs to Linux CPU core via taskset\n  --allow-dirty                  Allow starting on a dirty working tree\n  --path <DIR>                   Target repository directory\n  --json                         Emit raw JSON output"
         ),
         "profile" => println!(
-            "USAGE:\n  oa profile [CMD] [OPTIONS]\n\nOPTIONS:\n  --cmd <CMD>                                                Standalone command to profile (or pass CMD positionally)\n  --mode <auto|python|node|go|perf|sample|native|heaptrack>  Profiler backend (default auto)\n  --heap-track                                               Linux: attach native LD_PRELOAD peak-live heap interposer\n  --top <N>                                                  Max hotspots (default 10)\n  --diff-from <baseline|best>                                Compare hotspot self-time against baseline or best\n  --svg <FILE>                                               Write diverging hotspot diff SVG (with --diff-from)\n  --theme <dark|light>                                       SVG color theme (default dark)\n  --skip-build                                               Skip build_cmd before profiling\n  --path <DIR>                                               Target repository directory\n  --json                                                     Emit raw JSON output"
+            "USAGE:\n  oa profile [CMD] [OPTIONS]\n\nOPTIONS:\n  --cmd <CMD>                                                Standalone command to profile (or pass CMD positionally)\n  --mode <auto|python|node|go|perf|sample|native|heaptrack>  Profiler backend (default auto)\n  --heap-track                                               Linux: attach native LD_PRELOAD peak-live heap interposer\n  --top <N>                                                  Max hotspots (default 10)\n  --diff-from <baseline|best>                                Compare hotspot self-time against baseline or best\n  --svg <FILE>                                               Write diverging hotspot diff SVG (with --diff-from)\n  --theme <dark|light>                                       SVG color theme (default dark)\n  --skip-build                                               Skip build_cmd before profiling\n  --timeout <SECS>                                           Kill any command run exceeding SECS (e.g. 5, 0.5, 500ms)\n  --path <DIR>                                               Target repository directory\n  --json                                                     Emit raw JSON output"
         ),
         "profile-diff" => println!(
             "USAGE:\n  oa profile-diff <BASE> <CAND> [OPTIONS]\n\nOPTIONS:\n  --top <N>                              Maximum hotspots displayed (default 20)\n  --min-delta <PP>                       Minimum absolute percentage-point delta to display (default 0.5)\n  --inclusive                            Compare inclusive/cumulative share instead of self share\n  --format <text|json|md|csv|html>       Output format (default text; md/markdown accepted)\n  --csv <FILE>                           Also write RFC 4180 CSV report to FILE\n  --theme <auto|dark|light>              Color theme for --format html (default dark)\n  -o, --out <FILE>                       Write diff report to FILE instead of stdout\n  --json                                 Shorthand for --format json"
         ),
         "evaluate" | "bench" => println!(
-            "USAGE:\n  oa evaluate [OPTIONS]\n\nOPTIONS:\n  --against <best|baseline>      Reference worktree to interleave against (default best)\n  --metric <wall|rss|pareto>     Override metric (wall, rss, or pareto)\n  --max-rss-regression <RATIO>   Reject if peak RSS exceeds RATIO x reference (e.g. 1.05)\n  --max-wall-regression <RATIO>  Reject if wall time exceeds RATIO x reference (e.g. 1.05)\n  --pairs <N>                    Override interleaved A/B pairs\n  --warmup <N>                   Override warmup pairs\n  --min-speedup <RATIO>          Override min speedup threshold\n  --alpha <P>                    Override Mann-Whitney alpha\n  --path <DIR>                   Target repository directory\n  --json                         Emit raw JSON output"
+            "USAGE:\n  oa evaluate [OPTIONS]\n\nOPTIONS:\n  --against <best|baseline>      Reference worktree to interleave against (default best)\n  --metric <wall|rss|pareto>     Override metric (wall, rss, or pareto)\n  --max-rss-regression <RATIO>   Reject if peak RSS exceeds RATIO x reference (e.g. 1.05)\n  --max-wall-regression <RATIO>  Reject if wall time exceeds RATIO x reference (e.g. 1.05)\n  --pairs <N>                    Override interleaved A/B pairs\n  --warmup <N>                   Override warmup pairs\n  --min-speedup <RATIO>          Override min speedup threshold\n  --alpha <P>                    Override Mann-Whitney alpha\n  --timeout <SECS>               Kill any command run exceeding SECS (e.g. 5, 0.5, 500ms)\n  --path <DIR>                   Target repository directory\n  --json                         Emit raw JSON output"
         ),
         "checkpoint" => println!(
             "USAGE:\n  oa checkpoint (--keep | --revert) --hypothesis <TEXT> [OPTIONS]\n\nOPTIONS:\n  --keep                 Keep verified working tree as refs/oa/best\n  --revert               Revert working tree to refs/oa/best and record dead end\n  --hypothesis <TEXT>    Short description of the change (required)\n  --dead-end <TEXT>      Reason a reverted experiment failed\n  --force                Override a non-KEEP_RECOMMENDED verdict (never overrides Cheat Guard)\n  --path <DIR>           Target repository directory\n  --json                 Emit raw JSON output"
@@ -131,16 +132,16 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
             "USAGE:\n  oa benchgen [OPTIONS]\n\nOPTIONS:\n  --target-ms <N>   Target workload duration in ms (default 200)\n  --out <PATH>      Optional relative output path for generated harness\n  --force           Generate a fresh harness even if a benchmark already exists\n  --skip-verify     Skip 3-run SHA-256 determinism verification\n  --path <DIR>      Target repository directory\n  --json            Emit raw JSON output"
         ),
         "run" => println!(
-            "USAGE:\n  oa run [OPTIONS]\n\nOPTIONS:\n  --agent <claude|codex|gemini|opencode|cmd>  Agent CLI adapter (default claude)\n  --agent-cmd <CMD>                           Custom command invoked each iteration (receives OA_PROMPT_FILE, OA_ITER)\n  --bench <CMD>                               Benchmark command (auto-discovered or synthesized via oa benchgen if omitted)\n  --test <CMD>                                Test suite command (auto-discovered if omitted)\n  --build <CMD>                               Build command (auto-discovered if omitted)\n  --profile-cmd <CMD>                         Optional profiler command\n  --heap-track                                Linux: attach native LD_PRELOAD peak-live heap tracker during profiling\n  --metric <wall|rss|pareto>                  Objective metric (default pareto)\n  --max-rss-regression <RATIO>                Max allowed peak RSS ratio vs reference (default 1.05 under pareto)\n  --max-wall-regression <RATIO>               Max allowed wall ratio vs reference (default 1.05 under pareto)\n  --max-iters <N>                             Maximum optimization iterations (default 6)\n  --max-stale <N>                             Stop early after N consecutive non-kept iterations (default 2)\n  --pairs <N>                                 Interleaved A/B pairs per evaluation (default 10)\n  --warmup <N>                                Warmup pairs (default 2)\n  --min-speedup <RATIO>                       Minimum 95% CI lower bound to keep (default 1.03)\n  --alpha <P>                                 Mann-Whitney U alpha (default 0.01)\n  --pin-core <ID>                             Pin benchmark runs to Linux CPU core\n  --allow-dirty                               Allow starting on a dirty working tree\n  --dry-run                                   Initialize, profile, and write iteration 1 prompt without invoking the agent\n  --path <DIR>                                Target repository directory\n  --json                                      Emit raw JSON output"
+            "USAGE:\n  oa run [OPTIONS]\n\nOPTIONS:\n  --agent <claude|codex|gemini|opencode|cmd>  Agent CLI adapter (default claude)\n  --agent-cmd <CMD>                           Custom command invoked each iteration (receives OA_PROMPT_FILE, OA_ITER)\n  --bench <CMD>                               Benchmark command (auto-discovered or synthesized via oa benchgen if omitted)\n  --test <CMD>                                Test suite command (auto-discovered if omitted)\n  --build <CMD>                               Build command (auto-discovered if omitted)\n  --profile-cmd <CMD>                         Optional profiler command\n  --heap-track                                Linux: attach native LD_PRELOAD peak-live heap tracker during profiling\n  --metric <wall|rss|pareto>                  Objective metric (default pareto)\n  --max-rss-regression <RATIO>                Max allowed peak RSS ratio vs reference (default 1.05 under pareto)\n  --max-wall-regression <RATIO>               Max allowed wall ratio vs reference (default 1.05 under pareto)\n  --max-iters <N>                             Maximum optimization iterations (default 6)\n  --max-stale <N>                             Stop early after N consecutive non-kept iterations (default 2)\n  --pairs <N>                                 Interleaved A/B pairs per evaluation (default 10)\n  --warmup <N>                                Warmup pairs (default 2)\n  --min-speedup <RATIO>                       Minimum 95% CI lower bound to keep (default 1.03)\n  --alpha <P>                                 Mann-Whitney U alpha (default 0.01)\n  --pin-core <ID>                             Pin benchmark runs to Linux CPU core\n  --timeout <SECS>                            Kill any command run exceeding SECS (e.g. 5, 0.5, 500ms)\n  --allow-dirty                               Allow starting on a dirty working tree\n  --dry-run                                   Initialize, profile, and write iteration 1 prompt without invoking the agent\n  --path <DIR>                                Target repository directory\n  --json                                      Emit raw JSON output"
         ),
         "verify" => println!(
-            "USAGE:\n  oa verify [OPTIONS]\n\nOPTIONS:\n  --metric <wall|rss|pareto>     Override metric (wall, rss, or pareto)\n  --max-rss-regression <RATIO>   Reject if peak RSS exceeds RATIO x reference\n  --max-wall-regression <RATIO>  Reject if wall time exceeds RATIO x reference\n  --pairs <N>                    Interleaved A/B pairs vs baseline (default 15)\n  --warmup <N>                   Warmup pairs\n  --min-speedup <RATIO>          Override minimum 95% CI lower bound\n  --alpha <P>                    Override Mann-Whitney alpha\n  --path <DIR>                   Target repository directory\n  --json                         Emit raw JSON output"
+            "USAGE:\n  oa verify [OPTIONS]\n\nOPTIONS:\n  --metric <wall|rss|pareto>     Override metric (wall, rss, or pareto)\n  --max-rss-regression <RATIO>   Reject if peak RSS exceeds RATIO x reference\n  --max-wall-regression <RATIO>  Reject if wall time exceeds RATIO x reference\n  --pairs <N>                    Interleaved A/B pairs vs baseline (default 15)\n  --warmup <N>                   Warmup pairs\n  --min-speedup <RATIO>          Override minimum 95% CI lower bound\n  --alpha <P>                    Override Mann-Whitney alpha\n  --timeout <SECS>               Kill any command run exceeding SECS (e.g. 5, 0.5, 500ms)\n  --path <DIR>                   Target repository directory\n  --json                         Emit raw JSON output"
         ),
         "status" => println!(
             "USAGE:\n  oa status [--path <DIR>] [--json]"
         ),
         "compare" => println!(
-            "USAGE:\n  oa compare <CMD_A> <CMD_B> [CMD_C ...] [OPTIONS]\n  oa compare --matrix <CMD_1> <CMD_2> [CMD_3 ...] [OPTIONS]\n  oa compare --git <REV_A>[..<REV_B>] --bench <CMD> [OPTIONS]\n  oa compare --git-refs <R1,R2,R3,...> --bench <CMD> [OPTIONS]\n  oa compare --save-snapshot <FILE> [OPTIONS] -- <CMD>\n  oa compare --baseline-snapshot <FILE> [OPTIONS] -- <CMD>\n\nOPTIONS:\n  --matrix                     Force balanced multi-candidate round-robin matrix mode (auto-enabled for 3+ commands or --git-refs)\n  --git <REV[..REV2]>          Compare git revision vs working tree (or REV1..REV2 in detached worktrees)\n  --git-refs <R1,R2,...>       Compare 2+ comma-separated git revisions in a balanced round-robin matrix\n  --save-snapshot <FILE>       Save baseline (or single-command) benchmark distribution as portable JSON\n  --baseline-snapshot <FILE>   Compare candidate command against a saved baseline JSON snapshot\n  --label <TEXT>               Label recorded in saved snapshot or candidate output\n  --bench <CMD>                Benchmark command to run in each revision or snapshot mode\n  --build <CMD>                Optional build command run once per worktree before timing\n  --copy <PATH>                Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>              Set environment variable for build and benchmark runs (repeatable)\n  --metric <wall|rss|pareto>   Metric to compare: wall (ms, default), rss (peak KiB), or pareto\n  --max-rss-regression <R>     Reject if peak RSS exceeds R x reference\n  --max-wall-regression <R>    Reject if wall time exceeds R x reference\n  --pairs <N>                  Interleaved A/B pairs, snapshot runs, or matrix rounds (default 10)\n  --warmup <N>                 Warmup runs/pairs/rounds (default 2)\n  --min-speedup <RATIO>        Minimum 95% CI lower bound (default 1.03)\n  --alpha <P>                  Mann-Whitney U alpha (default 0.01)\n  --pin-core <ID>              Pin runs to Linux CPU core via taskset\n  --check-output               Fail if stdout SHA-256 differs from baseline or stored snapshot hash\n  --heap-track                 Linux: capture native peak-live heap diff across A and B\n  --fail-on-regression         Exit non-zero (code 2) if verdict is Slower\n  --format <FMT>               Primary output format: text (default), json, md, csv, sarif, or junit\n  -o, --out <FILE>             Write primary formatted output to FILE instead of stdout\n  --markdown                   Emit a paste-ready GitHub Markdown comparison table\n  --no-footer                  Omit the one-line attribution footer from --markdown output\n  --svg <FILE>                 Write a dark/light SVG comparison chart to FILE\n  --diff-svg <FILE>            Write a diverging peak-live heap diff SVG to FILE (requires --heap-track)\n  --html <FILE>                Write a self-contained dark/light HTML report to FILE\n  --theme <auto|dark|light>    Color theme for --svg / --diff-svg / --html (default dark)\n  --csv <FILE>                 Write raw samples as CSV to FILE\n  --summary-csv <FILE>         Write ranked matrix summary as RFC 4180 CSV to FILE\n  --sarif <FILE>               Write SARIF 2.1.0 regression/equivalence report to FILE\n  --junit <FILE>               Write JUnit XML regression/equivalence report to FILE\n  --path <DIR>                 Working directory or git repository path\n  --json                       Emit raw JSON output"
+            "USAGE:\n  oa compare <CMD_A> <CMD_B> [CMD_C ...] [OPTIONS]\n  oa compare --matrix <CMD_1> <CMD_2> [CMD_3 ...] [OPTIONS]\n  oa compare --git <REV_A>[..<REV_B>] --bench <CMD> [OPTIONS]\n  oa compare --git-refs <R1,R2,R3,...> --bench <CMD> [OPTIONS]\n  oa compare --save-snapshot <FILE> [OPTIONS] -- <CMD>\n  oa compare --baseline-snapshot <FILE> [OPTIONS] -- <CMD>\n\nOPTIONS:\n  --matrix                     Force balanced multi-candidate round-robin matrix mode (auto-enabled for 3+ commands or --git-refs)\n  --git <REV[..REV2]>          Compare git revision vs working tree (or REV1..REV2 in detached worktrees)\n  --git-refs <R1,R2,...>       Compare 2+ comma-separated git revisions in a balanced round-robin matrix\n  --save-snapshot <FILE>       Save baseline (or single-command) benchmark distribution as portable JSON\n  --baseline-snapshot <FILE>   Compare candidate command against a saved baseline JSON snapshot\n  --label <TEXT>               Label recorded in saved snapshot or candidate output\n  --bench <CMD>                Benchmark command to run in each revision or snapshot mode\n  --build <CMD>                Optional build command run once per worktree before timing\n  --copy <PATH>                Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>              Set environment variable for build and benchmark runs (repeatable)\n  --metric <wall|rss|pareto>   Metric to compare: wall (ms, default), rss (peak KiB), or pareto\n  --max-rss-regression <R>     Reject if peak RSS exceeds R x reference\n  --max-wall-regression <R>    Reject if wall time exceeds R x reference\n  --pairs <N>                  Interleaved A/B pairs, snapshot runs, or matrix rounds (default 10)\n  --warmup <N>                 Warmup runs/pairs/rounds (default 2)\n  --min-speedup <RATIO>        Minimum 95% CI lower bound (default 1.03)\n  --alpha <P>                  Mann-Whitney U alpha (default 0.01)\n  --pin-core <ID>              Pin runs to Linux CPU core via taskset\n  --timeout <SECS>             Kill any single command run exceeding SECS (e.g. 5, 0.5, 500ms)\n  --check-output               Fail if stdout SHA-256 differs from baseline or stored snapshot hash\n  --heap-track                 Linux: capture native peak-live heap diff across A and B\n  --fail-on-regression         Exit non-zero (code 2) if verdict is Slower\n  --format <FMT>               Primary output format: text (default), json, md, csv, sarif, or junit\n  -o, --out <FILE>             Write primary formatted output to FILE instead of stdout\n  --markdown                   Emit a paste-ready GitHub Markdown comparison table\n  --no-footer                  Omit the one-line attribution footer from --markdown output\n  --svg <FILE>                 Write a dark/light SVG comparison chart to FILE\n  --diff-svg <FILE>            Write a diverging peak-live heap diff SVG to FILE (requires --heap-track)\n  --html <FILE>                Write a self-contained dark/light HTML report to FILE\n  --theme <auto|dark|light>    Color theme for --svg / --diff-svg / --html (default dark)\n  --csv <FILE>                 Write raw samples as CSV to FILE\n  --summary-csv <FILE>         Write ranked matrix summary as RFC 4180 CSV to FILE\n  --sarif <FILE>               Write SARIF 2.1.0 regression/equivalence report to FILE\n  --junit <FILE>               Write JUnit XML regression/equivalence report to FILE\n  --path <DIR>                 Working directory or git repository path\n  --json                       Emit raw JSON output"
         ),
         "snapshot-diff" => println!(
             "USAGE:\n  oa snapshot-diff <BASE_SNAPSHOT> <CAND_SNAPSHOT> [OPTIONS]\n  oa snapshot-diff --baseline <BASE.json> --candidate <CAND.json> [OPTIONS]\n\nStatistically compares two saved oa benchmark JSON snapshots offline without executing commands.\nExits 0 by default, or 2 when --fail-on-regression is set and the candidate regresses.\n\nOPTIONS:\n  --baseline <FILE>                                     Baseline snapshot JSON path (alternative to 1st positional arg)\n  --candidate <FILE>                                    Candidate snapshot JSON path (alternative to 2nd positional arg)\n  --metric <wall|rss|pareto>                            Metric to compare: wall (ms, default), rss (peak KiB), or pareto\n  --min-speedup <RATIO>                                 Minimum 95% CI lower-bound ratio (default 1.03)\n  --min-effect-pct <PCT>                                Minimum effect size in percent (converts to min-speedup 1 + PCT/100)\n  --max-regression-pct <PCT>                            Fail wall guardrail if candidate median regresses more than PCT percent\n  --max-wall-regression <RATIO>                         Fail wall guardrail if candidate wall exceeds RATIO x baseline (e.g. 1.05)\n  --max-rss-pct <PCT>                                   Fail RSS guardrail if peak RSS regresses more than PCT percent\n  --max-rss-regression <RATIO>                          Fail RSS guardrail if peak RSS exceeds RATIO x baseline (e.g. 1.05)\n  --alpha <P>                                           Mann-Whitney U two-sided alpha threshold (default 0.01)\n  --check-output                                        Fail if baseline and candidate stdout SHA-256 hashes differ\n  --fail-on-regression                                  Exit non-zero (code 2) if verdict is Slower\n  --format <text|json|md|html|junit|sarif|csv|svg>      Primary output format (default text; md/markdown accepted)\n  --html <FILE>                                         Also write a self-contained dark/light HTML report to FILE\n  --junit <FILE>                                        Also write a JUnit XML report to FILE\n  --sarif <FILE>                                        Also write a SARIF 2.1.0 report to FILE\n  --csv <FILE>                                          Also write raw snapshot samples as CSV to FILE\n  --svg <FILE>                                          Also write a dark/light SVG comparison chart to FILE\n  --theme <auto|dark|light>                             Color theme for HTML/SVG output (default dark; auto -> dark)\n  --no-footer                                           Omit the one-line attribution footer from Markdown output\n  -o, --out <FILE>                                      Write primary formatted output to FILE instead of stdout\n  --json                                                Shorthand for --format json"
@@ -149,13 +150,13 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
             "USAGE:\n  oa snapshot-info <SNAPSHOT_OR_DIR...> [OPTIONS]\n\nInspects metadata, timing distributions, Peak RSS, and output SHA-256 hashes for 1 or more saved oa benchmark snapshots offline.\n\nOPTIONS:\n  --sort-by <name|median|rss|timestamp|none>  Deterministic snapshot ordering (alias: --sort; default none)\n  --format <text|json|md|csv>                 Output format (default text; md/markdown accepted)\n  --csv <FILE>                                Also write RFC 4180 CSV summary to FILE\n  -o, --out <FILE>                            Write summary report to FILE instead of stdout\n  --json                                      Shorthand for --format json"
         ),
         "suite" => println!(
-            "USAGE:\n  oa suite [CONFIG] [OPTIONS]\n  oa suite --list [CONFIG] [--format text|json|md|csv]\n  oa suite --init [PATH] [--force]\n\nRuns a declarative multi-benchmark suite defined in CONFIG (defaults to oa.toml).\nExits 0 when all gates pass or 2 when any benchmark fails regression, budget, or output-equivalence checks.\n\nOPTIONS:\n  --init                                        Write a documented starter oa.toml (refuses to overwrite without --force)\n  --force                                       Overwrite an existing config file when used with --init\n  --list                                        Validate oa.toml and list configured benchmarks without running commands\n  --config <FILE>                               Path to oa.toml suite config (alternative to positional CONFIG)\n  --filter <NAME_OR_GLOB>                       Run only benchmarks matching name or glob (repeatable)\n  --tag <TAG>                                   Run only benchmarks with TAG (repeatable)\n  --dry-run                                     Validate oa.toml and print execution plan without running commands\n  --fail-fast                                   Stop after the first failing benchmark\n  --summary                                     Emit compact summary (counts, geomean speedup, worst regression, max RSS delta)\n  --save-snapshots <DIR>                        Save each candidate snapshot to <DIR>/<name>.json for oa trend\n  --format <text|json|md|csv|html|sarif|junit>  Output format (default text; md/markdown accepted)\n  --csv <FILE>                                  Also write RFC 4180 CSV report to FILE\n  --html <FILE>                                 Also write a self-contained dark/light HTML dashboard to FILE\n  --sarif <FILE>                                Also write a SARIF 2.1.0 report to FILE\n  --junit <FILE>                                Also write a JUnit XML report to FILE\n  --theme <auto|dark|light>                     Color theme for HTML output (default dark)\n  -o, --out <FILE>                              Write suite report to FILE instead of stdout\n  --json                                        Shorthand for --format json"
+            "USAGE:\n  oa suite [CONFIG] [OPTIONS]\n  oa suite --list [CONFIG] [--format text|json|md|csv]\n  oa suite --init [PATH] [--force]\n\nRuns a declarative multi-benchmark suite defined in CONFIG (defaults to oa.toml).\nExits 0 when all gates pass or 2 when any benchmark fails regression, budget, or output-equivalence checks.\n\nOPTIONS:\n  --init                                        Write a documented starter oa.toml (refuses to overwrite without --force)\n  --force                                       Overwrite an existing config file when used with --init\n  --list                                        Validate oa.toml and list configured benchmarks without running commands\n  --config <FILE>                               Path to oa.toml suite config (alternative to positional CONFIG)\n  --filter <NAME_OR_GLOB>                       Run only benchmarks matching name or glob (repeatable)\n  --tag <TAG>                                   Run only benchmarks with TAG (repeatable)\n  --dry-run                                     Validate oa.toml and print execution plan without running commands\n  --fail-fast                                   Stop after the first failing benchmark\n  --timeout <SECS>                              Fallback per-run command timeout (e.g. 5, 0.5, 500ms; oa.toml timeout_secs takes precedence)\n  --summary                                     Emit compact summary (counts, geomean speedup, worst regression, max RSS delta)\n  --save-snapshots <DIR>                        Save each candidate snapshot to <DIR>/<name>.json for oa trend\n  --format <text|json|md|csv|html|sarif|junit>  Output format (default text; md/markdown accepted)\n  --csv <FILE>                                  Also write RFC 4180 CSV report to FILE\n  --html <FILE>                                 Also write a self-contained dark/light HTML dashboard to FILE\n  --sarif <FILE>                                Also write a SARIF 2.1.0 report to FILE\n  --junit <FILE>                                Also write a JUnit XML report to FILE\n  --theme <auto|dark|light>                     Color theme for HTML output (default dark)\n  -o, --out <FILE>                              Write suite report to FILE instead of stdout\n  --json                                        Shorthand for --format json"
         ),
         "trend" => println!(
             "USAGE:\n  oa trend <SNAPSHOT_OR_DIR...> [OPTIONS]\n\nOPTIONS:\n  --sort <time|name|none>                       Snapshot ordering: time (default), name, or none (CLI order)\n  --metric <wall|rss|pareto>                    Metric tracked for regressions: wall (default), rss, or pareto\n  --threshold <PCT>                             Regression threshold in percent (default 5.0)\n  --alpha <P>                                   Mann-Whitney U two-sided alpha threshold (default 0.05)\n  --fail-on-regression                          Exit non-zero (code 2) if any snapshot regresses past threshold\n  --format <text|json|md|csv|html|sarif|junit>  Output format (default text; md/markdown accepted)\n  --csv <FILE>                                  Also write RFC 4180 CSV report to FILE\n  --html <FILE>                                 Also write a self-contained dark/light HTML report to FILE\n  --sarif <FILE>                                Also write a SARIF 2.1.0 report to FILE\n  --junit <FILE>                                Also write a JUnit XML report to FILE\n  --theme <dark|light>                          Color theme for HTML output (default dark)\n  -o, --out <FILE>                              Write trend report to FILE instead of stdout\n  --json                                        Shorthand for --format json"
         ),
         "bisect" => println!(
-            "USAGE:\n  oa bisect --good <REF> --bad <REF> --bench <CMD> [OPTIONS]\n\nOPTIONS:\n  --good <REF>               Known-good ancestor git revision (required)\n  --bad <REF>                Known-bad descendant git revision (required)\n  --bench <CMD>              Benchmark command executed per candidate commit (required)\n  --build <CMD>              Optional build command executed once per checked-out commit\n  --runs <N>                 Interleaved good-vs-commit runs per step (default 7, min 4)\n  --warmup <N>               Interleaved warmup pairs per step (default 1)\n  --threshold <PCT>          Wall-time regression threshold in percent (default 5.0)\n  --alpha <P>                Mann-Whitney U two-sided alpha threshold (default 0.05)\n  --max-rss-regression <PCT> Flag peak RSS regressions exceeding PCT percent\n  --check-output             Flag stdout SHA-256 divergence from --good as a regression\n  --pin-core <ID>            Pin runs to Linux CPU core via taskset\n  --copy <PATH>              Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>            Set environment variable for build and benchmark runs (repeatable)\n  --markdown <FILE>          Write a Markdown bisection report to FILE\n  --html <FILE>              Write a self-contained dark/light HTML bisection report to FILE\n  --theme <dark|light>       Color theme for --html (default dark)\n  --path <DIR>               Git repository directory\n  --json                     Emit raw JSON output"
+            "USAGE:\n  oa bisect --good <REF> --bad <REF> --bench <CMD> [OPTIONS]\n\nOPTIONS:\n  --good <REF>               Known-good ancestor git revision (required)\n  --bad <REF>                Known-bad descendant git revision (required)\n  --bench <CMD>              Benchmark command executed per candidate commit (required)\n  --build <CMD>              Optional build command executed once per checked-out commit\n  --runs <N>                 Interleaved good-vs-commit runs per step (default 7, min 4)\n  --warmup <N>               Interleaved warmup pairs per step (default 1)\n  --threshold <PCT>          Wall-time regression threshold in percent (default 5.0)\n  --alpha <P>                Mann-Whitney U two-sided alpha threshold (default 0.05)\n  --max-rss-regression <PCT> Flag peak RSS regressions exceeding PCT percent\n  --check-output             Flag stdout SHA-256 divergence from --good as a regression\n  --pin-core <ID>            Pin runs to Linux CPU core via taskset\n  --timeout <SECS>           Kill any command run exceeding SECS (e.g. 5, 0.5, 500ms)\n  --copy <PATH>              Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>            Set environment variable for build and benchmark runs (repeatable)\n  --markdown <FILE>          Write a Markdown bisection report to FILE\n  --html <FILE>              Write a self-contained dark/light HTML bisection report to FILE\n  --theme <dark|light>       Color theme for --html (default dark)\n  --path <DIR>               Git repository directory\n  --json                     Emit raw JSON output"
         ),
         "demo" => println!(
             "USAGE:\n  oa demo [--json]\n\nRuns a self-contained 4-second demo in a temporary git repository and cleans up on exit."
@@ -548,6 +549,7 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut theme = SvgTheme::Dark;
             let mut skip_build = false;
             let mut heap_track = false;
+            let mut timeout_secs = None;
             let mut path = None;
             let mut as_json = false;
 
@@ -585,6 +587,10 @@ fn run_cli() -> Result<ExitCode, String> {
                         reject_bool_value(flag, inline)?;
                         heap_track = true;
                     }
+                    "--timeout" => {
+                        let v = take_val(rest, &mut i, inline, "--timeout")?;
+                        timeout_secs = Some(parse_timeout_secs(&v)?);
+                    }
                     "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
                     "--json" => {
                         reject_bool_value(flag, inline)?;
@@ -606,6 +612,7 @@ fn run_cli() -> Result<ExitCode, String> {
                 i += 1;
             }
 
+            let _timeout_guard = ScopedCommandTimeout::from_secs(timeout_secs);
             let res = profile_session(ProfileParams {
                 path,
                 cmd: cmd_override,
@@ -838,6 +845,7 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut warmup = None;
             let mut min_speedup = None;
             let mut alpha = None;
+            let mut timeout_secs = None;
             let mut path = None;
             let mut as_json = false;
 
@@ -899,6 +907,10 @@ fn run_cli() -> Result<ExitCode, String> {
                                 .map_err(|_| format!("invalid --alpha value '{v}'"))?,
                         );
                     }
+                    "--timeout" => {
+                        let v = take_val(rest, &mut i, inline, "--timeout")?;
+                        timeout_secs = Some(parse_timeout_secs(&v)?);
+                    }
                     "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
                     "--json" => {
                         reject_bool_value(flag, inline)?;
@@ -909,6 +921,7 @@ fn run_cli() -> Result<ExitCode, String> {
                 i += 1;
             }
 
+            let _timeout_guard = ScopedCommandTimeout::from_secs(timeout_secs);
             let rec = evaluate_session(EvaluateParams {
                 path,
                 compare_against,
@@ -1331,6 +1344,7 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut warmup = None;
             let mut min_speedup = None;
             let mut alpha = None;
+            let mut timeout_secs = None;
             let mut path = None;
             let mut as_json = false;
 
@@ -1389,6 +1403,10 @@ fn run_cli() -> Result<ExitCode, String> {
                                 .map_err(|_| format!("invalid --alpha value '{v}'"))?,
                         );
                     }
+                    "--timeout" => {
+                        let v = take_val(rest, &mut i, inline, "--timeout")?;
+                        timeout_secs = Some(parse_timeout_secs(&v)?);
+                    }
                     "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
                     "--json" => {
                         reject_bool_value(flag, inline)?;
@@ -1399,6 +1417,7 @@ fn run_cli() -> Result<ExitCode, String> {
                 i += 1;
             }
 
+            let _timeout_guard = ScopedCommandTimeout::from_secs(timeout_secs);
             let rep = verify_session(VerifyParams {
                 path,
                 metric,
@@ -1522,6 +1541,7 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut min_speedup = 1.03;
             let mut alpha = 0.01;
             let mut pin_core = None;
+            let mut timeout_secs = None;
             let mut check_output = false;
             let mut heap_track = false;
             let mut fail_on_regression = false;
@@ -1632,6 +1652,10 @@ fn run_cli() -> Result<ExitCode, String> {
                                 .map_err(|_| format!("invalid --pin-core value '{v}'"))?,
                         );
                     }
+                    "--timeout" => {
+                        let v = take_val(rest, &mut i, inline, "--timeout")?;
+                        timeout_secs = Some(parse_timeout_secs(&v)?);
+                    }
                     "--check-output" => {
                         reject_bool_value(flag, inline)?;
                         check_output = true;
@@ -1686,6 +1710,7 @@ fn run_cli() -> Result<ExitCode, String> {
                 }
                 i += 1;
             }
+            let _timeout_guard = ScopedCommandTimeout::from_secs(timeout_secs);
             if git_spec.is_some() && git_refs_spec.is_some() {
                 return Err("cannot combine --git and --git-refs".to_string());
             }
@@ -2806,6 +2831,7 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut list_only = false;
             let mut dry_run = false;
             let mut fail_fast = false;
+            let mut timeout_secs = None;
             let mut summary = false;
             let mut save_snapshots_dir: Option<String> = None;
             let mut format = SuiteFormat::Text;
@@ -2870,6 +2896,10 @@ fn run_cli() -> Result<ExitCode, String> {
                     "--fail-fast" => {
                         reject_bool_value(flag, inline)?;
                         fail_fast = true;
+                    }
+                    "--timeout" => {
+                        let v = take_val(rest, &mut i, inline, "--timeout")?;
+                        timeout_secs = Some(parse_timeout_secs(&v)?);
                     }
                     "--summary" => {
                         reject_bool_value(flag, inline)?;
@@ -2980,6 +3010,7 @@ fn run_cli() -> Result<ExitCode, String> {
                 dry_run,
                 fail_fast,
                 save_snapshots_dir,
+                timeout_secs,
             })?;
 
             let write_suite_file = |file: &str, body: &str| -> Result<(), String> {
@@ -3062,6 +3093,7 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut alpha = 0.05f64;
             let mut max_rss_regression_pct = None;
             let mut pin_core = None;
+            let mut timeout_secs = None;
             let mut check_output = false;
             let mut markdown_path = None;
             let mut html_path = None;
@@ -3125,6 +3157,10 @@ fn run_cli() -> Result<ExitCode, String> {
                                 .map_err(|_| format!("invalid --pin-core value '{v}'"))?,
                         );
                     }
+                    "--timeout" => {
+                        let v = take_val(rest, &mut i, inline, "--timeout")?;
+                        timeout_secs = Some(parse_timeout_secs(&v)?);
+                    }
                     "--check-output" => {
                         reject_bool_value(flag, inline)?;
                         check_output = true;
@@ -3151,6 +3187,7 @@ fn run_cli() -> Result<ExitCode, String> {
             let bad_ref = bad_ref.ok_or_else(|| "bisect requires --bad <REF>".to_string())?;
             let bench_cmd = bench_cmd.ok_or_else(|| "bisect requires --bench <CMD>".to_string())?;
 
+            let _timeout_guard = ScopedCommandTimeout::from_secs(timeout_secs);
             let res = bisect_regression(BisectParams {
                 path,
                 good_ref,
@@ -3404,6 +3441,7 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut min_speedup = 1.03;
             let mut alpha = 0.01;
             let mut pin_core = None;
+            let mut timeout_secs = None;
             let mut allow_dirty = false;
             let mut dry_run = false;
             let mut heap_track = false;
@@ -3490,6 +3528,10 @@ fn run_cli() -> Result<ExitCode, String> {
                                 .map_err(|_| format!("invalid --pin-core value '{v}'"))?,
                         );
                     }
+                    "--timeout" => {
+                        let v = take_val(rest, &mut i, inline, "--timeout")?;
+                        timeout_secs = Some(parse_timeout_secs(&v)?);
+                    }
                     "--allow-dirty" => {
                         reject_bool_value(flag, inline)?;
                         allow_dirty = true;
@@ -3512,6 +3554,7 @@ fn run_cli() -> Result<ExitCode, String> {
                 i += 1;
             }
 
+            let _timeout_guard = ScopedCommandTimeout::from_secs(timeout_secs);
             let rep = run_autonomous_loop(AutoRunParams {
                 path,
                 agent,

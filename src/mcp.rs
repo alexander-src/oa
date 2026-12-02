@@ -18,6 +18,7 @@ use crate::profile_diff::{
     render_profile_diff_csv, render_profile_diff_markdown, render_profile_diff_text,
     run_profile_diff, ProfileDiffFormat, ProfileDiffParams,
 };
+use crate::runner::{validate_timeout_secs, ScopedCommandTimeout};
 use crate::session::{
     checkpoint_session, clean_session, compare_commands_with_snapshot, compare_git_matrix,
     compare_git_revs_with_snapshot, compare_matrix, evaluate_session, export_diff, get_ledger,
@@ -250,7 +251,8 @@ fn tool_schemas() -> Value {
                     "pairs": { "type": "integer" },
                     "warmup": { "type": "integer" },
                     "min_speedup": { "type": "number" },
-                    "alpha": { "type": "number" }
+                    "alpha": { "type": "number" },
+                    "timeout_secs": { "type": "number", "description": "Optional per-run command timeout in seconds (must be > 0)." }
                 }
             }
         }),
@@ -327,6 +329,7 @@ fn tool_schemas() -> Value {
                     "min_speedup": { "type": "number" },
                     "alpha": { "type": "number" },
                     "pin_core": { "type": "integer" },
+                    "timeout_secs": { "type": "number", "description": "Optional per-run command timeout in seconds (must be > 0)." },
                     "check_output": { "type": "boolean", "description": "Fail if stdout SHA-256 differs between baseline/snapshot and candidate." },
                     "heap_track": { "type": "boolean", "description": "Linux: capture native LD_PRELOAD peak-live heap diff across A and B." }
                 }
@@ -353,6 +356,7 @@ fn tool_schemas() -> Value {
                     "min_speedup": { "type": "number" },
                     "alpha": { "type": "number" },
                     "pin_core": { "type": "integer" },
+                    "timeout_secs": { "type": "number", "description": "Optional per-run command timeout in seconds (must be > 0)." },
                     "check_output": { "type": "boolean", "description": "Fail if any candidate stdout SHA-256 differs from baseline." },
                     "format": { "type": "string", "enum": ["json", "md", "csv", "sarif", "junit"], "description": "Output format (default json; 'csv' returns ranked RFC 4180 summary rows)." },
                     "no_footer": { "type": "boolean", "description": "Omit attribution footer when format is 'md'." }
@@ -379,6 +383,7 @@ fn tool_schemas() -> Value {
                     "warmup": { "type": "integer", "description": "Interleaved warmup pairs per step (default 1)." },
                     "alpha": { "type": "number", "description": "Mann-Whitney U two-sided alpha threshold (default 0.05)." },
                     "pin_core": { "type": "integer" },
+                    "timeout_secs": { "type": "number", "description": "Optional per-run command timeout in seconds (must be > 0)." },
                     "check_output": { "type": "boolean", "description": "Flag stdout SHA-256 divergence from good as a regression." }
                 },
                 "required": ["good", "bad", "bench"]
@@ -454,6 +459,7 @@ fn tool_schemas() -> Value {
                     "dry_run": { "type": "boolean", "description": "Validate oa.toml and return execution plan without running benchmarks." },
                     "list_only": { "type": "boolean", "description": "Validate oa.toml and list configured benchmark manifest entries without executing commands (supports json, text, md, and csv)." },
                     "fail_fast": { "type": "boolean", "description": "Stop executing remaining benchmarks after the first failure." },
+                    "timeout_secs": { "type": "number", "description": "Optional fallback per-run command timeout in seconds (oa.toml timeout_secs takes precedence)." },
                     "summary": { "type": "boolean", "description": "Emit compact summary (counts, geometric mean speedup across passing benchmarks, worst regression, and max RSS delta)." },
                     "save_snapshots": { "type": "string", "description": "Optional directory path to save candidate snapshots (<dir>/<name>.json) for oa trend." },
                     "format": { "type": "string", "enum": ["json", "text", "md", "csv", "html", "sarif", "junit"], "description": "Output format (default json)." },
@@ -474,7 +480,8 @@ fn tool_schemas() -> Value {
                     "pairs": { "type": "integer", "description": "Interleaved A/B pairs (default 15)." },
                     "warmup": { "type": "integer" },
                     "min_speedup": { "type": "number" },
-                    "alpha": { "type": "number" }
+                    "alpha": { "type": "number" },
+                    "timeout_secs": { "type": "number", "description": "Optional per-run command timeout in seconds (must be > 0)." }
                 }
             }
         }),
@@ -564,6 +571,16 @@ fn env_map_arg(args: &Value) -> Vec<(String, String)> {
 }
 
 fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
+    let timeout_secs = match args.get("timeout_secs") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let secs = v
+                .as_f64()
+                .ok_or_else(|| "invalid 'timeout_secs': expected positive number".to_string())?;
+            Some(validate_timeout_secs(secs)?)
+        }
+    };
+    let _timeout_guard = ScopedCommandTimeout::from_secs(timeout_secs);
     match name {
         "oa_init" => {
             let bench_cmd = str_arg(args, "bench_cmd")
@@ -1337,6 +1354,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 dry_run,
                 fail_fast,
                 save_snapshots_dir,
+                timeout_secs,
             })?;
             match (format, summary) {
                 (SuiteFormat::Json, true) => {
