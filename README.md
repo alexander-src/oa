@@ -191,7 +191,7 @@ Every row below is an upstream pull request measured with `oa` (`--check-output`
     </tr>
     <tr>
       <td><a href="https://github.com/sharkdp/bat/pull/4165"><strong>sharkdp/bat</strong></a><br><sub>Rust · 61k+ stars · <code>--heap-track</code></sub></td>
-      <td>Open (scoped per review)</td>
+      <td><strong>Merged</strong> (<code>master</code>)</td>
       <td><strong>1.62x</strong> <code>--list-languages</code> (<code>4.65&nbsp;→&nbsp;2.86&nbsp;ms</code>) · <strong>1.43x</strong> small file<br><strong>-36.8% peak-live heap</strong> · <strong>-60.1%</strong> heap churn · <code>p&lt;0.0001</code></td>
       <td>Full cargo test suite · identical SHA-256 across 4 workloads</td>
       <td><a href="https://github.com/sharkdp/bat/pull/4165"><code>#4165</code></a></td>
