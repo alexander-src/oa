@@ -134,7 +134,7 @@ inputs:
     required: false
     default: ""
   version:
-    description: "oa release version to download ('latest' or a tag like 'v0.17.0')."
+    description: "oa release version to download ('latest' or a tag like 'v0.18.0')."
     required: false
     default: "latest"
 

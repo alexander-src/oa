@@ -2,6 +2,13 @@
 
 All notable changes to `oa` are documented in this file.
 
+## [0.18.0] - 2026-12-05
+
+### Per-run `--timeout` guard and release workflow updates
+- Added per-run `--timeout` timeouts (`timeout_secs` in `oa.toml` and MCP) to the runner itself, CLI execution commands, suite definitions, and MCP tools, so any hanging build, test suite, or benchmark is killed (#50).
+- Switched the macOS release machine to `macos-15-intel` with `workflow_dispatch` tag back-filling, and made `slow.py` less sensitive to the occasional slow test times seen on the macOS runner (#47).
+- Updated `README.md` and `BENCHMARKS.md` for changes merged in `sharkdp/bat#4165` (#48, #49).
+
 ## [0.17.0] - 2026-11-30
 
 ### Ranked matrix CSV export and compact `oa suite --summary`

@@ -277,10 +277,10 @@ Running `oa report --format svg --theme dark` on a multi-step session (such as `
 
 ## GitHub Action
 
-Drop `uses: alexander-src/oa@v0.17.0` into any workflow to gate pull requests against their base branch on statistically verified speedups, peak RSS, and output SHA-256 equivalence (posts results to `$GITHUB_STEP_SUMMARY` and fails on regression or output mismatch):
+Drop `uses: alexander-src/oa@v0.18.0` into any workflow to gate pull requests against their base branch on statistically verified speedups, peak RSS, and output SHA-256 equivalence (posts results to `$GITHUB_STEP_SUMMARY` and fails on regression or output mismatch):
 
 ```yaml
-- uses: alexander-src/oa@v0.17.0
+- uses: alexander-src/oa@v0.18.0
   with:
     mode: git-compare
     base-ref: ${{ github.event.pull_request.base.sha }}
