@@ -189,7 +189,7 @@ _oa_completions() {
 
     case "${cmd}" in
         init)
-            COMPREPLY=( $(compgen -W "--bench --test --build --profile-cmd --metric --max-rss-regression --max-wall-regression --output-file --lock --no-auto-lock --ignore-line --oracle --min-speedup --alpha --warmup --pairs --pin-core --allow-dirty --path --json --help" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "--bench --test --build --prepare --profile-cmd --metric --max-rss-regression --max-wall-regression --output-file --lock --no-auto-lock --ignore-line --oracle --min-speedup --alpha --warmup --pairs --pin-core --allow-dirty --path --json --help" -- "${cur}") )
             ;;
         profile)
             COMPREPLY=( $(compgen -W "--cmd --mode --heap-track --top --diff-from --svg --theme --skip-build --timeout --path --json --help" -- "${cur}") )
@@ -226,7 +226,7 @@ _oa_completions() {
             COMPREPLY=( $(compgen -W "--target-ms --out --force --skip-verify --path --json --help" -- "${cur}") )
             ;;
         run)
-            COMPREPLY=( $(compgen -W "--agent --agent-cmd --bench --test --build --profile-cmd --heap-track --metric --max-rss-regression --max-wall-regression --max-iters --max-stale --pairs --warmup --min-speedup --alpha --pin-core --timeout --allow-dirty --dry-run --path --json --help" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "--agent --agent-cmd --bench --test --build --prepare --profile-cmd --heap-track --metric --max-rss-regression --max-wall-regression --max-iters --max-stale --pairs --warmup --min-speedup --alpha --pin-core --timeout --allow-dirty --dry-run --path --json --help" -- "${cur}") )
             ;;
         verify)
             COMPREPLY=( $(compgen -W "--metric --max-rss-regression --max-wall-regression --pairs --warmup --min-speedup --alpha --timeout --path --json --help" -- "${cur}") )
@@ -235,7 +235,7 @@ _oa_completions() {
             COMPREPLY=( $(compgen -W "--path --json --help" -- "${cur}") )
             ;;
         compare)
-            COMPREPLY=( $(compgen -W "-a --a --cmd-a -b --b --cmd-b --matrix --git --git-refs --save-snapshot --baseline-snapshot --label --bench --build --copy --env --metric --max-rss-regression --max-wall-regression --pairs --warmup --min-speedup --alpha --pin-core --timeout --check-output --heap-track --fail-on-regression --format -o --out --markdown --md --no-footer --svg --diff-svg --html --theme --csv --summary-csv --sarif --junit --path --json --help" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "-a --a --cmd-a -b --b --cmd-b --matrix --git --git-refs --save-snapshot --baseline-snapshot --label --bench --build --prepare --copy --env --metric --max-rss-regression --max-wall-regression --pairs --warmup --min-speedup --alpha --pin-core --timeout --check-output --heap-track --fail-on-regression --format -o --out --markdown --md --no-footer --svg --diff-svg --html --theme --csv --summary-csv --sarif --junit --path --json --help" -- "${cur}") )
             ;;
         snapshot-diff)
             if [[ "${cur}" == -* ]]; then
@@ -253,7 +253,7 @@ _oa_completions() {
             ;;
         suite)
             if [[ "${cur}" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--init --force --list --config --filter --tag --dry-run --fail-fast --summary --timeout --save-snapshots --format --csv --html --sarif --junit --theme -o --out --json --help" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "--init --force --list --config --filter --tag --dry-run --fail-fast --summary --timeout --prepare --save-snapshots --format --csv --html --sarif --junit --theme -o --out --json --help" -- "${cur}") )
             else
                 COMPREPLY=( $(compgen -f -- "${cur}") )
             fi
@@ -266,7 +266,7 @@ _oa_completions() {
             fi
             ;;
         bisect)
-            COMPREPLY=( $(compgen -W "--good --bad --bench --build --runs --warmup --threshold --alpha --max-rss-regression --check-output --pin-core --timeout --copy --env --markdown --html --theme --path --json --help" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "--good --bad --bench --build --prepare --runs --warmup --threshold --alpha --max-rss-regression --check-output --pin-core --timeout --copy --env --markdown --html --theme --path --json --help" -- "${cur}") )
             ;;
         demo)
             COMPREPLY=( $(compgen -W "--json --help" -- "${cur}") )
@@ -347,6 +347,7 @@ _oa() {
                 '--bench=[Benchmark command to optimize]:command:' \
                 '--test=[Test suite command]:command:' \
                 '--build=[Build command]:command:' \
+                '--prepare=[Shell command run before each warmup and timed run]:command:' \
                 '--profile-cmd=[Profiler command]:command:' \
                 '--metric=[Primary metric]:metric:(wall rss pareto)' \
                 '--max-rss-regression=[Max RSS ratio vs reference]:ratio:' \
@@ -460,6 +461,7 @@ _oa() {
                 '--bench=[Benchmark command]:command:' \
                 '--test=[Test suite command]:command:' \
                 '--build=[Build command]:command:' \
+                '--prepare=[Shell command run before each warmup and timed run]:command:' \
                 '--profile-cmd=[Profiler command]:command:' \
                 '--heap-track[Attach Linux native LD_PRELOAD heap tracker]' \
                 '--metric=[Objective metric]:metric:(wall rss pareto)' \
@@ -505,6 +507,7 @@ _oa() {
                 '--label=[Label for saved snapshot or candidate]:label:' \
                 '--bench=[Benchmark command for --git / --git-refs / snapshot]:command:' \
                 '--build=[Build command per worktree]:command:' \
+                '--prepare=[Shell command run before each warmup and timed run]:command:' \
                 '*--copy=[Copy untracked file into detached worktrees]:file:_files' \
                 '*--env=[Set environment variable KEY=VAL]:env:' \
                 '--metric=[Metric to compare]:metric:(wall rss pareto)' \
@@ -586,6 +589,7 @@ _oa() {
                 '--fail-fast[Stop after first failing benchmark]' \
                 '--summary[Emit compact summary of counts, geomean speedup, worst regression, and max RSS delta]' \
                 '--timeout=[Default per-run command timeout in seconds (e.g. 30, 500ms)]:secs:' \
+                '--prepare=[Fallback per-run prepare command]:command:' \
                 '--save-snapshots=[Directory to save candidate snapshots]:directory:_directories' \
                 '--format=[Output format]:format:(text json md markdown csv html sarif junit)' \
                 '--csv=[Also write RFC 4180 CSV report]:file:_files' \
@@ -636,6 +640,7 @@ _oa() {
                 '--bad=[Known-bad descendant git revision]:rev:' \
                 '--bench=[Benchmark command per commit]:command:' \
                 '--build=[Optional build command per commit]:command:' \
+                '--prepare=[Shell command run before each warmup and timed run]:command:' \
                 '--runs=[Interleaved runs per step]:count:' \
                 '--warmup=[Warmup pairs per step]:count:' \
                 '--threshold=[Wall-time regression threshold in percent]:pct:' \
@@ -736,6 +741,7 @@ complete -c oa -n "__fish_use_subcommand" -s V -l version -d "Show version"
 complete -c oa -n "__fish_seen_subcommand_from init" -l bench -r -d "Benchmark command to optimize"
 complete -c oa -n "__fish_seen_subcommand_from init" -l test -r -d "Test suite command"
 complete -c oa -n "__fish_seen_subcommand_from init" -l build -r -d "Build command"
+complete -c oa -n "__fish_seen_subcommand_from init" -l prepare -r -d "Shell command run before each warmup and timed run"
 complete -c oa -n "__fish_seen_subcommand_from init" -l profile-cmd -r -d "Profiler command"
 complete -c oa -n "__fish_seen_subcommand_from init" -l metric -x -a "wall rss pareto" -d "Primary metric"
 complete -c oa -n "__fish_seen_subcommand_from init" -l max-rss-regression -r -d "Max peak RSS ratio vs reference"
@@ -840,6 +846,7 @@ complete -c oa -n "__fish_seen_subcommand_from run" -l agent-cmd -r -d "Custom a
 complete -c oa -n "__fish_seen_subcommand_from run" -l bench -r -d "Benchmark command"
 complete -c oa -n "__fish_seen_subcommand_from run" -l test -r -d "Test suite command"
 complete -c oa -n "__fish_seen_subcommand_from run" -l build -r -d "Build command"
+complete -c oa -n "__fish_seen_subcommand_from run" -l prepare -r -d "Shell command run before each warmup and timed run"
 complete -c oa -n "__fish_seen_subcommand_from run" -l profile-cmd -r -d "Profiler command"
 complete -c oa -n "__fish_seen_subcommand_from run" -l heap-track -d "Attach Linux native LD_PRELOAD heap tracker"
 complete -c oa -n "__fish_seen_subcommand_from run" -l metric -x -a "wall rss pareto" -d "Objective metric"
@@ -883,6 +890,7 @@ complete -c oa -n "__fish_seen_subcommand_from compare" -l baseline-snapshot -r 
 complete -c oa -n "__fish_seen_subcommand_from compare" -l label -r -d "Label for saved snapshot or candidate"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l bench -r -d "Benchmark command for --git / --git-refs / snapshot"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l build -r -d "Build command per worktree"
+complete -c oa -n "__fish_seen_subcommand_from compare" -l prepare -r -d "Shell command run before each warmup and timed run"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l copy -r -F -d "Copy untracked file into detached worktrees"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l env -r -d "Set environment variable KEY=VAL"
 complete -c oa -n "__fish_seen_subcommand_from compare" -l metric -x -a "wall rss pareto" -d "Metric to compare"
@@ -961,6 +969,7 @@ complete -c oa -n "__fish_seen_subcommand_from suite" -l dry-run -d "Validate oa
 complete -c oa -n "__fish_seen_subcommand_from suite" -l fail-fast -d "Stop after first failing benchmark"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l summary -d "Emit compact suite summary"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l timeout -r -d "Default per-run command timeout in seconds"
+complete -c oa -n "__fish_seen_subcommand_from suite" -l prepare -r -d "Fallback per-run prepare command"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l save-snapshots -r -d "Directory to save candidate snapshots"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l format -x -a "text json md markdown csv html sarif junit" -d "Output format"
 complete -c oa -n "__fish_seen_subcommand_from suite" -l csv -r -F -d "Also write RFC 4180 CSV report"
@@ -1006,6 +1015,7 @@ complete -c oa -n "__fish_seen_subcommand_from bisect" -l good -r -d "Known-good
 complete -c oa -n "__fish_seen_subcommand_from bisect" -l bad -r -d "Known-bad descendant git revision"
 complete -c oa -n "__fish_seen_subcommand_from bisect" -l bench -r -d "Benchmark command per commit"
 complete -c oa -n "__fish_seen_subcommand_from bisect" -l build -r -d "Optional build command per commit"
+complete -c oa -n "__fish_seen_subcommand_from bisect" -l prepare -r -d "Shell command run before each warmup and timed run"
 complete -c oa -n "__fish_seen_subcommand_from bisect" -l runs -r -d "Interleaved runs per step"
 complete -c oa -n "__fish_seen_subcommand_from bisect" -l warmup -r -d "Warmup pairs per step"
 complete -c oa -n "__fish_seen_subcommand_from bisect" -l threshold -r -d "Wall-time regression threshold in percent"
@@ -1088,10 +1098,10 @@ Register-ArgumentCompleter -Native -CommandName oa -ScriptBlock {
     )
 
     $subcommandFlags = @{
-        'init'         = @('--bench', '--test', '--build', '--profile-cmd', '--metric', '--max-rss-regression', '--max-wall-regression', '--output-file', '--lock', '--no-auto-lock', '--ignore-line', '--oracle', '--min-speedup', '--alpha', '--warmup', '--pairs', '--pin-core', '--allow-dirty', '--path', '--json', '--help')
+        'init'         = @('--bench', '--test', '--build', '--prepare', '--profile-cmd', '--metric', '--max-rss-regression', '--max-wall-regression', '--output-file', '--lock', '--no-auto-lock', '--ignore-line', '--oracle', '--min-speedup', '--alpha', '--warmup', '--pairs', '--pin-core', '--allow-dirty', '--path', '--json', '--help')
         'discover'     = @('--path', '--json', '--help')
         'benchgen'     = @('--target-ms', '--out', '--force', '--skip-verify', '--path', '--json', '--help')
-        'run'          = @('--agent', '--agent-cmd', '--bench', '--test', '--build', '--profile-cmd', '--heap-track', '--metric', '--max-rss-regression', '--max-wall-regression', '--max-iters', '--max-stale', '--pairs', '--warmup', '--min-speedup', '--alpha', '--pin-core', '--timeout', '--allow-dirty', '--dry-run', '--path', '--json', '--help')
+        'run'          = @('--agent', '--agent-cmd', '--bench', '--test', '--build', '--prepare', '--profile-cmd', '--heap-track', '--metric', '--max-rss-regression', '--max-wall-regression', '--max-iters', '--max-stale', '--pairs', '--warmup', '--min-speedup', '--alpha', '--pin-core', '--timeout', '--allow-dirty', '--dry-run', '--path', '--json', '--help')
         'profile'      = @('--cmd', '--mode', '--heap-track', '--top', '--diff-from', '--svg', '--theme', '--skip-build', '--timeout', '--path', '--json', '--help')
         'profile-diff' = @('--top', '--min-delta', '--inclusive', '--format', '--csv', '--theme', '-o', '--out', '--json', '--help')
         'evaluate'     = @('--against', '--metric', '--max-rss-regression', '--max-wall-regression', '--pairs', '--warmup', '--min-speedup', '--alpha', '--timeout', '--path', '--json', '--help')
@@ -1103,12 +1113,12 @@ Register-ArgumentCompleter -Native -CommandName oa -ScriptBlock {
         'report'       = @('--format', '--theme', '--svg', '--html', '--csv', '--sarif', '--junit', '-o', '--out', '--path', '--help')
         'diff'         = @('--format', '--out', '--patch', '--stat', '--path', '--json', '--help')
         'clean'        = @('--refs', '--path', '--json', '--help')
-        'compare'       = @('-a', '--a', '--cmd-a', '-b', '--b', '--cmd-b', '--matrix', '--git', '--git-refs', '--save-snapshot', '--baseline-snapshot', '--label', '--bench', '--build', '--copy', '--env', '--metric', '--max-rss-regression', '--max-wall-regression', '--pairs', '--warmup', '--min-speedup', '--alpha', '--pin-core', '--timeout', '--check-output', '--heap-track', '--fail-on-regression', '--format', '-o', '--out', '--markdown', '--md', '--no-footer', '--svg', '--diff-svg', '--html', '--theme', '--csv', '--summary-csv', '--sarif', '--junit', '--path', '--json', '--help')
+        'compare'       = @('-a', '--a', '--cmd-a', '-b', '--b', '--cmd-b', '--matrix', '--git', '--git-refs', '--save-snapshot', '--baseline-snapshot', '--label', '--bench', '--build', '--prepare', '--copy', '--env', '--metric', '--max-rss-regression', '--max-wall-regression', '--pairs', '--warmup', '--min-speedup', '--alpha', '--pin-core', '--timeout', '--check-output', '--heap-track', '--fail-on-regression', '--format', '-o', '--out', '--markdown', '--md', '--no-footer', '--svg', '--diff-svg', '--html', '--theme', '--csv', '--summary-csv', '--sarif', '--junit', '--path', '--json', '--help')
         'snapshot-diff' = @('--baseline', '--candidate', '--metric', '--min-speedup', '--min-effect-pct', '--max-regression-pct', '--max-wall-regression', '--max-rss-pct', '--max-rss-regression', '--alpha', '--check-output', '--fail-on-regression', '--format', '--html', '--junit', '--sarif', '--csv', '--svg', '--theme', '--no-footer', '-o', '--out', '--json', '--help')
         'snapshot-info' = @('--sort-by', '--sort', '--format', '--csv', '-o', '--out', '--json', '--help')
-        'suite'         = @('--init', '--force', '--list', '--config', '--filter', '--tag', '--dry-run', '--fail-fast', '--summary', '--timeout', '--save-snapshots', '--format', '--csv', '--html', '--sarif', '--junit', '--theme', '-o', '--out', '--json', '--help')
+        'suite'         = @('--init', '--force', '--list', '--config', '--filter', '--tag', '--dry-run', '--fail-fast', '--summary', '--timeout', '--prepare', '--save-snapshots', '--format', '--csv', '--html', '--sarif', '--junit', '--theme', '-o', '--out', '--json', '--help')
         'trend'        = @('--sort', '--metric', '--threshold', '--alpha', '--fail-on-regression', '--format', '--csv', '--html', '--sarif', '--junit', '--theme', '-o', '--out', '--json', '--help')
-        'bisect'       = @('--good', '--bad', '--bench', '--build', '--runs', '--warmup', '--threshold', '--alpha', '--max-rss-regression', '--check-output', '--pin-core', '--timeout', '--copy', '--env', '--markdown', '--html', '--theme', '--path', '--json', '--help')
+        'bisect'       = @('--good', '--bad', '--bench', '--build', '--prepare', '--runs', '--warmup', '--threshold', '--alpha', '--max-rss-regression', '--check-output', '--pin-core', '--timeout', '--copy', '--env', '--markdown', '--html', '--theme', '--path', '--json', '--help')
         'demo'         = @('--json', '--help')
         'doctor'       = @('--json', '--help')
         'setup'        = @('--agent', '--dry-run', '--json', '--yes', '--help')
@@ -1332,6 +1342,7 @@ mod tests {
             "median",
             "timestamp",
             "timeout",
+            "prepare",
         ];
 
         for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {

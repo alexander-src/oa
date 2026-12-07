@@ -143,7 +143,7 @@ oa profile-diff base.folded cand.folded --top 15 --min-delta 0.5 --format html -
 oa benchgen --out .oa/generated_bench.py
 ```
 
-To optimize memory footprint or both latency and memory together, pass `--metric rss` or `--metric pareto` (with optional `--max-rss-regression 1.05` / `--max-wall-regression 1.05`) to `oa init`, `oa evaluate`, `oa verify`, `oa run`, or `oa compare`. Pass `--timeout <SECS>` (such as `--timeout 30` or `--timeout 500ms`, or `timeout_secs` in `oa.toml` and MCP calls) on execution commands to abort hung builds or benchmarks cleanly. Bundled walkthroughs live under [`examples/slow_log_parser`](examples/slow_log_parser) (`--metric wall`) and [`examples/ram_aggregator`](examples/ram_aggregator) (`--metric rss`).
+To optimize memory footprint or both latency and memory together, pass `--metric rss` or `--metric pareto` (with optional `--max-rss-regression 1.05` / `--max-wall-regression 1.05`) to `oa init`, `oa evaluate`, `oa verify`, `oa run`, or `oa compare`. Pass `--timeout <SECS>` (such as `--timeout 30` or `--timeout 500ms`, or `timeout_secs` in `oa.toml` and MCP calls) on execution commands to abort hung builds or benchmarks cleanly, and `--prepare <CMD>` (`prepare` in `oa.toml`, `prepare_cmd` in MCP) to reset caches or fixture files before each warmup and timed sample without polluting measurements. Bundled walkthroughs live under [`examples/slow_log_parser`](examples/slow_log_parser) (`--metric wall`) and [`examples/ram_aggregator`](examples/ram_aggregator) (`--metric rss`).
 
 ## Upstream PRs
 
@@ -168,6 +168,13 @@ Every row below is an upstream pull request measured with `oa` (`--check-output`
     </tr>
   </thead>
   <tbody>
+    <tr>
+      <td><a href="https://github.com/psf/black/pull/5754"><strong>psf/black</strong></a><br><sub>Python · 42k+ stars</sub></td>
+      <td><strong>Merged</strong> (<code>main</code>)</td>
+      <td><strong>1.23x</strong> <code>black.format_str</code> (<code>1832.8&nbsp;→&nbsp;1476.6&nbsp;ms</code>, <strong>-5.1%</strong> RSS)<br><strong>1.19x</strong> <code>lib2to3_parse</code> (<code>455.1&nbsp;→&nbsp;381.7&nbsp;ms</code>, <strong>-8.6%</strong> RSS) · <code>p=0.0000</code></td>
+      <td>575 pytest tests · identical SHA-256 across 4 Black modules</td>
+      <td><a href="https://github.com/psf/black/pull/5754"><code>#5754</code></a></td>
+    </tr>
     <tr>
       <td><a href="https://github.com/sharkdp/bat/pull/4154"><strong>sharkdp/bat</strong></a><br><sub>Rust · 61k+ stars</sub></td>
       <td><strong>Merged</strong> (<code>v0.26.0</code>)</td>

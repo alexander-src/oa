@@ -52,6 +52,7 @@ pub struct BenchmarkSnapshot {
 pub struct CaptureSnapshotParams {
     pub path: Option<String>,
     pub cmd: String,
+    pub prepare_cmd: Option<String>,
     pub label: Option<String>,
     pub env_vars: Vec<(String, String)>,
     pub pairs: usize,
@@ -66,6 +67,7 @@ pub struct CompareSnapshotParams {
     pub path: Option<String>,
     pub baseline_snapshot: String,
     pub cmd: String,
+    pub prepare_cmd: Option<String>,
     pub label: Option<String>,
     pub env_vars: Vec<(String, String)>,
     pub metric: MetricTarget,
@@ -578,11 +580,16 @@ fn resolve_work_dir(path: Option<&str>) -> Result<PathBuf, String> {
 /// Runs a single command and captures its full wall-time, Peak RSS, and stdout SHA-256 snapshot.
 pub fn capture_snapshot(params: CaptureSnapshotParams) -> Result<BenchmarkSnapshot, String> {
     let cwd = resolve_work_dir(params.path.as_deref())?;
+    let prepare_cmd = match params.prepare_cmd {
+        Some(ref raw) => Some(runner::normalize_prepare_cmd(raw)?),
+        None => None,
+    };
     let runs = params.pairs.max(3);
     let measure_rss = params.require_rss
         || (cfg!(target_os = "linux") && runner::has_gnu_time())
         || (cfg!(target_os = "macos") && Path::new("/usr/bin/time").is_file());
 
+    runner::run_prepare_cmd(prepare_cmd.as_deref(), &cwd, &params.env_vars)?;
     let probe =
         runner::run_command_with_env(&params.cmd, &cwd, params.pin_core, true, &params.env_vars)?;
     if probe.exit_code != 0 {
@@ -599,6 +606,7 @@ pub fn capture_snapshot(params: CaptureSnapshotParams) -> Result<BenchmarkSnapsh
     let stdout_sha = sha256_hex(&probe.stdout);
 
     for i in 0..params.warmup {
+        runner::run_prepare_cmd(prepare_cmd.as_deref(), &cwd, &params.env_vars)?;
         let out = runner::run_command_with_env(
             &params.cmd,
             &cwd,
@@ -619,6 +627,7 @@ pub fn capture_snapshot(params: CaptureSnapshotParams) -> Result<BenchmarkSnapsh
     let mut wall_ms = Vec::with_capacity(runs);
     let mut peak_rss_kib = Vec::with_capacity(runs);
     for i in 0..runs {
+        runner::run_prepare_cmd(prepare_cmd.as_deref(), &cwd, &params.env_vars)?;
         let out = runner::run_command_with_env(
             &params.cmd,
             &cwd,
@@ -696,6 +705,7 @@ pub fn compare_against_snapshot(
     let cand_snap = capture_snapshot(CaptureSnapshotParams {
         path: params.path,
         cmd: params.cmd.clone(),
+        prepare_cmd: params.prepare_cmd,
         label: params.label,
         env_vars: params.env_vars,
         pairs: params.pairs,

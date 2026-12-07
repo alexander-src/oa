@@ -1784,6 +1784,7 @@ mod tests {
             bench_cmd: "bench".to_string(),
             test_cmd: None,
             build_cmd: None,
+            prepare_cmd: None,
             profile_cmd: "bench".to_string(),
             metric: MetricTarget::Wall,
             max_rss_regression: None,

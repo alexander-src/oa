@@ -3597,3 +3597,230 @@ fn cli_timeout_aborts_hung_compare_and_suite_and_rejects_invalid_values() {
         );
     }
 }
+
+#[test]
+fn cli_prepare_hook_resets_state_across_compare_matrix_snapshot_and_suite() {
+    let py = python_bin();
+    let tmp = TempDir::new("cli_prepare_hook");
+    let state_file = tmp.path.join("state.txt");
+    let count_file = tmp.path.join("prep_count.txt");
+    let prep_py = tmp.path.join("prep.py");
+    let consume_py = tmp.path.join("consume.py");
+
+    // Prepare script recreates state.txt and increments prep_count.txt.
+    fs::write(
+        &prep_py,
+        "import pathlib, sys\n\
+         state = pathlib.Path(sys.argv[1])\n\
+         cnt = pathlib.Path(sys.argv[2])\n\
+         n = int(cnt.read_text(encoding='utf-8')) + 1 if cnt.exists() else 1\n\
+         cnt.write_text(str(n), encoding='utf-8')\n\
+         state.write_text('fresh-payload', encoding='utf-8')\n",
+    )
+    .unwrap();
+
+    // Benchmark consumes state.txt; fails immediately if prepare did not run right before it.
+    fs::write(
+        &consume_py,
+        r#"import pathlib, sys
+state = pathlib.Path(sys.argv[1])
+if not state.exists():
+    sys.stderr.write('state file missing\n')
+    sys.exit(9)
+payload = state.read_text(encoding='utf-8')
+state.unlink()
+print(payload)
+"#,
+    )
+    .unwrap();
+
+    let state_s = state_file.display().to_string().replace('\\', "/");
+    let count_s = count_file.display().to_string().replace('\\', "/");
+    let prep_cmd = format!(
+        "{py} \"{}\" \"{}\" \"{}\"",
+        prep_py.display().to_string().replace('\\', "/"),
+        state_s,
+        count_s
+    );
+    let consume_cmd = format!(
+        "{py} \"{}\" \"{}\"",
+        consume_py.display().to_string().replace('\\', "/"),
+        state_s
+    );
+
+    // 1. Empty --prepare is rejected cleanly
+    let bad_empty = run_oa(&[
+        "compare",
+        &consume_cmd,
+        &consume_cmd,
+        "--prepare",
+        "   ",
+        "--pairs",
+        "3",
+    ]);
+    assert_eq!(bad_empty.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&bad_empty.stderr).contains("--prepare"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad_empty.stderr)
+    );
+
+    // 2. Failing --prepare aborts cleanly with exit 1 and context
+    let fail_prep = run_oa(&[
+        "compare",
+        &consume_cmd,
+        &consume_cmd,
+        "--prepare",
+        &format!("{py} -c \"import sys; sys.stderr.write('prep-fail\\n'); sys.exit(5)\""),
+        "--warmup",
+        "0",
+        "--pairs",
+        "3",
+    ]);
+    assert_eq!(fail_prep.status.code(), Some(1));
+    let fail_stderr = String::from_utf8_lossy(&fail_prep.stderr);
+    assert!(
+        fail_stderr.contains("prepare command failed") && fail_stderr.contains("prep-fail"),
+        "stderr={fail_stderr}"
+    );
+
+    // 3. oa compare --prepare resets state before probe + warmup + every measured pair
+    //    2 probes + 2*1 warmups + 2*3 timed = 10 executions of prepare.
+    let cmp_out = run_oa(&[
+        "compare",
+        &consume_cmd,
+        &consume_cmd,
+        "--prepare",
+        &prep_cmd,
+        "--warmup",
+        "1",
+        "--pairs",
+        "3",
+        "--check-output",
+        "--json",
+    ]);
+    assert!(
+        cmp_out.status.success(),
+        "compare --prepare failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&cmp_out.stdout),
+        String::from_utf8_lossy(&cmp_out.stderr)
+    );
+    let cmp_json: serde_json::Value = serde_json::from_slice(&cmp_out.stdout).unwrap();
+    assert_eq!(cmp_json["outputs_identical"], true);
+    let prep_runs: usize = fs::read_to_string(&count_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        prep_runs, 10,
+        "expected 2 probes + 2 warmups + 6 timed runs"
+    );
+
+    // 4. oa compare --matrix --prepare across 3 commands
+    let _ = fs::remove_file(&count_file);
+    let mat_out = run_oa(&[
+        "compare",
+        &consume_cmd,
+        &consume_cmd,
+        &consume_cmd,
+        "--prepare",
+        &prep_cmd,
+        "--warmup",
+        "0",
+        "--pairs",
+        "3",
+        "--check-output",
+        "--json",
+    ]);
+    assert!(
+        mat_out.status.success(),
+        "matrix --prepare failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&mat_out.stdout),
+        String::from_utf8_lossy(&mat_out.stderr)
+    );
+    let mat_runs: usize = fs::read_to_string(&count_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(mat_runs, 12, "expected 3 probes + 3*3 timed runs");
+
+    // 5. oa compare --save-snapshot and --baseline-snapshot with --prepare
+    let snap_file = tmp.path.join("snap.json");
+    let save_out = run_oa(&[
+        "compare",
+        "--save-snapshot",
+        &snap_file.to_string_lossy(),
+        "--prepare",
+        &prep_cmd,
+        "--warmup",
+        "0",
+        "--pairs",
+        "3",
+        "--bench",
+        &consume_cmd,
+    ]);
+    assert!(
+        save_out.status.success(),
+        "save-snapshot --prepare failed:\nstderr={}",
+        String::from_utf8_lossy(&save_out.stderr)
+    );
+    let cmp_snap_out = run_oa(&[
+        "compare",
+        "--baseline-snapshot",
+        &snap_file.to_string_lossy(),
+        "--prepare",
+        &prep_cmd,
+        "--warmup",
+        "0",
+        "--pairs",
+        "3",
+        "--check-output",
+        "--bench",
+        &consume_cmd,
+    ]);
+    assert!(
+        cmp_snap_out.status.success(),
+        "baseline-snapshot --prepare failed:\nstderr={}",
+        String::from_utf8_lossy(&cmp_snap_out.stderr)
+    );
+
+    // 6. oa suite --prepare CLI fallback runs when oa.toml has no prepare key
+    let toml_cfg = tmp.path.join("oa.toml");
+    let consume_esc = consume_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+    fs::write(
+        &toml_cfg,
+        format!(
+            "[defaults]\nruns = 3\nwarmup = 0\n\n\
+             [[bench]]\nname = \"stateful\"\nbaseline = \"{consume_esc}\"\ncandidate = \"{consume_esc}\"\n"
+        ),
+    )
+    .unwrap();
+    let suite_out = run_oa(&[
+        "suite",
+        &toml_cfg.to_string_lossy(),
+        "--prepare",
+        &prep_cmd,
+        "--json",
+    ]);
+    assert!(
+        suite_out.status.success(),
+        "suite --prepare failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&suite_out.stdout),
+        String::from_utf8_lossy(&suite_out.stderr)
+    );
+    let suite_json: serde_json::Value = serde_json::from_slice(&suite_out.stdout).unwrap();
+    assert_eq!(suite_json["passed"], true);
+
+    // 7. All 4 shell completion scripts include --prepare
+    for shell in ["bash", "zsh", "fish", "powershell"] {
+        let comp = run_oa(&["completions", shell]);
+        assert!(comp.status.success());
+        let text = String::from_utf8_lossy(&comp.stdout);
+        assert!(
+            text.contains("prepare"),
+            "{shell} completions missing prepare flag"
+        );
+    }
+}

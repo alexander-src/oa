@@ -69,6 +69,7 @@ shadow worktrees, captures baseline timing and stdout/file SHA-256 hashes, and r
 Supports
 .BR \-\-test ,
 .BR \-\-build ,
+.BR \-\-prepare ,
 .BR \-\-profile\-cmd ,
 .BR \-\-metric " (" wall|rss|pareto ),
 .BR \-\-max\-rss\-regression ,
@@ -112,6 +113,7 @@ Supports
 .BR \-\-max\-stale ,
 .BR \-\-dry\-run ,
 .BR \-\-heap\-track ,
+.BR \-\-prepare ,
 .BR \-\-timeout ,
 and standard benchmark/metric options.
 .TP
@@ -277,6 +279,7 @@ Supports
 .BR \-\-baseline\-snapshot ,
 .BR \-\-label ,
 .BR \-\-build ,
+.BR \-\-prepare ,
 .BR \-\-copy ,
 .BR \-\-env ,
 .BR \-\-metric ,
@@ -367,7 +370,9 @@ entries with baseline commands or
 .B baseline_snapshot
 files, per-benchmark regression thresholds, output-equivalence checks, per-run
 .B timeout_secs
-guards, and absolute
+guards, per-run
+.B prepare
+hooks, and absolute
 .B max_wall_ms
 /
 .B max_rss_kib
@@ -384,6 +389,7 @@ Supports
 .BR \-\-fail\-fast ,
 .BR \-\-summary ,
 .BR \-\-timeout ,
+.BR \-\-prepare ,
 .BR \-\-save\-snapshots ,
 .BR \-\-format " (" text|json|md|markdown|csv|html|sarif|junit ),
 .BR \-\-csv ,
@@ -432,6 +438,7 @@ percent), or stdout SHA-256 divergence
 .RB ( \-\-check\-output ).
 Supports
 .BR \-\-build ,
+.BR \-\-prepare ,
 .BR \-\-runs ,
 .BR \-\-warmup ,
 .BR \-\-alpha ,
@@ -817,6 +824,7 @@ mod tests {
             "\\-\\-list",
             "\\-\\-timeout",
             "timeout_secs",
+            "\\-\\-prepare",
         ] {
             assert!(page.contains(item), "manpage missing '{item}'");
         }
