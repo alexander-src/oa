@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::env_audit::collect_env_audit;
 use crate::guard::hash_prefix;
-use crate::runner::{collect_host_info, validate_timeout_secs, HostInfo, ScopedCommandTimeout};
+use crate::runner::{
+    collect_host_info, normalize_prepare_cmd, validate_timeout_secs, HostInfo, ScopedCommandTimeout,
+};
 use crate::session::{
     compare_commands_with_candidate_snapshot, escape_csv_field, escape_md_table_cell,
     format_md_code_span, CompareParams, CompareResult, MetricTarget,
@@ -65,6 +67,8 @@ pub struct SuiteDefaults {
     pub pin_core: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepare: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
 }
@@ -81,6 +85,7 @@ impl Default for SuiteDefaults {
             fail_on_regression: true,
             pin_core: None,
             timeout_secs: None,
+            prepare: None,
             env: BTreeMap::new(),
         }
     }
@@ -95,6 +100,8 @@ pub struct SuiteBenchConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_snapshot: Option<String>,
     pub candidate: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepare: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runs: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -314,6 +321,8 @@ pub struct SuiteListEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepare: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
@@ -379,6 +388,7 @@ pub fn list_suite(
             max_rss_kib: b.max_rss_kib,
             pin_core: b.pin_core.or(defaults.pin_core),
             timeout_secs: b.timeout_secs.or(defaults.timeout_secs),
+            prepare: b.prepare.clone().or_else(|| defaults.prepare.clone()),
             cwd: b.cwd.clone(),
             tags: b.tags.clone(),
             env,
@@ -503,6 +513,7 @@ pub struct SuiteRunParams {
     pub fail_fast: bool,
     pub save_snapshots_dir: Option<String>,
     pub timeout_secs: Option<f64>,
+    pub prepare_cmd: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -905,6 +916,7 @@ struct PendingBench {
     baseline: Option<String>,
     baseline_snapshot: Option<String>,
     candidate: Option<String>,
+    prepare: Option<String>,
     runs: Option<usize>,
     warmup: Option<usize>,
     metric: Option<MetricTarget>,
@@ -930,6 +942,7 @@ impl PendingBench {
             baseline: None,
             baseline_snapshot: None,
             candidate: None,
+            prepare: None,
             runs: None,
             warmup: None,
             metric: None,
@@ -1126,6 +1139,9 @@ pub fn parse_suite_toml(raw: &str) -> Result<SuiteConfig, String> {
                         validate_timeout_secs(v).map_err(|e| format!("line {start_line}: {e}"))?;
                         defaults.timeout_secs = Some(v);
                     }
+                    "prepare" => {
+                        defaults.prepare = Some(expect_non_empty_str(val, "prepare", start_line)?);
+                    }
                     "env" => {
                         let tbl = expect_env_table(val, "env", start_line)?;
                         for (ek, ev) in tbl {
@@ -1161,6 +1177,9 @@ pub fn parse_suite_toml(raw: &str) -> Result<SuiteConfig, String> {
                     }
                     "candidate" => {
                         bench.candidate = Some(expect_non_empty_str(val, "candidate", start_line)?);
+                    }
+                    "prepare" => {
+                        bench.prepare = Some(expect_non_empty_str(val, "prepare", start_line)?);
                     }
                     "runs" => {
                         bench.runs = Some(validate_runs(
@@ -1275,6 +1294,7 @@ pub fn parse_suite_toml(raw: &str) -> Result<SuiteConfig, String> {
             baseline: pb.baseline,
             baseline_snapshot: pb.baseline_snapshot,
             candidate,
+            prepare: pb.prepare,
             runs: pb.runs,
             warmup: pb.warmup,
             metric: pb.metric,
@@ -1314,6 +1334,8 @@ threshold = 5.0         # Allowed slowdown percent before flagging regression
 alpha = 0.01            # Mann-Whitney U two-sided significance threshold
 check_output = true     # Require identical stdout SHA-256 between baseline and candidate
 fail_on_regression = true
+# Optional per-run prepare command executed before each warmup and timed sample:
+# prepare = "rm -rf .cache"
 
 [defaults.env]
 # Pin thread pools or deterministic seeds across benchmark runs:
@@ -1547,6 +1569,15 @@ pub fn run_suite(params: SuiteRunParams) -> Result<SuiteReport, String> {
             .or(defaults.timeout_secs)
             .or(params.timeout_secs);
         let _timeout_guard = ScopedCommandTimeout::from_secs(timeout_secs);
+        let prepare_cmd = match bench
+            .prepare
+            .as_deref()
+            .or(defaults.prepare.as_deref())
+            .or(params.prepare_cmd.as_deref())
+        {
+            Some(raw) => Some(normalize_prepare_cmd(raw)?),
+            None => None,
+        };
 
         if params.dry_run || stop_remaining {
             skipped_count += 1;
@@ -1613,6 +1644,7 @@ pub fn run_suite(params: SuiteRunParams) -> Result<SuiteReport, String> {
                 path: Some(work_dir_str),
                 baseline_snapshot: snap_path.to_string_lossy().into_owned(),
                 cmd: bench.candidate.clone(),
+                prepare_cmd,
                 label: Some(bench.name.clone()),
                 env_vars,
                 metric,
@@ -1632,6 +1664,7 @@ pub fn run_suite(params: SuiteRunParams) -> Result<SuiteReport, String> {
                     path: Some(work_dir_str),
                     cmd_a: base_cmd,
                     cmd_b: bench.candidate.clone(),
+                    prepare_cmd,
                     env_vars,
                     metric,
                     max_rss_regression: guardrail,
@@ -2564,6 +2597,9 @@ pub fn render_suite_list_text(rep: &SuiteListReport) -> String {
             if b.min_speedup.is_finite() { b.min_speedup } else { 1.0 },
             b.verify_equivalence
         );
+        if let Some(ref prep) = b.prepare {
+            let _ = writeln!(out, "     prepare  : {prep}");
+        }
         let _ = writeln!(out, "     baseline : {base_src}");
         let _ = writeln!(out, "     candidate: {}", b.candidate);
     }
@@ -3165,6 +3201,67 @@ cwd = "sub/dir"
             rep.results[0].failure_reasons
         );
         assert!(rep.results[1].passed);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suite_prepare_parses_inherits_overrides_and_runs_before_each_sample() {
+        let dir = std::env::temp_dir().join(format!("oa_suite_prepare_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let bad_toml = "[defaults]\nprepare = \"   \"\n[[bench]]\nname = \"a\"\nbaseline = \"echo a\"\ncandidate = \"echo a\"\n";
+        assert!(parse_suite_toml(bad_toml).is_err());
+
+        let py = if crate::runner::command_exists("python3") {
+            "python3"
+        } else {
+            "python"
+        };
+        let prep_script = dir.join("prep.py");
+        let work_script = dir.join("work.py");
+        fs::write(
+            &prep_script,
+            "import pathlib, sys\npathlib.Path(sys.argv[1]).write_text('ready', encoding='utf-8')\n",
+        )
+        .unwrap();
+        // Consumes the prepared state file on every run; fails if prepare did not reset it.
+        fs::write(
+            &work_script,
+            "import pathlib, sys\np = pathlib.Path(sys.argv[1])\nif not p.exists():\n    sys.stderr.write('missing state\\n')\n    sys.exit(4)\np.unlink()\nprint('ok')\n",
+        )
+        .unwrap();
+
+        let cfg_path = dir.join("oa.toml");
+        let prep_a = format!("{py} prep.py state_a.txt");
+        let prep_b = format!("{py} prep.py state_b.txt");
+        let work_a = format!("{py} work.py state_a.txt");
+        let work_b = format!("{py} work.py state_b.txt");
+        fs::write(
+            &cfg_path,
+            format!(
+                "[defaults]\nruns = 3\nwarmup = 1\nprepare = \"{prep_a}\"\n\n\
+                 [[bench]]\nname = \"inherits_default\"\nbaseline = \"{work_a}\"\ncandidate = \"{work_a}\"\n\n\
+                 [[bench]]\nname = \"overrides_prepare\"\nbaseline = \"{work_b}\"\ncandidate = \"{work_b}\"\nprepare = \"{prep_b}\"\n"
+            ),
+        )
+        .unwrap();
+
+        let listed = list_suite(&cfg_path.to_string_lossy(), &[], &[]).expect("list suite");
+        assert_eq!(listed.benches[0].prepare.as_deref(), Some(prep_a.as_str()));
+        assert_eq!(listed.benches[1].prepare.as_deref(), Some(prep_b.as_str()));
+        let listed_txt = render_suite_list_text(&listed);
+        assert!(listed_txt.contains("prepare  :"));
+
+        let rep = run_suite(SuiteRunParams {
+            config_path: cfg_path.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .expect("suite with per-run prepare succeeds");
+        assert!(rep.passed, "suite failed: {rep:?}");
+        assert_eq!(rep.error_count, 0);
+        assert_eq!(rep.executed_benches, 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1538,6 +1538,16 @@ fn mcp_matrix_bisect_trend_and_snapshots() {
             }),
             "timed out",
         ),
+        (
+            17,
+            "oa_compare",
+            json!({
+                "cmd_a": "echo a",
+                "cmd_b": "echo b",
+                "prepare_cmd": "   "
+            }),
+            "--prepare",
+        ),
     ] {
         let err_resp = send_recv(
             &mut stdin,
@@ -1562,6 +1572,60 @@ fn mcp_matrix_bisect_trend_and_snapshots() {
             "expected '{expected_substr}' in error for {tool_name}, got: {msg}"
         );
     }
+
+    // Live oa_compare with prepare_cmd resetting a consumed state file before every sample
+    let mcp_state = dir.join("mcp_prep_state.txt");
+    let mcp_prep = dir.join("mcp_prep.py");
+    let mcp_work = dir.join("mcp_work.py");
+    fs::write(
+        &mcp_prep,
+        "import pathlib, sys\npathlib.Path(sys.argv[1]).write_text('ok', encoding='utf-8')\n",
+    )
+    .unwrap();
+    fs::write(
+        &mcp_work,
+        "import pathlib, sys\np = pathlib.Path(sys.argv[1])\nassert p.exists()\nprint(p.read_text(encoding='utf-8'))\np.unlink()\n",
+    )
+    .unwrap();
+    let st_arg = mcp_state.display().to_string().replace('\\', "/");
+    let prep_call = format!(
+        "{py} \"{}\" \"{}\"",
+        mcp_prep.display().to_string().replace('\\', "/"),
+        st_arg
+    );
+    let work_call = format!(
+        "{py} \"{}\" \"{}\"",
+        mcp_work.display().to_string().replace('\\', "/"),
+        st_arg
+    );
+    let prep_ok_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 18,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_compare",
+                "arguments": {
+                    "cmd_a": work_call,
+                    "cmd_b": work_call,
+                    "prepare_cmd": prep_call,
+                    "warmup": 0,
+                    "pairs": 3,
+                    "check_output": true
+                }
+            }
+        }),
+    );
+    assert_eq!(prep_ok_resp["result"]["isError"], false);
+    let prep_ok_json: Value = serde_json::from_str(
+        prep_ok_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(prep_ok_json["outputs_identical"], true);
 
     drop(stdin);
     assert!(child.wait().unwrap().success());

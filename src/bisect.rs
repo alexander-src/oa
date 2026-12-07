@@ -28,6 +28,7 @@ pub struct BisectParams {
     pub bad_ref: String,
     pub bench_cmd: String,
     pub build_cmd: Option<String>,
+    pub prepare_cmd: Option<String>,
     pub copy_files: Vec<String>,
     pub env_vars: Vec<(String, String)>,
     pub runs: usize,
@@ -242,11 +243,17 @@ pub fn bisect_regression(params: BisectParams) -> Result<BisectResult, String> {
         }
     }
 
+    let prepare_cmd = match params.prepare_cmd {
+        Some(ref raw) => Some(runner::normalize_prepare_cmd(raw)?),
+        None => None,
+    };
+
     let require_rss = max_rss_regression_pct.is_some();
     let measure_rss = require_rss
         || (cfg!(target_os = "linux") && runner::has_gnu_time())
         || (cfg!(target_os = "macos") && Path::new("/usr/bin/time").is_file());
 
+    runner::run_prepare_cmd(prepare_cmd.as_deref(), &wt_good, &params.env_vars)?;
     let good_probe = runner::run_command_with_env(
         &params.bench_cmd,
         &wt_good,
@@ -294,6 +301,7 @@ pub fn bisect_regression(params: BisectParams) -> Result<BisectResult, String> {
                 }
             }
 
+            runner::run_prepare_cmd(prepare_cmd.as_deref(), &wt_cand, &params.env_vars)?;
             let cand_probe = runner::run_command_with_env(
                 &params.bench_cmd,
                 &wt_cand,
@@ -315,6 +323,7 @@ pub fn bisect_regression(params: BisectParams) -> Result<BisectResult, String> {
             // Interleaved warmups (good vs candidate) to balance cache/thermal state.
             for w in 0..warmup {
                 let (g_out, c_out) = if w % 2 == 0 {
+                    runner::run_prepare_cmd(prepare_cmd.as_deref(), &wt_good, &params.env_vars)?;
                     let g = runner::run_command_with_env(
                         &params.bench_cmd,
                         &wt_good,
@@ -322,6 +331,7 @@ pub fn bisect_regression(params: BisectParams) -> Result<BisectResult, String> {
                         false,
                         &params.env_vars,
                     )?;
+                    runner::run_prepare_cmd(prepare_cmd.as_deref(), &wt_cand, &params.env_vars)?;
                     let c = runner::run_command_with_env(
                         &params.bench_cmd,
                         &wt_cand,
@@ -331,6 +341,7 @@ pub fn bisect_regression(params: BisectParams) -> Result<BisectResult, String> {
                     )?;
                     (g, c)
                 } else {
+                    runner::run_prepare_cmd(prepare_cmd.as_deref(), &wt_cand, &params.env_vars)?;
                     let c = runner::run_command_with_env(
                         &params.bench_cmd,
                         &wt_cand,
@@ -338,6 +349,7 @@ pub fn bisect_regression(params: BisectParams) -> Result<BisectResult, String> {
                         false,
                         &params.env_vars,
                     )?;
+                    runner::run_prepare_cmd(prepare_cmd.as_deref(), &wt_good, &params.env_vars)?;
                     let g = runner::run_command_with_env(
                         &params.bench_cmd,
                         &wt_good,
@@ -377,6 +389,7 @@ pub fn bisect_regression(params: BisectParams) -> Result<BisectResult, String> {
 
             for r in 0..runs {
                 let (g_out, c_out) = if r % 2 == 0 {
+                    runner::run_prepare_cmd(prepare_cmd.as_deref(), &wt_good, &params.env_vars)?;
                     let g = runner::run_command_with_env(
                         &params.bench_cmd,
                         &wt_good,
@@ -384,6 +397,7 @@ pub fn bisect_regression(params: BisectParams) -> Result<BisectResult, String> {
                         measure_rss,
                         &params.env_vars,
                     )?;
+                    runner::run_prepare_cmd(prepare_cmd.as_deref(), &wt_cand, &params.env_vars)?;
                     let c = runner::run_command_with_env(
                         &params.bench_cmd,
                         &wt_cand,
@@ -393,6 +407,7 @@ pub fn bisect_regression(params: BisectParams) -> Result<BisectResult, String> {
                     )?;
                     (g, c)
                 } else {
+                    runner::run_prepare_cmd(prepare_cmd.as_deref(), &wt_cand, &params.env_vars)?;
                     let c = runner::run_command_with_env(
                         &params.bench_cmd,
                         &wt_cand,
@@ -400,6 +415,7 @@ pub fn bisect_regression(params: BisectParams) -> Result<BisectResult, String> {
                         measure_rss,
                         &params.env_vars,
                     )?;
+                    runner::run_prepare_cmd(prepare_cmd.as_deref(), &wt_good, &params.env_vars)?;
                     let g = runner::run_command_with_env(
                         &params.bench_cmd,
                         &wt_good,

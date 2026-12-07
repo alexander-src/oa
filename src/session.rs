@@ -106,6 +106,8 @@ pub struct InitParams {
     pub bench_cmd: String,
     pub test_cmd: Option<String>,
     pub build_cmd: Option<String>,
+    #[serde(default)]
+    pub prepare_cmd: Option<String>,
     pub profile_cmd: Option<String>,
     #[serde(default)]
     pub metric: MetricTarget,
@@ -158,6 +160,8 @@ pub struct SessionConfig {
     pub bench_cmd: String,
     pub test_cmd: Option<String>,
     pub build_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepare_cmd: Option<String>,
     pub profile_cmd: String,
     #[serde(default)]
     pub metric: MetricTarget,
@@ -680,9 +684,14 @@ pub fn init_session(params: InitParams) -> Result<InitReport, String> {
         .iter()
         .map(|p| guard::normalize_rel_path(p))
         .collect();
+    let prepare_cmd = match params.prepare_cmd {
+        Some(ref raw) => Some(runner::normalize_prepare_cmd(raw)?),
+        None => None,
+    };
 
     // Warmups + baseline output snapshot + baseline timing distribution.
     for i in 0..params.warmup {
+        runner::run_prepare_cmd(prepare_cmd.as_deref(), &root, &[])?;
         let out = runner::run_command(&params.bench_cmd, &root, params.pin_core, false)?;
         if out.exit_code != 0 {
             return Err(format!(
@@ -695,6 +704,7 @@ pub fn init_session(params: InitParams) -> Result<InitReport, String> {
     }
 
     guard::clear_output_files(&root, &output_files)?;
+    runner::run_prepare_cmd(prepare_cmd.as_deref(), &root, &[])?;
     let snap_outcome = runner::run_command(&params.bench_cmd, &root, params.pin_core, true)?;
     if snap_outcome.exit_code != 0 {
         return Err(format!(
@@ -720,6 +730,7 @@ pub fn init_session(params: InitParams) -> Result<InitReport, String> {
     let sample_count = params.pairs.clamp(3, 10);
     let mut times = Vec::with_capacity(sample_count);
     for i in 0..sample_count {
+        runner::run_prepare_cmd(prepare_cmd.as_deref(), &root, &[])?;
         let out = runner::run_command(&params.bench_cmd, &root, params.pin_core, false)?;
         if out.exit_code != 0 {
             return Err(format!(
@@ -743,6 +754,7 @@ pub fn init_session(params: InitParams) -> Result<InitReport, String> {
         .profile_cmd
         .clone()
         .unwrap_or_else(|| params.bench_cmd.clone());
+    runner::run_prepare_cmd(prepare_cmd.as_deref(), &root, &[])?;
     let profile = profiler::run_profile(&profile_cmd, &root, "auto", 10)?;
 
     let baseline = BaselineRecord {
@@ -760,6 +772,7 @@ pub fn init_session(params: InitParams) -> Result<InitReport, String> {
         bench_cmd: params.bench_cmd,
         test_cmd: params.test_cmd,
         build_cmd: params.build_cmd,
+        prepare_cmd,
         profile_cmd,
         metric: params.metric,
         max_rss_regression,
@@ -837,6 +850,7 @@ pub fn profile_session(params: ProfileParams) -> Result<ProfileResponse, String>
         }
     }
 
+    runner::run_prepare_cmd(config.prepare_cmd.as_deref(), &root, &[])?;
     let report = profiler::run_profile_with_options(
         &config.profile_cmd,
         &root,
@@ -1022,6 +1036,7 @@ pub fn evaluate_session(params: EvaluateParams) -> Result<EvalRecord, String> {
 
     // 4. Behavioral equivalence gate + candidate peak RSS measurement.
     guard::clear_output_files(&root, &config.output_files)?;
+    runner::run_prepare_cmd(config.prepare_cmd.as_deref(), &root, &[])?;
     let cand_check = runner::run_command(&config.bench_cmd, &root, config.pin_core, true)?;
     let mut candidate_peak_rss_kb = cand_check.peak_rss_kb;
     let eq = guard::verify_equivalence(
@@ -1057,6 +1072,7 @@ pub fn evaluate_session(params: EvaluateParams) -> Result<EvalRecord, String> {
     }
 
     // 5. Reference rusage capture + balanced interleaved warmups & measured A/B pairs.
+    runner::run_prepare_cmd(config.prepare_cmd.as_deref(), &ref_wt, &[])?;
     let ref_check = runner::run_command(&config.bench_cmd, &ref_wt, config.pin_core, true)?;
     if ref_check.exit_code != 0 {
         return Err(format!(
@@ -1085,11 +1101,15 @@ pub fn evaluate_session(params: EvaluateParams) -> Result<EvalRecord, String> {
 
     for i in 0..warmup {
         let (r, c) = if i % 2 == 0 {
+            runner::run_prepare_cmd(config.prepare_cmd.as_deref(), &ref_wt, &[])?;
             let r = runner::run_command(&config.bench_cmd, &ref_wt, config.pin_core, false)?;
+            runner::run_prepare_cmd(config.prepare_cmd.as_deref(), &root, &[])?;
             let c = runner::run_command(&config.bench_cmd, &root, config.pin_core, false)?;
             (r, c)
         } else {
+            runner::run_prepare_cmd(config.prepare_cmd.as_deref(), &root, &[])?;
             let c = runner::run_command(&config.bench_cmd, &root, config.pin_core, false)?;
+            runner::run_prepare_cmd(config.prepare_cmd.as_deref(), &ref_wt, &[])?;
             let r = runner::run_command(&config.bench_cmd, &ref_wt, config.pin_core, false)?;
             (r, c)
         };
@@ -1118,18 +1138,22 @@ pub fn evaluate_session(params: EvaluateParams) -> Result<EvalRecord, String> {
 
     for i in 0..pairs {
         let (r, c) = if i % 2 == 0 {
+            runner::run_prepare_cmd(config.prepare_cmd.as_deref(), &ref_wt, &[])?;
             let r = runner::run_command(
                 &config.bench_cmd,
                 &ref_wt,
                 config.pin_core,
                 measure_pair_rss,
             )?;
+            runner::run_prepare_cmd(config.prepare_cmd.as_deref(), &root, &[])?;
             let c =
                 runner::run_command(&config.bench_cmd, &root, config.pin_core, measure_pair_rss)?;
             (r, c)
         } else {
+            runner::run_prepare_cmd(config.prepare_cmd.as_deref(), &root, &[])?;
             let c =
                 runner::run_command(&config.bench_cmd, &root, config.pin_core, measure_pair_rss)?;
+            runner::run_prepare_cmd(config.prepare_cmd.as_deref(), &ref_wt, &[])?;
             let r = runner::run_command(
                 &config.bench_cmd,
                 &ref_wt,
@@ -2625,6 +2649,7 @@ pub struct CompareParams {
     pub path: Option<String>,
     pub cmd_a: String,
     pub cmd_b: String,
+    pub prepare_cmd: Option<String>,
     pub env_vars: Vec<(String, String)>,
     pub metric: MetricTarget,
     pub max_rss_regression: Option<f64>,
@@ -2645,6 +2670,7 @@ pub struct CompareGitParams {
     pub git_b: Option<String>,
     pub bench_cmd: String,
     pub build_cmd: Option<String>,
+    pub prepare_cmd: Option<String>,
     pub copy_files: Vec<String>,
     pub env_vars: Vec<(String, String)>,
     pub metric: MetricTarget,
@@ -2777,6 +2803,7 @@ fn run_interleaved_compare(
     exec_b: &str,
     label_b: String,
     bench_cmd: Option<String>,
+    prepare_cmd: Option<&str>,
     env_vars: &[(String, String)],
     metric: MetricTarget,
     max_rss_regression: Option<f64>,
@@ -2802,6 +2829,10 @@ fn run_interleaved_compare(
         validate_regression_guardrail("max_rss_regression", max_rss_regression)?;
     let max_wall_regression =
         validate_regression_guardrail("max_wall_regression", max_wall_regression)?;
+    let prepare_cmd = match prepare_cmd {
+        Some(raw) => Some(runner::normalize_prepare_cmd(raw)?),
+        None => None,
+    };
     let pairs = pairs.max(3);
     let require_rss = metric == MetricTarget::Rss
         || metric == MetricTarget::Pareto
@@ -2811,6 +2842,7 @@ fn run_interleaved_compare(
         || (cfg!(target_os = "macos") && Path::new("/usr/bin/time").is_file());
 
     // Initial check + SHA-256 + Peak RSS measurement for both commands.
+    runner::run_prepare_cmd(prepare_cmd.as_deref(), dir_a, env_vars)?;
     let probe_a = runner::run_command_with_env(exec_a, dir_a, pin_core, true, env_vars)?;
     if probe_a.exit_code != 0 {
         return Err(format!(
@@ -2822,6 +2854,7 @@ fn run_interleaved_compare(
                 .collect::<String>()
         ));
     }
+    runner::run_prepare_cmd(prepare_cmd.as_deref(), dir_b, env_vars)?;
     let probe_b = runner::run_command_with_env(exec_b, dir_b, pin_core, true, env_vars)?;
     if probe_b.exit_code != 0 {
         return Err(format!(
@@ -2847,11 +2880,15 @@ fn run_interleaved_compare(
 
     for i in 0..warmup {
         let (out_a, out_b) = if i % 2 == 0 {
+            runner::run_prepare_cmd(prepare_cmd.as_deref(), dir_a, env_vars)?;
             let a = runner::run_command_with_env(exec_a, dir_a, pin_core, false, env_vars)?;
+            runner::run_prepare_cmd(prepare_cmd.as_deref(), dir_b, env_vars)?;
             let b = runner::run_command_with_env(exec_b, dir_b, pin_core, false, env_vars)?;
             (a, b)
         } else {
+            runner::run_prepare_cmd(prepare_cmd.as_deref(), dir_b, env_vars)?;
             let b = runner::run_command_with_env(exec_b, dir_b, pin_core, false, env_vars)?;
+            runner::run_prepare_cmd(prepare_cmd.as_deref(), dir_a, env_vars)?;
             let a = runner::run_command_with_env(exec_a, dir_a, pin_core, false, env_vars)?;
             (a, b)
         };
@@ -2888,14 +2925,18 @@ fn run_interleaved_compare(
     for i in 0..pairs {
         let ab_first = i % 2 == 0;
         let (out_a, out_b) = if ab_first {
+            runner::run_prepare_cmd(prepare_cmd.as_deref(), dir_a, env_vars)?;
             let a =
                 runner::run_command_with_env(exec_a, dir_a, pin_core, measure_pair_rss, env_vars)?;
+            runner::run_prepare_cmd(prepare_cmd.as_deref(), dir_b, env_vars)?;
             let b =
                 runner::run_command_with_env(exec_b, dir_b, pin_core, measure_pair_rss, env_vars)?;
             (a, b)
         } else {
+            runner::run_prepare_cmd(prepare_cmd.as_deref(), dir_b, env_vars)?;
             let b =
                 runner::run_command_with_env(exec_b, dir_b, pin_core, measure_pair_rss, env_vars)?;
+            runner::run_prepare_cmd(prepare_cmd.as_deref(), dir_a, env_vars)?;
             let a =
                 runner::run_command_with_env(exec_a, dir_a, pin_core, measure_pair_rss, env_vars)?;
             (a, b)
@@ -2970,10 +3011,11 @@ fn run_interleaved_compare(
     let peak_rss_b_kb = median_u64(&rss_b_samples);
 
     let heap_diff = if heap_track {
-        match (
-            heaptrack::run_native_heaptrack_with_env(exec_a, dir_a, 24, env_vars),
-            heaptrack::run_native_heaptrack_with_env(exec_b, dir_b, 24, env_vars),
-        ) {
+        let ht_a = runner::run_prepare_cmd(prepare_cmd.as_deref(), dir_a, env_vars)
+            .and_then(|()| heaptrack::run_native_heaptrack_with_env(exec_a, dir_a, 24, env_vars));
+        let ht_b = runner::run_prepare_cmd(prepare_cmd.as_deref(), dir_b, env_vars)
+            .and_then(|()| heaptrack::run_native_heaptrack_with_env(exec_b, dir_b, 24, env_vars));
+        match (ht_a, ht_b) {
             (Ok(ht_a), Ok(ht_b)) => Some(heaptrack::diff_heap_summaries(&ht_a, &ht_b, 10)),
             (Err(e), _) => {
                 warnings.push(format!("--heap-track skipped for A: {e}"));
@@ -3065,6 +3107,7 @@ pub fn compare_commands_with_snapshot(
         &params.cmd_b,
         params.cmd_b.clone(),
         None,
+        params.prepare_cmd.as_deref(),
         &params.env_vars,
         params.metric,
         params.max_rss_regression,
@@ -3098,6 +3141,7 @@ pub(crate) fn compare_commands_with_candidate_snapshot(
         &params.cmd_b,
         params.cmd_b.clone(),
         None,
+        params.prepare_cmd.as_deref(),
         &params.env_vars,
         params.metric,
         params.max_rss_regression,
@@ -3187,6 +3231,7 @@ pub fn compare_git_revs_with_snapshot(
         &params.bench_cmd,
         label_b,
         Some(params.bench_cmd.clone()),
+        params.prepare_cmd.as_deref(),
         &params.env_vars,
         params.metric,
         params.max_rss_regression,
@@ -3331,6 +3376,7 @@ pub fn render_compare_csv(res: &CompareResult) -> String {
 pub struct CompareMatrixParams {
     pub path: Option<String>,
     pub commands: Vec<String>,
+    pub prepare_cmd: Option<String>,
     pub env_vars: Vec<(String, String)>,
     pub metric: MetricTarget,
     pub max_rss_regression: Option<f64>,
@@ -3350,6 +3396,7 @@ pub struct CompareGitMatrixParams {
     pub git_refs: Vec<String>,
     pub bench_cmd: String,
     pub build_cmd: Option<String>,
+    pub prepare_cmd: Option<String>,
     pub copy_files: Vec<String>,
     pub env_vars: Vec<(String, String)>,
     pub metric: MetricTarget,
@@ -3494,6 +3541,7 @@ struct MatrixExecEntry {
 fn run_interleaved_matrix(
     entries: &[MatrixExecEntry],
     bench_cmd: Option<String>,
+    prepare_cmd: Option<&str>,
     env_vars: &[(String, String)],
     metric: MetricTarget,
     max_rss_regression: Option<f64>,
@@ -3514,6 +3562,10 @@ fn run_interleaved_matrix(
         validate_regression_guardrail("max_rss_regression", max_rss_regression)?;
     let max_wall_regression =
         validate_regression_guardrail("max_wall_regression", max_wall_regression)?;
+    let prepare_cmd = match prepare_cmd {
+        Some(raw) => Some(runner::normalize_prepare_cmd(raw)?),
+        None => None,
+    };
     let rounds = pairs.max(3);
     let count = entries.len();
     let require_rss = metric == MetricTarget::Rss
@@ -3528,6 +3580,7 @@ fn run_interleaved_matrix(
 
     // Initial probe for exit status, stdout SHA-256, and peak RSS capability.
     for (idx, entry) in entries.iter().enumerate() {
+        runner::run_prepare_cmd(prepare_cmd.as_deref(), &entry.dir, env_vars)?;
         let probe =
             runner::run_command_with_env(&entry.exec, &entry.dir, pin_core, true, env_vars)?;
         if probe.exit_code != 0 {
@@ -3576,6 +3629,7 @@ fn run_interleaved_matrix(
     for w in 0..warmup {
         for idx in matrix_round_order(count, w) {
             let entry = &entries[idx];
+            runner::run_prepare_cmd(prepare_cmd.as_deref(), &entry.dir, env_vars)?;
             let out =
                 runner::run_command_with_env(&entry.exec, &entry.dir, pin_core, false, env_vars)?;
             if out.exit_code != 0 {
@@ -3600,6 +3654,7 @@ fn run_interleaved_matrix(
         let mut round_values = vec![0.0; count];
         for &idx in &order {
             let entry = &entries[idx];
+            runner::run_prepare_cmd(prepare_cmd.as_deref(), &entry.dir, env_vars)?;
             let out = runner::run_command_with_env(
                 &entry.exec,
                 &entry.dir,
@@ -3803,6 +3858,7 @@ pub fn compare_matrix(params: CompareMatrixParams) -> Result<CompareMatrixResult
     run_interleaved_matrix(
         &entries,
         None,
+        params.prepare_cmd.as_deref(),
         &params.env_vars,
         params.metric,
         params.max_rss_regression,
@@ -3866,6 +3922,7 @@ pub fn compare_git_matrix(params: CompareGitMatrixParams) -> Result<CompareMatri
     let result = run_interleaved_matrix(
         &entries,
         Some(params.bench_cmd),
+        params.prepare_cmd.as_deref(),
         &params.env_vars,
         params.metric,
         params.max_rss_regression,
@@ -4485,6 +4542,7 @@ mod tests {
             bench_cmd: "echo `hi` | wc\n-c".to_string(),
             test_cmd: Some("pytest `args`".to_string()),
             build_cmd: None,
+            prepare_cmd: None,
             profile_cmd: "echo hi".to_string(),
             metric: MetricTarget::Wall,
             max_rss_regression: None,
@@ -4648,6 +4706,7 @@ mod tests {
             bench_cmd: format!("{py} bench.py"),
             test_cmd: None,
             build_cmd: None,
+            prepare_cmd: None,
             profile_cmd: None,
             metric: MetricTarget::Wall,
             max_rss_regression: None,
@@ -4672,6 +4731,7 @@ mod tests {
             bench_cmd: format!("{py} bench.py"),
             test_cmd: None,
             build_cmd: None,
+            prepare_cmd: None,
             profile_cmd: None,
             metric: MetricTarget::Wall,
             max_rss_regression: None,
@@ -4704,6 +4764,7 @@ mod tests {
             bench_cmd: format!("{py} bench.py"),
             test_cmd: None,
             build_cmd: None,
+            prepare_cmd: None,
             profile_cmd: None,
             metric: MetricTarget::Wall,
             max_rss_regression: None,
@@ -5075,6 +5136,7 @@ mod tests {
             bench_cmd: "echo ok".to_string(),
             test_cmd: None,
             build_cmd: None,
+            prepare_cmd: None,
             profile_cmd: "echo ok".to_string(),
             metric: MetricTarget::Wall,
             max_rss_regression: None,
@@ -5230,6 +5292,7 @@ mod tests {
             bench_cmd: "echo ok".to_string(),
             test_cmd: None,
             build_cmd: None,
+            prepare_cmd: None,
             profile_cmd: "echo ok".to_string(),
             metric: MetricTarget::Wall,
             max_rss_regression: None,

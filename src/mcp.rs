@@ -18,7 +18,7 @@ use crate::profile_diff::{
     render_profile_diff_csv, render_profile_diff_markdown, render_profile_diff_text,
     run_profile_diff, ProfileDiffFormat, ProfileDiffParams,
 };
-use crate::runner::{validate_timeout_secs, ScopedCommandTimeout};
+use crate::runner::{normalize_prepare_cmd, validate_timeout_secs, ScopedCommandTimeout};
 use crate::session::{
     checkpoint_session, clean_session, compare_commands_with_snapshot, compare_git_matrix,
     compare_git_revs_with_snapshot, compare_matrix, evaluate_session, export_diff, get_ledger,
@@ -202,6 +202,7 @@ fn tool_schemas() -> Value {
                     "bench_cmd": { "type": "string", "description": "Deterministic command whose wall time will be optimized." },
                     "test_cmd": { "type": "string", "description": "Optional test suite command required to pass before accepting changes." },
                     "build_cmd": { "type": "string", "description": "Optional build command executed before benchmarking or profiling." },
+                    "prepare_cmd": { "type": "string", "description": "Optional shell command executed before each warmup and timed run (not timed)." },
                     "profile_cmd": { "type": "string", "description": "Optional profiler command (defaults to bench_cmd)." },
                     "metric": { "type": "string", "enum": ["wall", "rss", "pareto"], "description": "Primary optimization target: wall (median latency ms, default), rss (peak memory KiB), or pareto (joint wall+RSS without regressions)." },
                     "max_rss_regression": { "type": "number", "description": "Optional guardrail ratio rejecting candidate if peak RSS exceeds ratio x reference (e.g. 1.05 allows +5%). Defaults to 1.05 under pareto." },
@@ -316,6 +317,7 @@ fn tool_schemas() -> Value {
                     "git_b": { "type": "string", "description": "Optional candidate git revision (defaults to current working tree)." },
                     "bench_cmd": { "type": "string", "description": "Benchmark command executed in both revisions (when git_a is set) or snapshot mode." },
                     "build_cmd": { "type": "string", "description": "Optional build command executed once per worktree when git_a is set." },
+                    "prepare_cmd": { "type": "string", "description": "Optional shell command executed before each warmup and timed run (not timed)." },
                     "copy_files": { "type": "array", "items": { "type": "string" }, "description": "Optional untracked relative files to copy into detached worktrees." },
                     "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional environment variables (KEY -> VALUE) applied to build and benchmark runs." },
                     "baseline_snapshot": { "type": "string", "description": "Optional path to a saved baseline JSON snapshot file to compare a candidate command against." },
@@ -346,6 +348,7 @@ fn tool_schemas() -> Value {
                     "git_refs": { "type": "array", "items": { "type": "string" }, "description": "Array of 2+ git revisions to benchmark in detached shadow worktrees (requires bench)." },
                     "bench": { "type": "string", "description": "Benchmark command executed in each revision when git_refs is set." },
                     "build_cmd": { "type": "string", "description": "Optional build command executed once per worktree when git_refs is set." },
+                    "prepare_cmd": { "type": "string", "description": "Optional shell command executed before each warmup and timed run (not timed)." },
                     "copy_files": { "type": "array", "items": { "type": "string" }, "description": "Optional untracked relative files to copy into detached worktrees." },
                     "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional environment variables (KEY -> VALUE)." },
                     "metric": { "type": "string", "enum": ["wall", "rss", "pareto"] },
@@ -374,6 +377,7 @@ fn tool_schemas() -> Value {
                     "bad": { "type": "string", "description": "Known-bad descendant git revision." },
                     "bench": { "type": "string", "description": "Benchmark command executed per candidate commit." },
                     "build_cmd": { "type": "string", "description": "Optional build command executed once per checked-out commit." },
+                    "prepare_cmd": { "type": "string", "description": "Optional shell command executed before each warmup and timed run (not timed)." },
                     "copy_files": { "type": "array", "items": { "type": "string" }, "description": "Optional untracked relative files to copy into detached worktrees." },
                     "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional environment variables (KEY -> VALUE)." },
                     "metric": { "type": "string", "enum": ["wall", "rss", "pareto"], "description": "Optional metric mode (wall default; rss/pareto also enables peak RSS regression checks at threshold percent)." },
@@ -460,6 +464,7 @@ fn tool_schemas() -> Value {
                     "list_only": { "type": "boolean", "description": "Validate oa.toml and list configured benchmark manifest entries without executing commands (supports json, text, md, and csv)." },
                     "fail_fast": { "type": "boolean", "description": "Stop executing remaining benchmarks after the first failure." },
                     "timeout_secs": { "type": "number", "description": "Optional fallback per-run command timeout in seconds (oa.toml timeout_secs takes precedence)." },
+                    "prepare_cmd": { "type": "string", "description": "Optional fallback per-run prepare command executed before each warmup and timed run (oa.toml prepare takes precedence)." },
                     "summary": { "type": "boolean", "description": "Emit compact summary (counts, geometric mean speedup across passing benchmarks, worst regression, and max RSS delta)." },
                     "save_snapshots": { "type": "string", "description": "Optional directory path to save candidate snapshots (<dir>/<name>.json) for oa trend." },
                     "format": { "type": "string", "enum": ["json", "text", "md", "csv", "html", "sarif", "junit"], "description": "Output format (default json)." },
@@ -570,6 +575,17 @@ fn env_map_arg(args: &Value) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
+fn optional_prepare_arg(args: &Value) -> Result<Option<String>, String> {
+    let raw = match args.get("prepare_cmd").or_else(|| args.get("prepare")) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => {
+            return Err("invalid 'prepare_cmd': expected non-empty string".to_string());
+        }
+    };
+    normalize_prepare_cmd(raw).map(Some)
+}
+
 fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
     let timeout_secs = match args.get("timeout_secs") {
         None | Some(Value::Null) => None,
@@ -599,11 +615,13 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 None => MetricTarget::Wall,
             };
 
+            let prepare_cmd = optional_prepare_arg(args)?;
             let params = InitParams {
                 path: str_arg(args, "path"),
                 bench_cmd,
                 test_cmd: str_arg(args, "test_cmd"),
                 build_cmd: str_arg(args, "build_cmd"),
+                prepare_cmd,
                 profile_cmd: str_arg(args, "profile_cmd"),
                 metric,
                 max_rss_regression: args.get("max_rss_regression").and_then(|v| v.as_f64()),
@@ -785,6 +803,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let env_vars = env_map_arg(args);
+            let prepare_cmd = optional_prepare_arg(args)?;
 
             let max_rss_regression = args.get("max_rss_regression").and_then(|v| v.as_f64());
             let max_wall_regression = args.get("max_wall_regression").and_then(|v| v.as_f64());
@@ -807,6 +826,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                         let snap = capture_snapshot(CaptureSnapshotParams {
                             path: str_arg(args, "path"),
                             cmd: single_cmd,
+                            prepare_cmd,
                             label,
                             env_vars,
                             pairs,
@@ -840,6 +860,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                     path: str_arg(args, "path"),
                     baseline_snapshot: base_snap,
                     cmd: cand_cmd,
+                    prepare_cmd,
                     label: label.clone(),
                     env_vars,
                     metric,
@@ -862,6 +883,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                     git_b: str_arg(args, "git_b"),
                     bench_cmd,
                     build_cmd: str_arg(args, "build_cmd"),
+                    prepare_cmd,
                     copy_files: str_vec_arg(args, "copy_files"),
                     env_vars,
                     metric,
@@ -884,6 +906,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                     path: str_arg(args, "path"),
                     cmd_a,
                     cmd_b,
+                    prepare_cmd,
                     env_vars,
                     metric,
                     max_rss_regression,
@@ -937,6 +960,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let env_vars = env_map_arg(args);
+            let prepare_cmd = optional_prepare_arg(args)?;
             let max_rss_regression = args.get("max_rss_regression").and_then(|v| v.as_f64());
             let max_wall_regression = args.get("max_wall_regression").and_then(|v| v.as_f64());
 
@@ -982,6 +1006,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                     git_refs,
                     bench_cmd,
                     build_cmd: str_arg(args, "build_cmd"),
+                    prepare_cmd,
                     copy_files: str_vec_arg(args, "copy_files"),
                     env_vars,
                     metric,
@@ -1004,6 +1029,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 compare_matrix(CompareMatrixParams {
                     path: str_arg(args, "path"),
                     commands: candidates,
+                    prepare_cmd,
                     env_vars,
                     metric,
                     max_rss_regression,
@@ -1071,6 +1097,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let env_vars = env_map_arg(args);
+            let prepare_cmd = optional_prepare_arg(args)?;
 
             let res = bisect_regression(BisectParams {
                 path: str_arg(args, "path"),
@@ -1078,6 +1105,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 bad_ref,
                 bench_cmd,
                 build_cmd: str_arg(args, "build_cmd"),
+                prepare_cmd,
                 copy_files: str_vec_arg(args, "copy_files"),
                 env_vars,
                 runs,
@@ -1347,6 +1375,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 };
             }
 
+            let prepare_cmd = optional_prepare_arg(args)?;
             let rep = run_suite(SuiteRunParams {
                 config_path,
                 filters,
@@ -1355,6 +1384,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 fail_fast,
                 save_snapshots_dir,
                 timeout_secs,
+                prepare_cmd,
             })?;
             match (format, summary) {
                 (SuiteFormat::Json, true) => {

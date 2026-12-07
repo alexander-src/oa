@@ -49,6 +49,61 @@ pub fn parse_timeout_secs(raw: &str) -> Result<f64, String> {
     validate_timeout_secs(secs).map_err(|e| format!("invalid --timeout '{raw}': {e}"))
 }
 
+/// Validates and trims a per-run `--prepare` command string.
+pub fn normalize_prepare_cmd(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--prepare requires a non-empty shell command".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Executes an optional per-run prepare hook before a benchmark invocation.
+///
+/// The hook inherits the target working directory, `--env` variables, and any active
+/// `ScopedCommandTimeout`, and is excluded from the timed wall-clock and peak-RSS sample.
+pub fn run_prepare_cmd(
+    prepare_cmd: Option<&str>,
+    cwd: &Path,
+    env_vars: &[(String, String)],
+) -> Result<(), String> {
+    let Some(raw) = prepare_cmd else {
+        return Ok(());
+    };
+    let cmd = raw.trim();
+    if cmd.is_empty() {
+        return Ok(());
+    }
+    let out = run_command_with_env(cmd, cwd, None, false, env_vars)?;
+    if out.exit_code != 0 {
+        let detail = if !out.stderr.is_empty() {
+            String::from_utf8_lossy(&out.stderr)
+                .trim()
+                .chars()
+                .take(300)
+                .collect::<String>()
+        } else {
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .chars()
+                .take(300)
+                .collect::<String>()
+        };
+        return if detail.is_empty() {
+            Err(format!(
+                "prepare command failed (exit {}): {cmd}",
+                out.exit_code
+            ))
+        } else {
+            Err(format!(
+                "prepare command failed (exit {}): {detail}",
+                out.exit_code
+            ))
+        };
+    }
+    Ok(())
+}
+
 /// Validates a numeric timeout in seconds (`> 0.0`, finite, `<= MAX_TIMEOUT_SECS`).
 pub fn validate_timeout_secs(secs: f64) -> Result<f64, String> {
     if !secs.is_finite() || secs <= 0.0 {
@@ -1170,5 +1225,41 @@ warning: slow path triggered
             assert_eq!(default_command_timeout(), Some(Duration::from_millis(2500)));
         }
         assert_eq!(default_command_timeout(), None);
+    }
+
+    #[test]
+    fn normalize_and_run_prepare_cmd_handles_success_env_and_failures() {
+        assert_eq!(
+            normalize_prepare_cmd("  echo prep  ").unwrap(),
+            "echo prep".to_string()
+        );
+        assert!(normalize_prepare_cmd("").is_err());
+        assert!(normalize_prepare_cmd("   \t\n ").is_err());
+
+        let cwd = std::env::temp_dir();
+        assert!(run_prepare_cmd(None, &cwd, &[]).is_ok());
+        assert!(run_prepare_cmd(Some("   "), &cwd, &[]).is_ok());
+
+        let env_check = if cfg!(windows) {
+            "if \"%OA_PREP_VAL%\"==\"ready\" (exit 0) else (exit 3)"
+        } else {
+            "test \"$OA_PREP_VAL\" = ready"
+        };
+        assert!(run_prepare_cmd(
+            Some(env_check),
+            &cwd,
+            &[("OA_PREP_VAL".to_string(), "ready".to_string())]
+        )
+        .is_ok());
+
+        let fail_cmd = if cfg!(windows) {
+            "echo prep-boom 1>&2 && exit 7"
+        } else {
+            "echo prep-boom >&2; exit 7"
+        };
+        let err = run_prepare_cmd(Some(fail_cmd), &cwd, &[]).expect_err("failing prepare must err");
+        assert!(err.contains("prepare command failed"), "got: {err}");
+        assert!(err.contains("exit 7"), "got: {err}");
+        assert!(err.contains("prep-boom"), "got: {err}");
     }
 }
