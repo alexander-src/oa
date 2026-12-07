@@ -3233,29 +3233,11 @@ cwd = "sub/dir"
         )
         .unwrap();
 
-        let state_a = dir.join("state_a.txt");
-        let state_b = dir.join("state_b.txt");
         let cfg_path = dir.join("oa.toml");
-        let prep_a = format!(
-            "{py} '{}' '{}'",
-            prep_script.display().to_string().replace('\\', "/"),
-            state_a.display().to_string().replace('\\', "/")
-        );
-        let prep_b = format!(
-            "{py} '{}' '{}'",
-            prep_script.display().to_string().replace('\\', "/"),
-            state_b.display().to_string().replace('\\', "/")
-        );
-        let work_a = format!(
-            "{py} '{}' '{}'",
-            work_script.display().to_string().replace('\\', "/"),
-            state_a.display().to_string().replace('\\', "/")
-        );
-        let work_b = format!(
-            "{py} '{}' '{}'",
-            work_script.display().to_string().replace('\\', "/"),
-            state_b.display().to_string().replace('\\', "/")
-        );
+        let prep_a = format!("{py} prep.py state_a.txt");
+        let prep_b = format!("{py} prep.py state_b.txt");
+        let work_a = format!("{py} work.py state_a.txt");
+        let work_b = format!("{py} work.py state_b.txt");
         fs::write(
             &cfg_path,
             format!(
