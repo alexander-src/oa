@@ -1,18 +1,8 @@
-<div align="center">
-
 # oa
 
-**Rust guardrail that stops coding agents from faking benchmarks, loosening tests, or bloating RAM.**
-
-[Quick start](#quick-start) · [Upstream PRs](#upstream-prs) · [Benchmarks](BENCHMARKS.md) · [How oa works](#how-oa-works) · [Limitations](#limitations) · [GitHub Action](#github-action) · [MCP & CLI](#mcp--cli)
+If you tell an AI agent to speed something up, you can expect all manner of shenanigans: changing the value being asserted on in tests, "improvements" well within the variability from run to run, regressions on corner cases, big increases in memory consumed to achieve modest improvements. `oa` addresses all these. It is a 1.6 MB Rust binary (`#![forbid(unsafe_code)]`, 2 direct dependencies) which can be used from the command line, as a stdio-based MCP server, and as a GitHub Action. It detects changes to tests and benchmarks (Cheat Guard), requires outputs to match exactly, and profiles Python, Node.js, Go, and native binaries on Linux (`perf` + `LD_PRELOAD` heap tracking) or macOS (`sample`). It interleaves and balances A/B runs, gating both wall time and maximum memory.
 
 <img alt="Animated oa demo catching locked-test edits, blocking broken output, and verifying a 6.02x speedup" src="docs/assets/oa-demo-animated.svg" width="880">
-
-</div>
-
-Ask a coding agent to "make this faster" and it usually does one of four things: edits a test assertion, keeps a change inside run-to-run noise, breaks an edge case, or buys 10% less wall time at the cost of +40% RAM.
-
-`oa` is a single Rust binary (`1.6 MB`, `#![forbid(unsafe_code)]`, 2 direct dependencies) that runs as a local CLI, a stdio MCP server, and a reusable GitHub Action. It locks tests and benchmark scripts with SHA-256 hashes (Cheat Guard), verifies exact stdout/file output equivalence, profiles Python (scripts, `-m`, and inline `-c`), Node.js, Go, Linux `perf` (with ELF `file:line` snippets and live `LD_PRELOAD` peak-heap attribution via `--heap-track`), and macOS `sample`, runs balanced interleaved A/B pairs and cyclic round-robin matrices against detached git shadow worktrees, bisects git performance regressions in `O(log N)` steps (`oa bisect`), gates wall time and peak RSS jointly (`--metric pareto`), and exports Markdown tables, dark/light SVG charts, offline HTML reports, RFC 4180 CSV, SARIF 2.1.0, JUnit XML, and git patches.
 
 ## Quick start
 
