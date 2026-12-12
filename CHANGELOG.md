@@ -2,6 +2,12 @@
 
 All notable changes to `oa` are documented in this file.
 
+## [0.19.0] - 2026-12-12
+
+### Per-run `--prepare` hook across CLI, `oa.toml` suite, and MCP
+- Added per-run `--prepare` hooks (`prepare` in `oa.toml` and MCP) across CLI comparison, suite execution, and MCP tools so stateful workloads can reset files, caches, or databases cleanly before every timed iteration (#51).
+- Updated `README.md` and `BENCHMARKS.md` with newly merged upstream results (`gabime/spdlog#3718`, `dandavison/delta#2368`, and `boykopovar/AnyPS5#28223`).
+
 ## [0.18.0] - 2026-12-05
 
 ### Per-run `--timeout` guard and release workflow updates
