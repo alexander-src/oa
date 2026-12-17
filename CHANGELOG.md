@@ -2,6 +2,13 @@
 
 All notable changes to `oa` are documented in this file.
 
+## [0.20.0] - 2026-12-17
+
+### Per-run `--cleanup` hook across CLI, `oa.toml` suite, and MCP
+- Added per-run `--cleanup <CMD>` teardown hooks (`cleanup` in `oa.toml` `[defaults]` and `[[bench]]`, `cleanup_cmd` or `cleanup` in MCP tools) across `init`, `run`, `compare` (including `--matrix`, `--git`, `--git-refs`, `--save-snapshot`, and `--baseline-snapshot`), `suite`, and `bisect`, executed after each probe, warmup, profile, and timed iteration outside wall-clock and peak-RSS measurement.
+- In `init` and `evaluate`, `--cleanup` runs after output-file SHA-256 capture, oracle checks, and `verify_equivalence` so equivalence verification sees the generated files first; when a benchmark command exits non-zero or errors, `--cleanup` is still attempted best-effort without masking the benchmark failure.
+- Added `runner::normalize_cleanup_cmd`, `runner::run_cleanup_cmd`, and `runner::run_command_with_hooks`, updated CLI help, all 4 shell completions (`bash`, `zsh`, `fish`, `powershell`), the `oa(1)` man page, `README.md`, and added `tests/cleanup_hook.rs`.
+
 ## [0.19.0] - 2026-12-12
 
 ### Per-run `--prepare` hook across CLI, `oa.toml` suite, and MCP

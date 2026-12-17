@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::env_audit::collect_env_audit;
 use crate::guard::hash_prefix;
 use crate::runner::{
-    collect_host_info, normalize_prepare_cmd, validate_timeout_secs, HostInfo, ScopedCommandTimeout,
+    collect_host_info, normalize_cleanup_cmd, normalize_prepare_cmd, validate_timeout_secs,
+    HostInfo, ScopedCommandTimeout,
 };
 use crate::session::{
     compare_commands_with_candidate_snapshot, escape_csv_field, escape_md_table_cell,
@@ -69,6 +70,8 @@ pub struct SuiteDefaults {
     pub timeout_secs: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepare: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
 }
@@ -86,6 +89,7 @@ impl Default for SuiteDefaults {
             pin_core: None,
             timeout_secs: None,
             prepare: None,
+            cleanup: None,
             env: BTreeMap::new(),
         }
     }
@@ -102,6 +106,8 @@ pub struct SuiteBenchConfig {
     pub candidate: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepare: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runs: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,6 +329,8 @@ pub struct SuiteListEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepare: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
@@ -389,6 +397,7 @@ pub fn list_suite(
             pin_core: b.pin_core.or(defaults.pin_core),
             timeout_secs: b.timeout_secs.or(defaults.timeout_secs),
             prepare: b.prepare.clone().or_else(|| defaults.prepare.clone()),
+            cleanup: b.cleanup.clone().or_else(|| defaults.cleanup.clone()),
             cwd: b.cwd.clone(),
             tags: b.tags.clone(),
             env,
@@ -514,6 +523,7 @@ pub struct SuiteRunParams {
     pub save_snapshots_dir: Option<String>,
     pub timeout_secs: Option<f64>,
     pub prepare_cmd: Option<String>,
+    pub cleanup_cmd: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -917,6 +927,7 @@ struct PendingBench {
     baseline_snapshot: Option<String>,
     candidate: Option<String>,
     prepare: Option<String>,
+    cleanup: Option<String>,
     runs: Option<usize>,
     warmup: Option<usize>,
     metric: Option<MetricTarget>,
@@ -943,6 +954,7 @@ impl PendingBench {
             baseline_snapshot: None,
             candidate: None,
             prepare: None,
+            cleanup: None,
             runs: None,
             warmup: None,
             metric: None,
@@ -1142,6 +1154,9 @@ pub fn parse_suite_toml(raw: &str) -> Result<SuiteConfig, String> {
                     "prepare" => {
                         defaults.prepare = Some(expect_non_empty_str(val, "prepare", start_line)?);
                     }
+                    "cleanup" => {
+                        defaults.cleanup = Some(expect_non_empty_str(val, "cleanup", start_line)?);
+                    }
                     "env" => {
                         let tbl = expect_env_table(val, "env", start_line)?;
                         for (ek, ev) in tbl {
@@ -1180,6 +1195,9 @@ pub fn parse_suite_toml(raw: &str) -> Result<SuiteConfig, String> {
                     }
                     "prepare" => {
                         bench.prepare = Some(expect_non_empty_str(val, "prepare", start_line)?);
+                    }
+                    "cleanup" => {
+                        bench.cleanup = Some(expect_non_empty_str(val, "cleanup", start_line)?);
                     }
                     "runs" => {
                         bench.runs = Some(validate_runs(
@@ -1295,6 +1313,7 @@ pub fn parse_suite_toml(raw: &str) -> Result<SuiteConfig, String> {
             baseline_snapshot: pb.baseline_snapshot,
             candidate,
             prepare: pb.prepare,
+            cleanup: pb.cleanup,
             runs: pb.runs,
             warmup: pb.warmup,
             metric: pb.metric,
@@ -1578,6 +1597,15 @@ pub fn run_suite(params: SuiteRunParams) -> Result<SuiteReport, String> {
             Some(raw) => Some(normalize_prepare_cmd(raw)?),
             None => None,
         };
+        let cleanup_cmd = match bench
+            .cleanup
+            .as_deref()
+            .or(defaults.cleanup.as_deref())
+            .or(params.cleanup_cmd.as_deref())
+        {
+            Some(raw) => Some(normalize_cleanup_cmd(raw)?),
+            None => None,
+        };
 
         if params.dry_run || stop_remaining {
             skipped_count += 1;
@@ -1645,6 +1673,7 @@ pub fn run_suite(params: SuiteRunParams) -> Result<SuiteReport, String> {
                 baseline_snapshot: snap_path.to_string_lossy().into_owned(),
                 cmd: bench.candidate.clone(),
                 prepare_cmd,
+                cleanup_cmd,
                 label: Some(bench.name.clone()),
                 env_vars,
                 metric,
@@ -1665,6 +1694,7 @@ pub fn run_suite(params: SuiteRunParams) -> Result<SuiteReport, String> {
                     cmd_a: base_cmd,
                     cmd_b: bench.candidate.clone(),
                     prepare_cmd,
+                    cleanup_cmd,
                     env_vars,
                     metric,
                     max_rss_regression: guardrail,
@@ -2599,6 +2629,9 @@ pub fn render_suite_list_text(rep: &SuiteListReport) -> String {
         );
         if let Some(ref prep) = b.prepare {
             let _ = writeln!(out, "     prepare  : {prep}");
+        }
+        if let Some(ref clean) = b.cleanup {
+            let _ = writeln!(out, "     cleanup  : {clean}");
         }
         let _ = writeln!(out, "     baseline : {base_src}");
         let _ = writeln!(out, "     candidate: {}", b.candidate);

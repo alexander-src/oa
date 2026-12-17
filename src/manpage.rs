@@ -70,6 +70,7 @@ Supports
 .BR \-\-test ,
 .BR \-\-build ,
 .BR \-\-prepare ,
+.BR \-\-cleanup ,
 .BR \-\-profile\-cmd ,
 .BR \-\-metric " (" wall|rss|pareto ),
 .BR \-\-max\-rss\-regression ,
@@ -114,6 +115,7 @@ Supports
 .BR \-\-dry\-run ,
 .BR \-\-heap\-track ,
 .BR \-\-prepare ,
+.BR \-\-cleanup ,
 .BR \-\-timeout ,
 and standard benchmark/metric options.
 .TP
@@ -280,6 +282,7 @@ Supports
 .BR \-\-label ,
 .BR \-\-build ,
 .BR \-\-prepare ,
+.BR \-\-cleanup ,
 .BR \-\-copy ,
 .BR \-\-env ,
 .BR \-\-metric ,
@@ -372,6 +375,8 @@ files, per-benchmark regression thresholds, output-equivalence checks, per-run
 .B timeout_secs
 guards, per-run
 .B prepare
+and
+.B cleanup
 hooks, and absolute
 .B max_wall_ms
 /
@@ -390,6 +395,7 @@ Supports
 .BR \-\-summary ,
 .BR \-\-timeout ,
 .BR \-\-prepare ,
+.BR \-\-cleanup ,
 .BR \-\-save\-snapshots ,
 .BR \-\-format " (" text|json|md|markdown|csv|html|sarif|junit ),
 .BR \-\-csv ,
@@ -439,6 +445,7 @@ percent), or stdout SHA-256 divergence
 Supports
 .BR \-\-build ,
 .BR \-\-prepare ,
+.BR \-\-cleanup ,
 .BR \-\-runs ,
 .BR \-\-warmup ,
 .BR \-\-alpha ,
@@ -825,6 +832,7 @@ mod tests {
             "\\-\\-timeout",
             "timeout_secs",
             "\\-\\-prepare",
+            "\\-\\-cleanup",
         ] {
             assert!(page.contains(item), "manpage missing '{item}'");
         }

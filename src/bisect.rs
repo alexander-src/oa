@@ -29,6 +29,7 @@ pub struct BisectParams {
     pub bench_cmd: String,
     pub build_cmd: Option<String>,
     pub prepare_cmd: Option<String>,
+    pub cleanup_cmd: Option<String>,
     pub copy_files: Vec<String>,
     pub env_vars: Vec<(String, String)>,
     pub runs: usize,
@@ -247,19 +248,24 @@ pub fn bisect_regression(params: BisectParams) -> Result<BisectResult, String> {
         Some(ref raw) => Some(runner::normalize_prepare_cmd(raw)?),
         None => None,
     };
+    let cleanup_cmd = match params.cleanup_cmd {
+        Some(ref raw) => Some(runner::normalize_cleanup_cmd(raw)?),
+        None => None,
+    };
 
     let require_rss = max_rss_regression_pct.is_some();
     let measure_rss = require_rss
         || (cfg!(target_os = "linux") && runner::has_gnu_time())
         || (cfg!(target_os = "macos") && Path::new("/usr/bin/time").is_file());
 
-    runner::run_prepare_cmd(prepare_cmd.as_deref(), &wt_good, &params.env_vars)?;
-    let good_probe = runner::run_command_with_env(
+    let good_probe = runner::run_command_with_hooks(
         &params.bench_cmd,
         &wt_good,
         params.pin_core,
         true,
         &params.env_vars,
+        prepare_cmd.as_deref(),
+        cleanup_cmd.as_deref(),
     )?;
     if good_probe.exit_code != 0 {
         return Err(format!(
@@ -301,13 +307,14 @@ pub fn bisect_regression(params: BisectParams) -> Result<BisectResult, String> {
                 }
             }
 
-            runner::run_prepare_cmd(prepare_cmd.as_deref(), &wt_cand, &params.env_vars)?;
-            let cand_probe = runner::run_command_with_env(
+            let cand_probe = runner::run_command_with_hooks(
                 &params.bench_cmd,
                 &wt_cand,
                 params.pin_core,
                 true,
                 &params.env_vars,
+                prepare_cmd.as_deref(),
+                cleanup_cmd.as_deref(),
             )?;
             if cand_probe.exit_code != 0 {
                 return Err(format!(
@@ -323,39 +330,43 @@ pub fn bisect_regression(params: BisectParams) -> Result<BisectResult, String> {
             // Interleaved warmups (good vs candidate) to balance cache/thermal state.
             for w in 0..warmup {
                 let (g_out, c_out) = if w % 2 == 0 {
-                    runner::run_prepare_cmd(prepare_cmd.as_deref(), &wt_good, &params.env_vars)?;
-                    let g = runner::run_command_with_env(
+                    let g = runner::run_command_with_hooks(
                         &params.bench_cmd,
                         &wt_good,
                         params.pin_core,
                         false,
                         &params.env_vars,
+                        prepare_cmd.as_deref(),
+                        cleanup_cmd.as_deref(),
                     )?;
-                    runner::run_prepare_cmd(prepare_cmd.as_deref(), &wt_cand, &params.env_vars)?;
-                    let c = runner::run_command_with_env(
+                    let c = runner::run_command_with_hooks(
                         &params.bench_cmd,
                         &wt_cand,
                         params.pin_core,
                         false,
                         &params.env_vars,
+                        prepare_cmd.as_deref(),
+                        cleanup_cmd.as_deref(),
                     )?;
                     (g, c)
                 } else {
-                    runner::run_prepare_cmd(prepare_cmd.as_deref(), &wt_cand, &params.env_vars)?;
-                    let c = runner::run_command_with_env(
+                    let c = runner::run_command_with_hooks(
                         &params.bench_cmd,
                         &wt_cand,
                         params.pin_core,
                         false,
                         &params.env_vars,
+                        prepare_cmd.as_deref(),
+                        cleanup_cmd.as_deref(),
                     )?;
-                    runner::run_prepare_cmd(prepare_cmd.as_deref(), &wt_good, &params.env_vars)?;
-                    let g = runner::run_command_with_env(
+                    let g = runner::run_command_with_hooks(
                         &params.bench_cmd,
                         &wt_good,
                         params.pin_core,
                         false,
                         &params.env_vars,
+                        prepare_cmd.as_deref(),
+                        cleanup_cmd.as_deref(),
                     )?;
                     (g, c)
                 };
@@ -389,39 +400,43 @@ pub fn bisect_regression(params: BisectParams) -> Result<BisectResult, String> {
 
             for r in 0..runs {
                 let (g_out, c_out) = if r % 2 == 0 {
-                    runner::run_prepare_cmd(prepare_cmd.as_deref(), &wt_good, &params.env_vars)?;
-                    let g = runner::run_command_with_env(
+                    let g = runner::run_command_with_hooks(
                         &params.bench_cmd,
                         &wt_good,
                         params.pin_core,
                         measure_rss,
                         &params.env_vars,
+                        prepare_cmd.as_deref(),
+                        cleanup_cmd.as_deref(),
                     )?;
-                    runner::run_prepare_cmd(prepare_cmd.as_deref(), &wt_cand, &params.env_vars)?;
-                    let c = runner::run_command_with_env(
+                    let c = runner::run_command_with_hooks(
                         &params.bench_cmd,
                         &wt_cand,
                         params.pin_core,
                         measure_rss,
                         &params.env_vars,
+                        prepare_cmd.as_deref(),
+                        cleanup_cmd.as_deref(),
                     )?;
                     (g, c)
                 } else {
-                    runner::run_prepare_cmd(prepare_cmd.as_deref(), &wt_cand, &params.env_vars)?;
-                    let c = runner::run_command_with_env(
+                    let c = runner::run_command_with_hooks(
                         &params.bench_cmd,
                         &wt_cand,
                         params.pin_core,
                         measure_rss,
                         &params.env_vars,
+                        prepare_cmd.as_deref(),
+                        cleanup_cmd.as_deref(),
                     )?;
-                    runner::run_prepare_cmd(prepare_cmd.as_deref(), &wt_good, &params.env_vars)?;
-                    let g = runner::run_command_with_env(
+                    let g = runner::run_command_with_hooks(
                         &params.bench_cmd,
                         &wt_good,
                         params.pin_core,
                         measure_rss,
                         &params.env_vars,
+                        prepare_cmd.as_deref(),
+                        cleanup_cmd.as_deref(),
                     )?;
                     (g, c)
                 };

@@ -49,25 +49,31 @@ pub fn parse_timeout_secs(raw: &str) -> Result<f64, String> {
     validate_timeout_secs(secs).map_err(|e| format!("invalid --timeout '{raw}': {e}"))
 }
 
-/// Validates and trims a per-run `--prepare` command string.
-pub fn normalize_prepare_cmd(raw: &str) -> Result<String, String> {
+fn normalize_hook_cmd(flag: &str, raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("--prepare requires a non-empty shell command".to_string());
+        return Err(format!("{flag} requires a non-empty shell command"));
     }
     Ok(trimmed.to_string())
 }
 
-/// Executes an optional per-run prepare hook before a benchmark invocation.
-///
-/// The hook inherits the target working directory, `--env` variables, and any active
-/// `ScopedCommandTimeout`, and is excluded from the timed wall-clock and peak-RSS sample.
-pub fn run_prepare_cmd(
-    prepare_cmd: Option<&str>,
+/// Validates and trims a per-run `--prepare` command string.
+pub fn normalize_prepare_cmd(raw: &str) -> Result<String, String> {
+    normalize_hook_cmd("--prepare", raw)
+}
+
+/// Validates and trims a per-run `--cleanup` command string.
+pub fn normalize_cleanup_cmd(raw: &str) -> Result<String, String> {
+    normalize_hook_cmd("--cleanup", raw)
+}
+
+fn run_hook_cmd(
+    label: &str,
+    hook_cmd: Option<&str>,
     cwd: &Path,
     env_vars: &[(String, String)],
 ) -> Result<(), String> {
-    let Some(raw) = prepare_cmd else {
+    let Some(raw) = hook_cmd else {
         return Ok(());
     };
     let cmd = raw.trim();
@@ -91,17 +97,65 @@ pub fn run_prepare_cmd(
         };
         return if detail.is_empty() {
             Err(format!(
-                "prepare command failed (exit {}): {cmd}",
+                "{label} command failed (exit {}): {cmd}",
                 out.exit_code
             ))
         } else {
             Err(format!(
-                "prepare command failed (exit {}): {detail}",
+                "{label} command failed (exit {}): {detail}",
                 out.exit_code
             ))
         };
     }
     Ok(())
+}
+
+/// Executes an optional per-run prepare hook before a benchmark invocation.
+///
+/// The hook inherits the target working directory, `--env` variables, and any active
+/// `ScopedCommandTimeout`, and is excluded from the timed wall-clock and peak-RSS sample.
+pub fn run_prepare_cmd(
+    prepare_cmd: Option<&str>,
+    cwd: &Path,
+    env_vars: &[(String, String)],
+) -> Result<(), String> {
+    run_hook_cmd("prepare", prepare_cmd, cwd, env_vars)
+}
+
+/// Executes an optional per-run cleanup hook after a benchmark invocation.
+///
+/// The hook inherits the target working directory, `--env` variables, and any active
+/// `ScopedCommandTimeout`, and is excluded from the timed wall-clock and peak-RSS sample.
+pub fn run_cleanup_cmd(
+    cleanup_cmd: Option<&str>,
+    cwd: &Path,
+    env_vars: &[(String, String)],
+) -> Result<(), String> {
+    run_hook_cmd("cleanup", cleanup_cmd, cwd, env_vars)
+}
+
+/// Runs `cmd` wrapped with optional untimed `prepare_cmd` (before) and `cleanup_cmd` (after).
+///
+/// If `cmd` errors (for example, spawn failure or timeout) or exits non-zero, `cleanup_cmd`
+/// is still attempted best-effort while preserving `cmd`'s error or non-zero exit status.
+/// When `cmd` exits 0, any `cleanup_cmd` failure is returned as `Err`.
+pub fn run_command_with_hooks(
+    cmd: &str,
+    cwd: &Path,
+    pin_core: Option<usize>,
+    measure_rusage: bool,
+    env_vars: &[(String, String)],
+    prepare_cmd: Option<&str>,
+    cleanup_cmd: Option<&str>,
+) -> Result<RunOutcome, String> {
+    run_prepare_cmd(prepare_cmd, cwd, env_vars)?;
+    let res = run_command_with_env(cmd, cwd, pin_core, measure_rusage, env_vars);
+    let cleanup_res = run_cleanup_cmd(cleanup_cmd, cwd, env_vars);
+    let out = res?;
+    if out.exit_code == 0 {
+        cleanup_res?;
+    }
+    Ok(out)
 }
 
 /// Validates a numeric timeout in seconds (`> 0.0`, finite, `<= MAX_TIMEOUT_SECS`).

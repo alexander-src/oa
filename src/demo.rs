@@ -117,6 +117,7 @@ print('ok')
         test_cmd: Some(test_cmd),
         build_cmd: None,
         prepare_cmd: None,
+        cleanup_cmd: None,
         profile_cmd: None,
         metric: MetricTarget::Wall,
         max_rss_regression: None,

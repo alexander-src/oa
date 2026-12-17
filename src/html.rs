@@ -2133,6 +2133,7 @@ mod tests {
             test_cmd: Some(format!("test {hyp}")),
             build_cmd: Some("cargo build --release".to_string()),
             prepare_cmd: None,
+            cleanup_cmd: None,
             profile_cmd: "run".to_string(),
             metric: MetricTarget::Wall,
             max_rss_regression: None,
