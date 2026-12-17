@@ -38,7 +38,7 @@ fn runner_cleanup_normalizes_runs_after_success_and_preserves_bench_errors() {
     let py = python_bin();
     fs::write(
         dir.join("step.py"),
-        "import pathlib, sys\nwith open('events.log', 'a', encoding='utf-8') as f:\n    f.write(sys.argv[1] + '\\n')\nif len(sys.argv) > 2:\n    sys.stderr.write(sys.argv[2] + '\\n')\n    sys.exit(int(sys.argv[3]))\n",
+        "import pathlib, sys\nwith open('events.log', 'a', encoding='utf-8', newline='\\n') as f:\n    f.write(sys.argv[1] + '\\n')\nif len(sys.argv) > 2:\n    sys.stderr.write(sys.argv[2] + '\\n')\n    sys.exit(int(sys.argv[3]))\n",
     )
     .unwrap();
 
@@ -55,8 +55,11 @@ fn runner_cleanup_normalizes_runs_after_success_and_preserves_bench_errors() {
     .unwrap();
     assert_eq!(out.exit_code, 0);
     assert_eq!(
-        fs::read_to_string(dir.join("events.log")).unwrap(),
-        "prep\ncmd\nclean\n"
+        fs::read_to_string(dir.join("events.log"))
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["prep", "cmd", "clean"]
     );
 
     // When cmd succeeds and cleanup fails, return Err naming cleanup.
@@ -89,7 +92,8 @@ fn runner_cleanup_normalizes_runs_after_success_and_preserves_bench_errors() {
     assert_eq!(fail_out.exit_code, 5);
     assert!(fs::read_to_string(dir.join("events.log"))
         .unwrap()
-        .contains("clean_after_fail\n"));
+        .lines()
+        .any(|line| line == "clean_after_fail"));
 
     let _ = fs::remove_dir_all(&dir);
 }
