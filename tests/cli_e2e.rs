@@ -1360,7 +1360,7 @@ fn cli_suite_toml_dry_run_filters_budgets_snapshots_and_all_formats() {
     let slow_py = tmp.path.join("slow.py");
     let diff_py = tmp.path.join("diff.py");
     fs::write(&fast_py, "print(42)\n").unwrap();
-    fs::write(&slow_py, "import time\ntime.sleep(0.15)\nprint(42)\n").unwrap();
+    fs::write(&slow_py, "import time\ntime.sleep(0.35)\nprint(42)\n").unwrap();
     fs::write(&diff_py, "print(99)\n").unwrap();
 
     // 1. Clean passing suite with 2 benchmarks, tags, env, generous wall/RSS budgets,
