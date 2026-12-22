@@ -4,7 +4,7 @@ pub fn generate_manpage() -> String {
     MANPAGE_TEMPLATE.replace("{{VERSION}}", version)
 }
 
-const MANPAGE_TEMPLATE: &str = r#".TH OA 1 "2026-12-02" "oa {{VERSION}}" "User Commands"
+const MANPAGE_TEMPLATE: &str = r#".TH OA 1 "2026-12-22" "oa {{VERSION}}" "User Commands"
 .SH NAME
 oa \- Optimize Anything: cross-language profiling, equivalence-gated benchmarking, regression bisection, and MCP harness
 .SH SYNOPSIS
@@ -453,11 +453,15 @@ Supports
 .BR \-\-timeout ,
 .BR \-\-copy ,
 .BR \-\-env ,
+.BR \-\-format " (" text|json|md|csv|html ),
 .BR \-\-markdown
+.IR FILE ,
+.BR \-\-csv
 .IR FILE ,
 .BR \-\-html
 .IR FILE ,
 .BR \-\-theme ,
+.BR \-o / \-\-out ,
 .BR \-\-path ,
 and
 .BR \-\-json .

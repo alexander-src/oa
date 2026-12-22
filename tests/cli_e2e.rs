@@ -822,6 +822,7 @@ fn cli_bisect_pinpoints_regressing_commit_and_writes_reports() {
     }
 
     let md_file = repo.path.join("bisect.md");
+    let csv_file = repo.path.join("bisect.csv");
     let html_file = repo.path.join("bisect.html");
     let out = run_oa(&[
         "bisect",
@@ -834,6 +835,7 @@ fn cli_bisect_pinpoints_regressing_commit_and_writes_reports() {
         "--check-output",
         "--json",
         &format!("--markdown={}", md_file.display()),
+        &format!("--csv={}", csv_file.display()),
         &format!("--html={}", html_file.display()),
         &format!("--path={}", repo.path_str()),
     ]);
@@ -876,6 +878,30 @@ fn cli_bisect_pinpoints_regressing_commit_and_writes_reports() {
     assert!(html_txt.contains("CULPRIT"));
     let html_no_ns = html_txt.replace("xmlns=\"http://www.w3.org/2000/svg\"", "");
     assert!(!html_no_ns.contains("http://") && !html_no_ns.contains("https://"));
+
+    let csv_txt = fs::read_to_string(&csv_file).expect("read bisect.csv");
+    assert!(csv_txt.starts_with("step,commit_index,short_sha,sha,"));
+    assert!(csv_txt.contains("commit 3: introduce slowdown"));
+
+    // Verify `--format=csv -o <FILE>` over a single-commit range.
+    let out_csv_path = repo.path.join("out_only.csv");
+    let out_fmt = run_oa(&[
+        "bisect",
+        &format!("--good={}", shas[1]),
+        &format!("--bad={}", shas[2]),
+        &format!("--bench={py} work.py"),
+        "--runs=4",
+        "--warmup=0",
+        "--threshold=25",
+        "--check-output",
+        "--format=csv",
+        "-o",
+        &out_csv_path.to_string_lossy(),
+        &format!("--path={}", repo.path_str()),
+    ]);
+    assert!(out_fmt.status.success());
+    let out_csv = fs::read_to_string(&out_csv_path).expect("read out_only.csv");
+    assert!(out_csv.contains("commit 3: introduce slowdown"));
 
     // Verify RAII cleanup of all temporary shadow worktrees and untouched HEAD.
     let wt_out = Command::new("git")

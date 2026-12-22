@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
@@ -7,10 +8,37 @@ use crate::git;
 use crate::guard;
 use crate::runner::{self, HostInfo};
 use crate::session::{
-    copy_extra_files, escape_md_table_cell, format_md_code_span, median_u64, resolve_root,
-    snippet_output, validate_alpha, TempWorktreeGuard, COMPARE_WT_SEQ,
+    copy_extra_files, escape_csv_field, escape_md_table_cell, format_md_code_span, median_u64,
+    resolve_root, snippet_output, validate_alpha, TempWorktreeGuard, COMPARE_WT_SEQ,
 };
 use crate::stats::{self, BenchVerdict, ComparisonStats};
+
+/// Output format supported by `oa bisect`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BisectFormat {
+    #[default]
+    Text,
+    Json,
+    Markdown,
+    Csv,
+    Html,
+}
+
+impl BisectFormat {
+    /// Parses a CLI or MCP `--format` string for `oa bisect`.
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "text" | "table" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            "md" | "markdown" => Ok(Self::Markdown),
+            "csv" => Ok(Self::Csv),
+            "html" => Ok(Self::Html),
+            other => Err(format!(
+                "invalid --format '{other}' for bisect: expected text, json, md, markdown, csv, or html"
+            )),
+        }
+    }
+}
 
 /// Classification of a single commit tested during statistical bisection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -673,6 +701,123 @@ pub fn render_bisect_markdown(res: &BisectResult) -> String {
     md
 }
 
+fn sanitize_bisect_f64(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        fallback
+    }
+}
+
+/// Renders an `oa bisect` result as a plain-text terminal summary.
+pub fn render_bisect_text(res: &BisectResult) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "oa bisect: {} ({}) .. {} ({}) [{} commit(s), {} step(s)]",
+        res.good_ref,
+        guard::hash_prefix(&res.good_sha, 10),
+        res.bad_ref,
+        guard::hash_prefix(&res.bad_sha, 10),
+        res.total_commits,
+        res.steps.len()
+    );
+    if let Some(ref c) = res.culprit {
+        let _ = writeln!(out, "Culprit : {}  {}", c.short_sha, c.subject);
+        let _ = writeln!(out, "Author  : {}  ({})", c.author, c.date);
+        let _ = writeln!(
+            out,
+            "Impact  : {:.2} ms -> {:.2} ms ({:+.1}%, {:.2}x, 95% CI [{:.2}x, {:.2}x], p={:.4})",
+            c.good_median_ms,
+            c.commit_median_ms,
+            c.wall_delta_pct,
+            c.paired_ratio_median,
+            c.ci95_low,
+            c.ci95_high,
+            c.mann_whitney_p
+        );
+        if let (Some(g_rss), Some(c_rss), Some(pct)) =
+            (c.good_peak_rss_kb, c.commit_peak_rss_kb, c.rss_delta_pct)
+        {
+            let _ = writeln!(out, "PeakRSS : {g_rss} KiB -> {c_rss} KiB ({pct:+.1}%)");
+        }
+    } else {
+        let _ = writeln!(out, "Result  : {}", res.summary);
+    }
+    let _ = writeln!(out, "Steps:");
+    for s in &res.steps {
+        let tag = match s.outcome {
+            BisectOutcome::Good => "GOOD",
+            BisectOutcome::Bad => "BAD ",
+        };
+        let _ = writeln!(
+            out,
+            "  #{} [{}] {} {:>+6.1}% ({:.2} -> {:.2} ms, p={:.4})  {}",
+            s.step,
+            tag,
+            s.short_sha,
+            s.wall_delta_pct,
+            s.good_median_ms,
+            s.commit_median_ms,
+            s.mann_whitney_p,
+            s.subject
+        );
+    }
+    out
+}
+
+/// Renders `oa bisect` step history as strict RFC 4180 CSV.
+pub fn render_bisect_csv(res: &BisectResult) -> String {
+    let mut out = String::with_capacity(256 + res.steps.len() * 192);
+    out.push_str(
+        "step,commit_index,short_sha,sha,author,date,subject,outcome,good_median_ms,commit_median_ms,wall_delta_pct,paired_ratio_median,ci95_low,ci95_high,mann_whitney_p,good_peak_rss_kb,commit_peak_rss_kb,rss_delta_pct,outputs_identical,reason\n",
+    );
+    for s in &res.steps {
+        let outcome = match s.outcome {
+            BisectOutcome::Good => "good",
+            BisectOutcome::Bad => "bad",
+        };
+        let g_rss = s
+            .good_peak_rss_kb
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let c_rss = s
+            .commit_peak_rss_kb
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let rss_delta = s
+            .rss_delta_pct
+            .filter(|v| v.is_finite())
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "{},{},{},{},{},{},{},{},{:.4},{:.4},{:.2},{:.4},{:.4},{:.4},{:.6},{},{},{},{},{}",
+            s.step,
+            s.commit_index,
+            escape_csv_field(&s.short_sha),
+            escape_csv_field(&s.sha),
+            escape_csv_field(&s.author),
+            escape_csv_field(&s.date),
+            escape_csv_field(&s.subject),
+            outcome,
+            sanitize_bisect_f64(s.good_median_ms, 0.0),
+            sanitize_bisect_f64(s.commit_median_ms, 0.0),
+            sanitize_bisect_f64(s.wall_delta_pct, 0.0),
+            sanitize_bisect_f64(s.paired_ratio_median, 1.0),
+            sanitize_bisect_f64(s.ci95_low, 1.0),
+            sanitize_bisect_f64(s.ci95_high, 1.0),
+            sanitize_bisect_f64(s.mann_whitney_p, 1.0),
+            g_rss,
+            c_rss,
+            rss_delta,
+            s.outputs_identical,
+            escape_csv_field(&s.reason),
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -850,5 +995,25 @@ mod tests {
         assert!(!md.contains("\n# heading"));
         assert!(md.contains("+120.0%"));
         assert!(md.contains("+25.0%"));
+
+        assert_eq!(BisectFormat::parse_str("text").unwrap(), BisectFormat::Text);
+        assert_eq!(
+            BisectFormat::parse_str("MD").unwrap(),
+            BisectFormat::Markdown
+        );
+        assert_eq!(BisectFormat::parse_str("csv").unwrap(), BisectFormat::Csv);
+        assert_eq!(BisectFormat::parse_str("html").unwrap(), BisectFormat::Html);
+        assert!(BisectFormat::parse_str("xml").is_err());
+
+        let text = render_bisect_text(&res);
+        assert!(text.contains("Culprit : 12345678"));
+        assert!(text.contains("PeakRSS : 4096 KiB -> 5120 KiB (+25.0%)"));
+
+        let csv = render_bisect_csv(&res);
+        assert!(csv.starts_with("step,commit_index,short_sha,sha,"));
+        assert!(csv.contains(",Dev | `A` <dev@example.com>,"));
+        assert!(csv.contains("\"refactor `hot` | slow\n# heading\""));
+        assert!(csv.contains(",bad,10.0000,22.0000,120.00,0.4500,"));
+        assert!(!csv.contains("NaN"));
     }
 }

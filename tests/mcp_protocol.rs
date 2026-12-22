@@ -249,6 +249,8 @@ fn mcp_ndjson_roundtrip_and_tools() {
         "pairs",
         "alpha",
         "timeout_secs",
+        "format",
+        "theme",
     ] {
         assert!(
             bisect_props.contains_key(key),
@@ -1485,6 +1487,12 @@ fn mcp_matrix_bisect_trend_and_snapshots() {
             "oa_bisect",
             json!({ "good": "HEAD~1", "bad": "HEAD" }),
             "bench",
+        ),
+        (
+            901,
+            "oa_bisect",
+            json!({ "good": "HEAD~1", "bad": "HEAD", "bench": "echo hi", "format": "xml" }),
+            "invalid --format",
         ),
         (10, "oa_trend", json!({ "paths": [] }), "paths"),
         (

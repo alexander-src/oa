@@ -7,7 +7,10 @@ use std::process::ExitCode;
 
 use oa::autorun::{run_autonomous_loop, AutoRunParams};
 use oa::benchgen::{generate_benchmark, BenchGenParams};
-use oa::bisect::{bisect_regression, render_bisect_markdown, BisectOutcome, BisectParams};
+use oa::bisect::{
+    bisect_regression, render_bisect_csv, render_bisect_markdown, render_bisect_text, BisectFormat,
+    BisectParams,
+};
 use oa::completions::{generate_completions, Shell};
 use oa::demo;
 use oa::discover::discover_repo;
@@ -158,7 +161,7 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
             "USAGE:\n  oa trend <SNAPSHOT_OR_DIR...> [OPTIONS]\n\nOPTIONS:\n  --sort <time|name|none>                       Snapshot ordering: time (default), name, or none (CLI order)\n  --metric <wall|rss|pareto>                    Metric tracked for regressions: wall (default), rss, or pareto\n  --threshold <PCT>                             Regression threshold in percent (default 5.0)\n  --alpha <P>                                   Mann-Whitney U two-sided alpha threshold (default 0.05)\n  --fail-on-regression                          Exit non-zero (code 2) if any snapshot regresses past threshold\n  --format <text|json|md|csv|html|sarif|junit>  Output format (default text; md/markdown accepted)\n  --csv <FILE>                                  Also write RFC 4180 CSV report to FILE\n  --html <FILE>                                 Also write a self-contained dark/light HTML report to FILE\n  --sarif <FILE>                                Also write a SARIF 2.1.0 report to FILE\n  --junit <FILE>                                Also write a JUnit XML report to FILE\n  --theme <dark|light>                          Color theme for HTML output (default dark)\n  -o, --out <FILE>                              Write trend report to FILE instead of stdout\n  --json                                        Shorthand for --format json"
         ),
         "bisect" => println!(
-            "USAGE:\n  oa bisect --good <REF> --bad <REF> --bench <CMD> [OPTIONS]\n\nOPTIONS:\n  --good <REF>               Known-good ancestor git revision (required)\n  --bad <REF>                Known-bad descendant git revision (required)\n  --bench <CMD>              Benchmark command executed per candidate commit (required)\n  --build <CMD>              Optional build command executed once per checked-out commit\n  --prepare <CMD>            Shell command run before each warmup and timed run (not timed)\n  --cleanup <CMD>            Shell command run after each warmup and timed run (not timed)\n  --runs <N>                 Interleaved good-vs-commit runs per step (default 7, min 4)\n  --warmup <N>               Interleaved warmup pairs per step (default 1)\n  --threshold <PCT>          Wall-time regression threshold in percent (default 5.0)\n  --alpha <P>                Mann-Whitney U two-sided alpha threshold (default 0.05)\n  --max-rss-regression <PCT> Flag peak RSS regressions exceeding PCT percent\n  --check-output             Flag stdout SHA-256 divergence from --good as a regression\n  --pin-core <ID>            Pin runs to Linux CPU core via taskset\n  --timeout <SECS>           Kill any command run exceeding SECS (e.g. 5, 0.5, 500ms)\n  --copy <PATH>              Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>            Set environment variable for build and benchmark runs (repeatable)\n  --markdown <FILE>          Write a Markdown bisection report to FILE\n  --html <FILE>              Write a self-contained dark/light HTML bisection report to FILE\n  --theme <dark|light>       Color theme for --html (default dark)\n  --path <DIR>               Git repository directory\n  --json                     Emit raw JSON output"
+            "USAGE:\n  oa bisect --good <REF> --bad <REF> --bench <CMD> [OPTIONS]\n\nOPTIONS:\n  --good <REF>                       Known-good ancestor git revision (required)\n  --bad <REF>                        Known-bad descendant git revision (required)\n  --bench <CMD>                      Benchmark command executed per candidate commit (required)\n  --build <CMD>                      Optional build command executed once per checked-out commit\n  --prepare <CMD>                    Shell command run before each warmup and timed run (not timed)\n  --cleanup <CMD>                    Shell command run after each warmup and timed run (not timed)\n  --runs <N>                         Interleaved good-vs-commit runs per step (default 7, min 4)\n  --warmup <N>                       Interleaved warmup pairs per step (default 1)\n  --threshold <PCT>                  Wall-time regression threshold in percent (default 5.0)\n  --alpha <P>                        Mann-Whitney U two-sided alpha threshold (default 0.05)\n  --max-rss-regression <PCT>         Flag peak RSS regressions exceeding PCT percent\n  --check-output                     Flag stdout SHA-256 divergence from --good as a regression\n  --pin-core <ID>                    Pin runs to Linux CPU core via taskset\n  --timeout <SECS>                   Kill any command run exceeding SECS (e.g. 5, 0.5, 500ms)\n  --copy <PATH>                      Copy an untracked relative file into detached worktrees (repeatable)\n  --env <KEY=VAL>                    Set environment variable for build and benchmark runs (repeatable)\n  --format <text|json|md|csv|html>   Primary output format (default text; md/markdown accepted)\n  --markdown <FILE>                  Also write a Markdown bisection report to FILE\n  --csv <FILE>                       Also write RFC 4180 CSV step history to FILE\n  --html <FILE>                      Also write a self-contained dark/light HTML bisection report to FILE\n  --theme <auto|dark|light>          Color theme for HTML output (default dark)\n  -o, --out <FILE>                   Write primary formatted report to FILE instead of stdout\n  --path <DIR>                       Git repository directory\n  --json                             Shorthand for --format json"
         ),
         "demo" => println!(
             "USAGE:\n  oa demo [--json]\n\nRuns a self-contained 4-second demo in a temporary git repository and cleans up on exit."
@@ -3145,11 +3148,13 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut pin_core = None;
             let mut timeout_secs = None;
             let mut check_output = false;
+            let mut format = BisectFormat::Text;
+            let mut out_path = None;
             let mut markdown_path = None;
+            let mut csv_path = None;
             let mut html_path = None;
             let mut theme = SvgTheme::Dark;
             let mut path = None;
-            let mut as_json = false;
 
             let mut i = 0;
             while i < rest.len() {
@@ -3223,9 +3228,15 @@ fn run_cli() -> Result<ExitCode, String> {
                         reject_bool_value(flag, inline)?;
                         check_output = true;
                     }
+                    "--format" => {
+                        let v = take_val(rest, &mut i, inline, "--format")?;
+                        format = BisectFormat::parse_str(&v)?;
+                    }
+                    "-o" | "--out" => out_path = Some(take_val(rest, &mut i, inline, flag)?),
                     "--markdown" => {
                         markdown_path = Some(take_val(rest, &mut i, inline, "--markdown")?)
                     }
+                    "--csv" => csv_path = Some(take_val(rest, &mut i, inline, "--csv")?),
                     "--html" => html_path = Some(take_val(rest, &mut i, inline, "--html")?),
                     "--theme" => {
                         let v = take_val(rest, &mut i, inline, "--theme")?;
@@ -3234,7 +3245,7 @@ fn run_cli() -> Result<ExitCode, String> {
                     "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
                     "--json" => {
                         reject_bool_value(flag, inline)?;
-                        as_json = true;
+                        format = BisectFormat::Json;
                     }
                     _ => return Err(format!("unknown option '{}' for bisect", rest[i])),
                 }
@@ -3265,77 +3276,62 @@ fn run_cli() -> Result<ExitCode, String> {
                 check_output,
             })?;
 
+            let write_bisect_file = |file: &str, body: &str, kind: &str| -> Result<(), String> {
+                if let Some(parent) = std::path::Path::new(file).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            format!(
+                                "failed to create directory '{}' for bisect {kind}: {e}",
+                                parent.display()
+                            )
+                        })?;
+                    }
+                }
+                fs::write(file, body)
+                    .map_err(|e| format!("failed to write bisect {kind} to '{file}': {e}"))
+            };
+
             if let Some(ref file) = markdown_path {
                 let md = render_bisect_markdown(&res);
-                fs::write(file, &md)
-                    .map_err(|e| format!("failed to write bisect Markdown to '{file}': {e}"))?;
+                write_bisect_file(file, &md, "Markdown")?;
+            }
+            if let Some(ref file) = csv_path {
+                let csv = render_bisect_csv(&res);
+                write_bisect_file(file, &csv, "CSV")?;
             }
             if let Some(ref file) = html_path {
                 let html = render_bisect_html(&res, theme);
-                fs::write(file, &html)
-                    .map_err(|e| format!("failed to write bisect HTML to '{file}': {e}"))?;
+                write_bisect_file(file, &html, "HTML")?;
             }
 
-            if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
-                );
-            } else {
-                println!(
-                    "oa bisect: {} ({}) .. {} ({}) [{} commit(s), {} step(s)]",
-                    res.good_ref,
-                    hash_prefix(&res.good_sha, 10),
-                    res.bad_ref,
-                    hash_prefix(&res.bad_sha, 10),
-                    res.total_commits,
-                    res.steps.len()
-                );
-                if let Some(ref c) = res.culprit {
-                    println!("Culprit : {}  {}", c.short_sha, c.subject);
-                    println!("Author  : {}  ({})", c.author, c.date);
-                    println!(
-                        "Impact  : {:.2} ms -> {:.2} ms ({:+.1}%, {:.2}x, 95% CI [{:.2}x, {:.2}x], p={:.4})",
-                        c.good_median_ms,
-                        c.commit_median_ms,
-                        c.wall_delta_pct,
-                        c.paired_ratio_median,
-                        c.ci95_low,
-                        c.ci95_high,
-                        c.mann_whitney_p
-                    );
-                    if let (Some(g_rss), Some(c_rss), Some(pct)) =
-                        (c.good_peak_rss_kb, c.commit_peak_rss_kb, c.rss_delta_pct)
-                    {
-                        println!("PeakRSS : {g_rss} KiB -> {c_rss} KiB ({pct:+.1}%)");
+            let rendered = match format {
+                BisectFormat::Text => {
+                    let mut text = render_bisect_text(&res);
+                    if let Some(ref file) = markdown_path {
+                        text.push_str(&format!("Markdown: {file}\n"));
                     }
-                } else {
-                    println!("Result  : {}", res.summary);
+                    if let Some(ref file) = csv_path {
+                        text.push_str(&format!("CSV     : {file}\n"));
+                    }
+                    if let Some(ref file) = html_path {
+                        text.push_str(&format!("HTML    : {file}\n"));
+                    }
+                    text
                 }
-                println!("Steps:");
-                for s in &res.steps {
-                    let tag = match s.outcome {
-                        BisectOutcome::Good => "GOOD",
-                        BisectOutcome::Bad => "BAD ",
-                    };
-                    println!(
-                        "  #{} [{}] {} {:>+6.1}% ({:.2} -> {:.2} ms, p={:.4})  {}",
-                        s.step,
-                        tag,
-                        s.short_sha,
-                        s.wall_delta_pct,
-                        s.good_median_ms,
-                        s.commit_median_ms,
-                        s.mann_whitney_p,
-                        s.subject
-                    );
-                }
-                if let Some(ref file) = markdown_path {
-                    println!("Markdown: {file}");
-                }
-                if let Some(ref file) = html_path {
-                    println!("HTML    : {file}");
-                }
+                BisectFormat::Json => format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                ),
+                BisectFormat::Markdown => render_bisect_markdown(&res),
+                BisectFormat::Csv => render_bisect_csv(&res),
+                BisectFormat::Html => render_bisect_html(&res, theme),
+            };
+
+            if let Some(ref file) = out_path {
+                write_bisect_file(file, &rendered, "report")?;
+                println!("Wrote bisect report to {file}");
+            } else {
+                print!("{rendered}");
             }
             Ok(ExitCode::SUCCESS)
         }

@@ -1,6 +1,6 @@
 # oa
 
-If you tell an AI agent to speed something up, you can expect all manner of shenanigans: changing the value being asserted on in tests, "improvements" well within the variability from run to run, regressions on corner cases, big increases in memory consumed to achieve modest improvements. `oa` addresses all these. It is a 1.6 MB Rust binary (`#![forbid(unsafe_code)]`, 2 direct dependencies) which can be used from the command line, as a stdio-based MCP server, and as a GitHub Action. It detects changes to tests and benchmarks (Cheat Guard), requires outputs to match exactly, and profiles Python, Node.js, Go, and native binaries on Linux (`perf` + `LD_PRELOAD` heap tracking) or macOS (`sample`). It interleaves and balances A/B runs, gating both wall time and maximum memory.
+If you tell an AI agent to speed something up, you can expect all manner of shenanigans: changing the value being asserted on in tests, "improvements" well within the variability between individual runs, regressions on corner cases, big increases in memory consumed to achieve modest improvements. `oa` addresses all these. It is a 1.6 MB Rust binary (`#![forbid(unsafe_code)]`, 2 direct dependencies) which can be used from the command line, as a stdio-based MCP server, and as a GitHub Action. It detects changes to tests and benchmarks (Cheat Guard), requires outputs to match exactly, and profiles Python, Node.js, Go, and native binaries on Linux (`perf` + `LD_PRELOAD` heap tracking) or macOS (`sample`). It interleaves and balances A/B runs, gating both wall time and maximum memory.
 
 <img alt="Animated oa demo catching locked-test edits, blocking broken output, and verifying a 6.02x speedup" src="docs/assets/oa-demo-animated.svg" width="880">
 
@@ -106,7 +106,7 @@ oa compare --git-refs v1.0,v1.1,HEAD --bench "cargo run --release" --build "carg
 oa compare "./bin_old input.dat" "./bin_new input.dat" --pairs 15 --check-output --heap-track --diff-svg heap-diff.svg --markdown
 
 # Statistically bisect a git commit range in O(log N) steps (never touches your working tree)
-oa bisect --good v1.0 --bad HEAD --bench "python3 bench.py" --threshold 5 --markdown bisect.md --html bisect.html
+oa bisect --good v1.0 --bad HEAD --bench "python3 bench.py" --threshold 5 --format html --csv bisect.csv -o bisect.html
 
 # Save a portable baseline snapshot on main, inspect or diff snapshots offline, and track trends over time
 oa compare --save-snapshot snapshots/v1.json --label v1.0 -- "python3 bench.py"
@@ -312,7 +312,7 @@ Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`, single-
 | `oa_diff` | `oa diff` | Export the clean unified patch and diff stat between `refs/oa/baseline` and `refs/oa/best` |
 | `oa_compare` | `oa compare` | Standalone interleaved A/B across two commands, `--git <rev>[..<rev2>]`, or portable snapshots (`--save-snapshot`, `--baseline-snapshot`, `--label`) |
 | `oa_compare_matrix` | `oa compare` (3+ / `--git-refs`) | Multi-candidate cyclic round-robin matrix across 2+ commands or git revisions with statistical ranking (`json`, `md`, `csv`, `sarif`, `junit`) |
-| `oa_bisect` | `oa bisect` | Statistical `O(log N)` git regression bisection across `good..bad` using detached shadow worktrees |
+| `oa_bisect` | `oa bisect` | Statistical `O(log N)` git regression bisection across `good..bad` using detached shadow worktrees (`json`, `text`, `md`, `csv`, `html`) |
 | `oa_trend` | `oa trend` | Longitudinal wall-time and Peak RSS trend analysis and regression gating across 2+ saved snapshots (text, JSON, Markdown, CSV, HTML, SARIF, JUnit XML) |
 | `oa_snapshot_diff` | `oa snapshot-diff` | Offline statistical diff of two saved benchmark JSON snapshots without executing commands (text, JSON, Markdown, HTML, JUnit XML, SARIF, CSV, SVG) |
 | `oa_profile_diff` | `oa profile-diff` | Side-by-side hotspot diff across two `oa profile` JSON reports or folded stack files (text, JSON, Markdown, CSV, HTML) |

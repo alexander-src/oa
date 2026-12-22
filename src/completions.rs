@@ -159,6 +159,7 @@ _oa_completions() {
                 snapshot-info) COMPREPLY=( $(compgen -W "text json md markdown csv" -- "${cur}") ) ;;
                 suite) COMPREPLY=( $(compgen -W "text json md markdown csv html sarif junit" -- "${cur}") ) ;;
                 trend) COMPREPLY=( $(compgen -W "text json md markdown csv html sarif junit" -- "${cur}") ) ;;
+                bisect) COMPREPLY=( $(compgen -W "text json md markdown csv html" -- "${cur}") ) ;;
                 profile-diff) COMPREPLY=( $(compgen -W "text json md markdown csv html" -- "${cur}") ) ;;
                 diff) COMPREPLY=( $(compgen -W "patch json stat" -- "${cur}") ) ;;
             esac
@@ -266,7 +267,7 @@ _oa_completions() {
             fi
             ;;
         bisect)
-            COMPREPLY=( $(compgen -W "--good --bad --bench --build --prepare --cleanup --runs --warmup --threshold --alpha --max-rss-regression --check-output --pin-core --timeout --copy --env --markdown --html --theme --path --json --help" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "--good --bad --bench --build --prepare --cleanup --runs --warmup --threshold --alpha --max-rss-regression --check-output --pin-core --timeout --copy --env --format --markdown --csv --html --theme -o --out --path --json --help" -- "${cur}") )
             ;;
         demo)
             COMPREPLY=( $(compgen -W "--json --help" -- "${cur}") )
@@ -656,9 +657,12 @@ _oa() {
                 '--timeout=[Per-run command timeout in seconds (e.g. 30, 500ms)]:secs:' \
                 '*--copy=[Copy untracked file into detached worktrees]:file:_files' \
                 '*--env=[Set environment variable KEY=VAL]:env:' \
+                '--format=[Output format]:format:(text json md markdown csv html)' \
                 '--markdown=[Write Markdown bisection report]:file:_files' \
+                '--csv=[Write RFC 4180 CSV bisection steps]:file:_files' \
                 '--html=[Write self-contained HTML bisection report]:file:_files' \
-                '--theme=[Color theme]:theme:(dark light)' \
+                '--theme=[Color theme]:theme:(auto dark light)' \
+                '(-o --out)'{-o,--out}'=[Write report to FILE]:file:_files' \
                 '--path=[Git repository directory]:directory:_directories' \
                 '--json[Emit raw JSON output]' \
                 '(-h --help)'{-h,--help}'[Show help]'
@@ -1036,9 +1040,12 @@ complete -c oa -n "__fish_seen_subcommand_from bisect" -l pin-core -r -d "Pin ru
 complete -c oa -n "__fish_seen_subcommand_from bisect" -l timeout -r -d "Per-run command timeout in seconds"
 complete -c oa -n "__fish_seen_subcommand_from bisect" -l copy -r -F -d "Copy untracked file into detached worktrees"
 complete -c oa -n "__fish_seen_subcommand_from bisect" -l env -r -d "Set environment variable KEY=VAL"
+complete -c oa -n "__fish_seen_subcommand_from bisect" -l format -x -a "text json md markdown csv html" -d "Output format"
 complete -c oa -n "__fish_seen_subcommand_from bisect" -l markdown -r -F -d "Write Markdown bisection report"
+complete -c oa -n "__fish_seen_subcommand_from bisect" -l csv -r -F -d "Write RFC 4180 CSV bisection steps"
 complete -c oa -n "__fish_seen_subcommand_from bisect" -l html -r -F -d "Write self-contained HTML bisection report"
-complete -c oa -n "__fish_seen_subcommand_from bisect" -l theme -x -a "dark light" -d "Color theme"
+complete -c oa -n "__fish_seen_subcommand_from bisect" -l theme -x -a "auto dark light" -d "Color theme"
+complete -c oa -n "__fish_seen_subcommand_from bisect" -s o -l out -r -F -d "Write report to file"
 complete -c oa -n "__fish_seen_subcommand_from bisect" -l path -r -a "(__fish_complete_directories)" -d "Git repository directory"
 complete -c oa -n "__fish_seen_subcommand_from bisect" -l json -d "Emit raw JSON output"
 complete -c oa -n "__fish_seen_subcommand_from bisect" -s h -l help -d "Show help"
@@ -1128,7 +1135,7 @@ Register-ArgumentCompleter -Native -CommandName oa -ScriptBlock {
         'snapshot-info' = @('--sort-by', '--sort', '--format', '--csv', '-o', '--out', '--json', '--help')
         'suite'         = @('--init', '--force', '--list', '--config', '--filter', '--tag', '--dry-run', '--fail-fast', '--summary', '--timeout', '--prepare', '--cleanup', '--save-snapshots', '--format', '--csv', '--html', '--sarif', '--junit', '--theme', '-o', '--out', '--json', '--help')
         'trend'        = @('--sort', '--metric', '--threshold', '--alpha', '--fail-on-regression', '--format', '--csv', '--html', '--sarif', '--junit', '--theme', '-o', '--out', '--json', '--help')
-        'bisect'       = @('--good', '--bad', '--bench', '--build', '--prepare', '--cleanup', '--runs', '--warmup', '--threshold', '--alpha', '--max-rss-regression', '--check-output', '--pin-core', '--timeout', '--copy', '--env', '--markdown', '--html', '--theme', '--path', '--json', '--help')
+        'bisect'       = @('--good', '--bad', '--bench', '--build', '--prepare', '--cleanup', '--runs', '--warmup', '--threshold', '--alpha', '--max-rss-regression', '--check-output', '--pin-core', '--timeout', '--copy', '--env', '--format', '--markdown', '--csv', '--html', '--theme', '-o', '--out', '--path', '--json', '--help')
         'demo'         = @('--json', '--help')
         'doctor'       = @('--json', '--help')
         'setup'        = @('--agent', '--dry-run', '--json', '--yes', '--help')

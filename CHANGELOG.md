@@ -2,6 +2,13 @@
 
 All notable changes to `oa` are documented in this file.
 
+## [0.21.0] - 2026-12-22
+
+### Complete `--format`, `--csv`, and `-o/--out` parity for `oa bisect`
+- Added `BisectFormat` (`text`, `json`, `md`/`markdown`, `csv`, `html`), `render_bisect_text`, and strict RFC 4180 `render_bisect_csv` (with non-finite float guards and `escape_csv_field`) to `src/bisect.rs`.
+- Added `--format <text|json|md|csv|html>`, `--csv <FILE>`, and `-o`/`--out <FILE>` to `oa bisect` in `src/main.rs` (creating missing parent directories across `--markdown`, `--csv`, `--html`, and `-o`/`--out`), and wired `format` and `theme` into MCP tool `oa_bisect` (`src/mcp.rs`).
+- Updated CLI help, all 4 shell completions (`bash`, `zsh`, `fish`, `powershell`), the `oa(1)` man page, `README.md`, and tests (`tests/cli_e2e.rs`, `tests/mcp_protocol.rs`).
+
 ## [0.20.0] - 2026-12-17
 
 ### Per-run `--cleanup` hook across CLI, `oa.toml` suite, and MCP

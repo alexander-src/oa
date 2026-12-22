@@ -4,12 +4,16 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use crate::benchgen::{generate_benchmark, BenchGenParams};
-use crate::bisect::{bisect_regression, BisectParams};
+use crate::bisect::{
+    bisect_regression, render_bisect_csv, render_bisect_markdown, render_bisect_text, BisectFormat,
+    BisectParams,
+};
 use crate::discover::discover_repo;
 use crate::doctor::run_doctor;
 use crate::guard::EquivalencePolicy;
 use crate::html::{
-    render_compare_html, render_profile_diff_html, render_suite_html, render_trend_html,
+    render_bisect_html, render_compare_html, render_profile_diff_html, render_suite_html,
+    render_trend_html,
 };
 use crate::junit::{
     render_compare_junit, render_matrix_junit, render_suite_junit, render_trend_junit,
@@ -394,7 +398,9 @@ fn tool_schemas() -> Value {
                     "alpha": { "type": "number", "description": "Mann-Whitney U two-sided alpha threshold (default 0.05)." },
                     "pin_core": { "type": "integer" },
                     "timeout_secs": { "type": "number", "description": "Optional per-run command timeout in seconds (must be > 0)." },
-                    "check_output": { "type": "boolean", "description": "Flag stdout SHA-256 divergence from good as a regression." }
+                    "check_output": { "type": "boolean", "description": "Flag stdout SHA-256 divergence from good as a regression." },
+                    "format": { "type": "string", "enum": ["json", "text", "md", "csv", "html"], "description": "Output format (default json)." },
+                    "theme": { "type": "string", "enum": ["dark", "light"], "description": "HTML color theme when format is 'html' (default dark)." }
                 },
                 "required": ["good", "bad", "bench"]
             }
@@ -1127,6 +1133,14 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
             let env_vars = env_map_arg(args);
             let prepare_cmd = optional_prepare_arg(args)?;
             let cleanup_cmd = optional_cleanup_arg(args)?;
+            let format = match str_arg(args, "format") {
+                Some(f) => BisectFormat::parse_str(&f)?,
+                None => BisectFormat::Json,
+            };
+            let theme = match str_arg(args, "theme") {
+                Some(t) => SvgTheme::parse_str(&t)?,
+                None => SvgTheme::Dark,
+            };
 
             let res = bisect_regression(BisectParams {
                 path: str_arg(args, "path"),
@@ -1146,7 +1160,13 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 pin_core,
                 check_output,
             })?;
-            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+            match format {
+                BisectFormat::Json => serde_json::to_string_pretty(&res).map_err(|e| e.to_string()),
+                BisectFormat::Text => Ok(render_bisect_text(&res)),
+                BisectFormat::Markdown => Ok(render_bisect_markdown(&res)),
+                BisectFormat::Csv => Ok(render_bisect_csv(&res)),
+                BisectFormat::Html => Ok(render_bisect_html(&res, theme)),
+            }
         }
         "oa_trend" => {
             let paths = str_vec_arg(args, "paths");
