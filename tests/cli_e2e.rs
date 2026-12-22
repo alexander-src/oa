@@ -1882,7 +1882,7 @@ print(json.dumps({
 
     let tmp = TempDir::new("junit_cli");
     tmp.write("fast.py", "print(42)\n");
-    tmp.write("slow.py", "import time\ntime.sleep(0.15)\nprint(42)\n");
+    tmp.write("slow.py", "import time\ntime.sleep(0.35)\nprint(42)\n");
     tmp.write("diff.py", "print(99)\n");
     let path_flag = format!("--path={}", tmp.path_str());
     let fast_cmd = format!("{py} fast.py");
