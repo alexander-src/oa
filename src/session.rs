@@ -1734,6 +1734,270 @@ pub fn get_ledger(path: Option<&str>) -> Result<LedgerResponse, String> {
     build_ledger_from_parts(&root, &config, &baseline, true, true)
 }
 
+/// Output format supported by `oa ledger` and `oa_ledger`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LedgerFormat {
+    #[default]
+    Text,
+    Json,
+    Markdown,
+    Csv,
+}
+
+impl LedgerFormat {
+    /// Parses a CLI or MCP `--format` string for `oa ledger`.
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "text" | "table" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            "md" | "markdown" => Ok(Self::Markdown),
+            "csv" => Ok(Self::Csv),
+            other => Err(format!(
+                "invalid --format '{other}' for ledger: expected text, json, md, markdown, or csv"
+            )),
+        }
+    }
+}
+
+/// Decision filter for `oa ledger` and `oa_ledger`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LedgerDecision {
+    #[default]
+    All,
+    Kept,
+    Reverted,
+}
+
+impl LedgerDecision {
+    /// Parses a CLI or MCP `--decision` string for `oa ledger`.
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "keep" | "kept" => Ok(Self::Kept),
+            "revert" | "reverted" => Ok(Self::Reverted),
+            other => Err(format!(
+                "invalid --decision '{other}' for ledger: expected all, keep, or revert"
+            )),
+        }
+    }
+}
+
+/// Query filters applied to an optimization experiment ledger.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LedgerQuery {
+    pub decision: LedgerDecision,
+    pub pareto_only: bool,
+    pub limit: Option<usize>,
+}
+
+/// Filters `LedgerResponse` entries by decision, Pareto membership, and row cap while preserving
+/// session-level baseline, best, and aggregate counts.
+pub fn filter_ledger_response(res: &LedgerResponse, query: &LedgerQuery) -> LedgerResponse {
+    if query.decision == LedgerDecision::All && !query.pareto_only && query.limit.is_none() {
+        return res.clone();
+    }
+    let pareto_ids: std::collections::HashSet<u32> =
+        res.pareto_frontier_ids.iter().copied().collect();
+    let mut entries: Vec<LedgerEntry> = res
+        .entries
+        .iter()
+        .filter(|e| match query.decision {
+            LedgerDecision::All => true,
+            LedgerDecision::Kept => e.action == "KEPT",
+            LedgerDecision::Reverted => e.action == "REVERTED",
+        })
+        .filter(|e| !query.pareto_only || pareto_ids.contains(&e.id))
+        .cloned()
+        .collect();
+    if let Some(lim) = query.limit {
+        entries.truncate(lim);
+    }
+    let dead_ends = entries
+        .iter()
+        .filter(|e| e.action == "REVERTED")
+        .map(|e| {
+            let why = e.dead_end.as_deref().unwrap_or("reverted");
+            format!("#{} ({}): {}", e.id, e.hypothesis, why)
+        })
+        .collect();
+    LedgerResponse {
+        repo_root: res.repo_root.clone(),
+        baseline_commit: res.baseline_commit.clone(),
+        best_commit: res.best_commit.clone(),
+        baseline_median_ms: res.baseline_median_ms,
+        best_median_ms: res.best_median_ms,
+        cumulative_speedup: res.cumulative_speedup,
+        total_experiments: res.total_experiments,
+        kept_count: res.kept_count,
+        reverted_count: res.reverted_count,
+        entries,
+        pareto_frontier_ids: res.pareto_frontier_ids.clone(),
+        dead_ends,
+    }
+}
+
+/// Renders an experiment ledger in concise human-readable text format.
+pub fn render_ledger_text(res: &LedgerResponse) -> String {
+    let mut out = String::with_capacity(256 + res.entries.len() * 80);
+    let _ = writeln!(
+        out,
+        "oa ledger: {:.2} ms -> {:.2} ms ({:.2}x cumulative, {} kept / {} reverted)",
+        res.baseline_median_ms,
+        res.best_median_ms,
+        res.cumulative_speedup,
+        res.kept_count,
+        res.reverted_count
+    );
+    for e in &res.entries {
+        let _ = write!(out, "  #{:<2} {:<8} ", e.id, e.action);
+        match e.speedup_vs_prev {
+            Some(v) if v.is_finite() => {
+                let _ = write!(out, "{v:>5.2}x");
+            }
+            _ => out.push_str("     -"),
+        }
+        let _ = writeln!(out, "  {}", e.hypothesis);
+    }
+    out
+}
+
+/// Renders an experiment ledger (including Pareto frontier markers and dead ends) as Markdown.
+pub fn render_ledger_markdown(res: &LedgerResponse) -> String {
+    let mut out = String::with_capacity(512 + res.entries.len() * 140);
+    let pareto_ids: std::collections::HashSet<u32> =
+        res.pareto_frontier_ids.iter().copied().collect();
+    let _ = writeln!(out, "# oa Optimization Ledger\n");
+    let _ = writeln!(
+        out,
+        "- Baseline -> Best: `{:.2} ms` -> `{:.2} ms` (`{:.2}x` cumulative)",
+        res.baseline_median_ms, res.best_median_ms, res.cumulative_speedup
+    );
+    let _ = writeln!(
+        out,
+        "- Experiments: `{}` shown of `{}` total (`{}` kept, `{}` reverted)",
+        res.entries.len(),
+        res.total_experiments,
+        res.kept_count,
+        res.reverted_count
+    );
+    if res.pareto_frontier_ids.is_empty() {
+        let _ = writeln!(out, "- Pareto frontier: none");
+    } else {
+        let ids: Vec<String> = res
+            .pareto_frontier_ids
+            .iter()
+            .map(|id| format!("#{id}"))
+            .collect();
+        let _ = writeln!(out, "- Pareto frontier: `{}`", ids.join(", "));
+    }
+    let _ = writeln!(
+        out,
+        "\n| ID | Action | Verdict | Pareto | Speedup | Total Gain | Median (ms) | Peak RSS (KiB) | Files | Hypothesis |"
+    );
+    let _ = writeln!(
+        out,
+        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |"
+    );
+    for e in &res.entries {
+        let pareto_mark = if pareto_ids.contains(&e.id) {
+            "yes"
+        } else {
+            "-"
+        };
+        let step_gain = match e.speedup_vs_prev {
+            Some(v) if v.is_finite() => format!("{v:.2}x"),
+            _ => "-".to_string(),
+        };
+        let total_gain = match e.speedup_vs_baseline {
+            Some(v) if v.is_finite() => format!("{v:.2}x"),
+            _ => "-".to_string(),
+        };
+        let median = match e.candidate_median_ms {
+            Some(v) if v.is_finite() => format!("{v:.2}"),
+            _ => "-".to_string(),
+        };
+        let rss = e
+            .candidate_peak_rss_kb
+            .map(|kb| kb.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let _ = write!(
+            out,
+            "| #{} | {} | {} | {} | {} | {} | {} | {} | ",
+            e.id,
+            escape_md_table_cell(&e.action),
+            escape_md_table_cell(&e.verdict),
+            pareto_mark,
+            step_gain,
+            total_gain,
+            median,
+            rss,
+        );
+        write_md_files_code_span(&mut out, &e.changed_files);
+        out.push_str(" | ");
+        write_md_table_cell(&mut out, &e.hypothesis);
+        out.push_str(" |\n");
+    }
+    if !res.dead_ends.is_empty() {
+        let _ = writeln!(out, "\n## Ruled-Out Dead Ends\n");
+        for d in &res.dead_ends {
+            let _ = writeln!(out, "- {}", collapse_md_newlines(d));
+        }
+    }
+    out
+}
+
+/// Renders an experiment ledger as strict RFC 4180 CSV with non-finite float guards.
+pub fn render_ledger_csv(res: &LedgerResponse) -> String {
+    let mut out = String::with_capacity(256 + res.entries.len() * 180);
+    let pareto_ids: std::collections::HashSet<u32> =
+        res.pareto_frontier_ids.iter().copied().collect();
+    out.push_str(
+        "id,timestamp_unix,action,verdict,pareto,speedup_vs_prev,speedup_vs_baseline,ci95_low,ci95_high,mann_whitney_p,candidate_median_ms,candidate_peak_rss_kb,commit,stdout_sha256,changed_files,hypothesis,dead_end\n",
+    );
+    for e in &res.entries {
+        let _ = write!(out, "{},{},", e.id, e.timestamp_unix);
+        write_csv_field(&mut out, &e.action);
+        out.push(',');
+        write_csv_field(&mut out, &e.verdict);
+        let _ = write!(out, ",{},", pareto_ids.contains(&e.id));
+        write_csv_opt_f64(&mut out, e.speedup_vs_prev, 4);
+        out.push(',');
+        write_csv_opt_f64(&mut out, e.speedup_vs_baseline, 4);
+        out.push(',');
+        write_csv_opt_f64(&mut out, e.ci95_low, 4);
+        out.push(',');
+        write_csv_opt_f64(&mut out, e.ci95_high, 4);
+        out.push(',');
+        write_csv_opt_f64(&mut out, e.mann_whitney_p, 6);
+        out.push(',');
+        write_csv_opt_f64(&mut out, e.candidate_median_ms, 4);
+        out.push(',');
+        if let Some(kb) = e.candidate_peak_rss_kb {
+            let _ = write!(out, "{kb}");
+        }
+        out.push(',');
+        if let Some(commit) = e.commit.as_deref() {
+            write_csv_field(&mut out, commit);
+        }
+        out.push(',');
+        if let Some(sha) = e.stdout_sha256.as_deref() {
+            write_csv_field(&mut out, sha);
+        }
+        out.push(',');
+        if !e.changed_files.is_empty() {
+            write_csv_field(&mut out, &e.changed_files.join(";"));
+        }
+        out.push(',');
+        write_csv_field(&mut out, &e.hypothesis);
+        out.push(',');
+        if let Some(dead) = e.dead_end.as_deref() {
+            write_csv_field(&mut out, dead);
+        }
+        out.push('\n');
+    }
+    out
+}
+
 fn collapse_md_newlines(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_space = false;
@@ -5723,5 +5987,96 @@ mod tests {
                 "pareto skyline mismatch on random trial {trial}"
             );
         }
+    }
+
+    #[test]
+    fn ledger_filtering_and_markdown_csv_rendering_handle_special_chars() {
+        assert_eq!(LedgerFormat::parse_str("md"), Ok(LedgerFormat::Markdown));
+        assert_eq!(LedgerFormat::parse_str("CSV"), Ok(LedgerFormat::Csv));
+        assert!(LedgerFormat::parse_str("xml").is_err());
+        assert_eq!(LedgerDecision::parse_str("kept"), Ok(LedgerDecision::Kept));
+        assert_eq!(
+            LedgerDecision::parse_str("revert"),
+            Ok(LedgerDecision::Reverted)
+        );
+        assert!(LedgerDecision::parse_str("other").is_err());
+
+        let ledger = LedgerResponse {
+            repo_root: "/tmp/repo".into(),
+            baseline_commit: "aaa".into(),
+            best_commit: "bbb".into(),
+            baseline_median_ms: 100.0,
+            best_median_ms: 50.0,
+            cumulative_speedup: 2.0,
+            total_experiments: 2,
+            kept_count: 1,
+            reverted_count: 1,
+            entries: vec![
+                LedgerEntry {
+                    id: 1,
+                    timestamp_unix: 10,
+                    action: "KEPT".into(),
+                    verdict: "KeepRecommended".into(),
+                    hypothesis: "fast|path, \"v1\"".into(),
+                    dead_end: None,
+                    commit: Some("bbb".into()),
+                    changed_files: vec!["src/lib.rs".into()],
+                    speedup_vs_prev: Some(2.0),
+                    speedup_vs_baseline: Some(2.0),
+                    ci95_low: Some(1.8),
+                    ci95_high: Some(2.2),
+                    mann_whitney_p: Some(0.0001),
+                    candidate_median_ms: Some(50.0),
+                    candidate_peak_rss_kb: Some(4096),
+                    stdout_sha256: Some("abc".into()),
+                },
+                LedgerEntry {
+                    id: 2,
+                    timestamp_unix: 20,
+                    action: "REVERTED".into(),
+                    verdict: "Noise".into(),
+                    hypothesis: "bad idea".into(),
+                    dead_end: Some("0.98x\nnoise".into()),
+                    commit: None,
+                    changed_files: vec![],
+                    speedup_vs_prev: Some(f64::NAN),
+                    speedup_vs_baseline: Some(0.98),
+                    ci95_low: None,
+                    ci95_high: None,
+                    mann_whitney_p: None,
+                    candidate_median_ms: Some(102.0),
+                    candidate_peak_rss_kb: Some(5000),
+                    stdout_sha256: None,
+                },
+            ],
+            pareto_frontier_ids: vec![1],
+            dead_ends: vec!["#2 (bad idea): 0.98x\nnoise".into()],
+        };
+
+        let only_kept = filter_ledger_response(
+            &ledger,
+            &LedgerQuery {
+                decision: LedgerDecision::Kept,
+                pareto_only: true,
+                limit: Some(1),
+            },
+        );
+        assert_eq!(only_kept.entries.len(), 1);
+        assert_eq!(only_kept.entries[0].id, 1);
+        assert!(only_kept.dead_ends.is_empty());
+
+        let md = render_ledger_markdown(&ledger);
+        assert!(md.contains("fast\\|path, \"v1\""));
+        assert!(md.contains("## Ruled-Out Dead Ends"));
+        assert!(md.contains("- #2 (bad idea): 0.98x noise"));
+
+        let csv = render_ledger_csv(&ledger);
+        assert!(csv.contains("\"fast|path, \"\"v1\"\"\""));
+        assert!(!csv.contains(",NaN,"));
+        assert!(csv.contains("\"0.98x\nnoise\""));
+
+        let text = render_ledger_text(&ledger);
+        assert!(text
+            .contains("oa ledger: 100.00 ms -> 50.00 ms (2.00x cumulative, 1 kept / 1 reverted)"));
     }
 }

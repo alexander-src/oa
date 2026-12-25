@@ -307,7 +307,7 @@ Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`, single-
 | `oa_checkpoint` | `oa checkpoint` | Advance `refs/oa/best` on verified wins or revert working tree and log dead ends |
 | `oa_verify` | `oa verify` | Fresh end-to-end verification of `HEAD` vs `refs/oa/baseline` with CI exit code and badge |
 | `oa_status` | `oa status` | Live session metric, cumulative gain, Cheat Guard lock health, dirty files, diff stat |
-| `oa_ledger` | `oa ledger` | Inspect experiment history, Pareto frontier IDs, and ruled-out dead ends |
+| `oa_ledger` | `oa ledger` | Filter/export experiment history (`--decision`, `--pareto`, `--limit`, `text\|json\|md\|csv`) |
 | `oa_report` | `oa report` | Export Markdown, JSON, dark/light SVG, offline HTML, RFC 4180 CSV, SARIF 2.1.0, or JUnit XML (`--format md\|json\|svg\|html\|csv\|sarif\|junit`) |
 | `oa_diff` | `oa diff` | Export the clean unified patch and diff stat between `refs/oa/baseline` and `refs/oa/best` |
 | `oa_compare` | `oa compare` | Standalone interleaved A/B across two commands, `--git <rev>[..<rev2>]`, or portable snapshots (`--save-snapshot`, `--baseline-snapshot`, `--label`) |

@@ -3850,3 +3850,143 @@ print(payload)
         );
     }
 }
+
+#[test]
+fn cli_ledger_filters_formats_and_writes_csv_and_markdown_files() {
+    let dir = TempDir::new("ledger_formats");
+    dir.init_git_repo();
+    let py = python_bin();
+
+    dir.write(
+        "work.py",
+        "import sys\nval = sum(i * i for i in range(1000))\nprint(val)\n",
+    );
+    dir.git(&["add", "work.py"]);
+    dir.git(&["commit", "-m", "add work.py"]);
+
+    let bench_cmd = format!("{py} work.py");
+    let init = run_oa(&[
+        "init",
+        "--path",
+        &dir.path.to_string_lossy(),
+        "--bench",
+        &bench_cmd,
+        "--pairs",
+        "3",
+        "--warmup",
+        "0",
+        "--json",
+    ]);
+    assert!(
+        init.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    dir.write("work.py", "import sys\nprint(332833500)\n");
+    let eval_keep = run_oa(&[
+        "evaluate",
+        "--path",
+        &dir.path.to_string_lossy(),
+        "--pairs",
+        "3",
+        "--warmup",
+        "0",
+        "--json",
+    ]);
+    assert!(
+        eval_keep.status.success(),
+        "evaluate before keep failed: {}",
+        String::from_utf8_lossy(&eval_keep.stderr)
+    );
+    let cp_keep = run_oa(&[
+        "checkpoint",
+        "--path",
+        &dir.path.to_string_lossy(),
+        "--keep",
+        "--force",
+        "--hypothesis",
+        "precompute sum, \"fast\"",
+        "--json",
+    ]);
+    assert!(
+        cp_keep.status.success(),
+        "checkpoint keep failed: {}",
+        String::from_utf8_lossy(&cp_keep.stderr)
+    );
+
+    let cp_rev = run_oa(&[
+        "checkpoint",
+        "--path",
+        &dir.path.to_string_lossy(),
+        "--revert",
+        "--hypothesis",
+        "try | pipe\nvariant",
+        "--dead-end",
+        "slower path",
+        "--json",
+    ]);
+    assert!(
+        cp_rev.status.success(),
+        "checkpoint revert failed: {}",
+        String::from_utf8_lossy(&cp_rev.stderr)
+    );
+
+    // Filter kept + pareto and write Markdown to nested output path
+    let md_out = dir.path.join("reports/ledger.md");
+    let csv_sidecar = dir.path.join("reports/ledger.csv");
+    let res_md = run_oa(&[
+        "ledger",
+        "--path",
+        &dir.path.to_string_lossy(),
+        "--kept",
+        "--pareto",
+        "--limit",
+        "1",
+        "--format",
+        "md",
+        "--csv",
+        &csv_sidecar.to_string_lossy(),
+        "--out",
+        &md_out.to_string_lossy(),
+    ]);
+    assert!(
+        res_md.status.success(),
+        "ledger md failed: stderr={}",
+        String::from_utf8_lossy(&res_md.stderr)
+    );
+    let md_text = fs::read_to_string(&md_out).unwrap();
+    assert!(md_text.contains("# oa Optimization Ledger"));
+    assert!(md_text.contains("precompute sum, \"fast\""));
+    assert!(!md_text.contains("slower path"));
+
+    let csv_text = fs::read_to_string(&csv_sidecar).unwrap();
+    assert!(csv_text.starts_with("id,timestamp_unix,action,verdict,pareto,"));
+    assert!(csv_text.contains("\"precompute sum, \"\"fast\"\"\""));
+    assert!(!csv_text.contains("variant"));
+
+    // Filter reverted in CSV format to stdout
+    let res_rev = run_oa(&[
+        "ledger",
+        "--path",
+        &dir.path.to_string_lossy(),
+        "--reverted",
+        "--format",
+        "csv",
+    ]);
+    assert!(res_rev.status.success());
+    let rev_csv = String::from_utf8_lossy(&res_rev.stdout);
+    assert!(rev_csv.contains("REVERTED"));
+    assert!(rev_csv.contains("\"try | pipe\nvariant\""));
+    assert!(!rev_csv.contains("precompute sum"));
+
+    // Invalid --limit 0 returns error exit code
+    let bad = run_oa(&[
+        "ledger",
+        "--path",
+        &dir.path.to_string_lossy(),
+        "--limit",
+        "0",
+    ]);
+    assert!(!bad.status.success());
+}

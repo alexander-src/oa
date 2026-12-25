@@ -404,6 +404,53 @@ fn mcp_ndjson_roundtrip_and_tools() {
     );
     assert_eq!(ledger_tool["result"]["isError"], false);
 
+    let ledger_md_tool = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 61,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_ledger",
+                "arguments": {
+                    "path": dir.to_string_lossy(),
+                    "format": "markdown",
+                    "decision": "keep",
+                    "limit": 1
+                }
+            }
+        }),
+    );
+    assert_eq!(ledger_md_tool["result"]["isError"], false);
+    assert!(ledger_md_tool["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("# oa Optimization Ledger"));
+
+    let ledger_csv_tool = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 62,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_ledger",
+                "arguments": {
+                    "path": dir.to_string_lossy(),
+                    "format": "csv",
+                    "pareto_only": true
+                }
+            }
+        }),
+    );
+    assert_eq!(ledger_csv_tool["result"]["isError"], false);
+    assert!(ledger_csv_tool["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("id,timestamp_unix,action,verdict,pareto,"));
+
     // 6. Call oa_report for markdown, json, svg, and invalid format
     let report_md = send_recv(
         &mut stdin,

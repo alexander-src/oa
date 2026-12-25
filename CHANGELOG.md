@@ -2,6 +2,13 @@
 
 All notable changes to `oa` are documented in this file.
 
+## [0.22.0] - 2026-12-25
+
+### Filtered `oa ledger` queries and CSV/Markdown/file export parity
+- Added `--format <text|json|md|markdown|csv>`, `--decision <all|keep|revert>` (`--kept`, `--reverted`), `--pareto`, `--limit <N>`, `--csv <FILE>`, and `-o`/`--out <FILE>` to `oa ledger` (`LedgerFormat`, `LedgerDecision`, `LedgerQuery`, `filter_ledger_response`, `render_ledger_text`, `render_ledger_markdown`, `render_ledger_csv` in `src/session.rs` and `src/main.rs`).
+- Added optional `format`, `decision`, `pareto_only`, and `limit` parameters to MCP tool `oa_ledger` in `src/mcp.rs` while keeping default full-JSON output backward-compatible.
+- Updated CLI help, all 4 shell completions (`bash`, `zsh`, `fish`, `powershell`), the `oa(1)` man page, `README.md`, and integration tests (`tests/cli_e2e.rs`, `tests/mcp_protocol.rs`).
+
 ## [0.21.0] - 2026-12-22
 
 ### Complete `--format`, `--csv`, and `-o/--out` parity for `oa bisect`

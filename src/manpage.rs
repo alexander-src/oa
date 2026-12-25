@@ -4,7 +4,7 @@ pub fn generate_manpage() -> String {
     MANPAGE_TEMPLATE.replace("{{VERSION}}", version)
 }
 
-const MANPAGE_TEMPLATE: &str = r#".TH OA 1 "2026-12-22" "oa {{VERSION}}" "User Commands"
+const MANPAGE_TEMPLATE: &str = r#".TH OA 1 "2026-12-25" "oa {{VERSION}}" "User Commands"
 .SH NAME
 oa \- Optimize Anything: cross-language profiling, equivalence-gated benchmarking, regression bisection, and MCP harness
 .SH SYNOPSIS
@@ -207,8 +207,20 @@ Exits non-zero (code 2) if any gate fails.
 .B status [\-\-path \fIDIR\fR] [\-\-json]
 Inspect live session status, cumulative gain, Peak RSS delta, Cheat Guard lock health, dirty files vs best, and diff stat vs baseline.
 .TP
-.B ledger [\-\-path \fIDIR\fR] [\-\-json]
-Inspect the full experiment ledger, Pareto frontier IDs, cumulative speedup, and ruled-out dead ends.
+.B ledger [OPTIONS]
+Inspect or export the optimization experiment ledger, Pareto frontier IDs, cumulative speedup, and ruled-out dead ends.
+Supports
+.BR \-\-format " (" text|json|md|markdown|csv ),
+.BR \-\-decision " (" all|keep|revert ),
+.BR \-\-kept ,
+.BR \-\-reverted ,
+.BR \-\-pareto ,
+.BR \-\-limit ,
+.BR \-\-csv ,
+.BR \-o / \-\-out ,
+.BR \-\-path ,
+and
+.BR \-\-json .
 .TP
 .B report [OPTIONS]
 Generate a session optimization report in Markdown

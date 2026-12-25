@@ -209,7 +209,7 @@ _oa_completions() {
             COMPREPLY=( $(compgen -W "--keep --revert --hypothesis --dead-end --force --path --json --help" -- "${cur}") )
             ;;
         ledger)
-            COMPREPLY=( $(compgen -W "--path --json --help" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "--format --decision --kept --reverted --pareto --limit --csv -o --out --path --json --help" -- "${cur}") )
             ;;
         report)
             COMPREPLY=( $(compgen -W "--format --theme --svg --html --csv --sarif --junit -o --out --path --help" -- "${cur}") )
@@ -410,7 +410,21 @@ _oa() {
                 '--json[Emit raw JSON output]' \
                 '(-h --help)'{-h,--help}'[Show help]'
             ;;
-        ledger|status|discover)
+        ledger)
+            _arguments \
+                '--format=[Output format]:format:(text json md markdown csv)' \
+                '--decision=[Filter by checkpoint action]:decision:(all keep revert)' \
+                '--kept[Shortcut for --decision keep]' \
+                '--reverted[Shortcut for --decision revert]' \
+                '--pareto[Keep only Pareto-frontier experiments]' \
+                '--limit=[Maximum entries]:count:' \
+                '--csv=[Write RFC 4180 CSV ledger to file]:file:_files' \
+                '(-o --out)'{-o,--out}'=[Write output to file]:file:_files' \
+                '--path=[Target repository directory]:directory:_directories' \
+                '--json[Shortcut for --format json]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        status|discover)
             _arguments \
                 '--path=[Target repository directory]:directory:_directories' \
                 '--json[Emit raw JSON output]' \
@@ -810,6 +824,14 @@ complete -c oa -n "__fish_seen_subcommand_from checkpoint" -l json -d "Emit raw 
 complete -c oa -n "__fish_seen_subcommand_from checkpoint" -s h -l help -d "Show help"
 
 # ledger / status / discover
+complete -c oa -n "__fish_seen_subcommand_from ledger" -l format -x -a "text json md markdown csv" -d "Output format"
+complete -c oa -n "__fish_seen_subcommand_from ledger" -l decision -x -a "all keep revert" -d "Filter by checkpoint action"
+complete -c oa -n "__fish_seen_subcommand_from ledger" -l kept -d "Shortcut for --decision keep"
+complete -c oa -n "__fish_seen_subcommand_from ledger" -l reverted -d "Shortcut for --decision revert"
+complete -c oa -n "__fish_seen_subcommand_from ledger" -l pareto -d "Keep only Pareto-frontier experiments"
+complete -c oa -n "__fish_seen_subcommand_from ledger" -l limit -r -d "Maximum entries"
+complete -c oa -n "__fish_seen_subcommand_from ledger" -l csv -r -F -d "Write RFC 4180 CSV ledger to file"
+complete -c oa -n "__fish_seen_subcommand_from ledger" -s o -l out -r -F -d "Write output to file"
 complete -c oa -n "__fish_seen_subcommand_from ledger status discover" -l path -r -a "(__fish_complete_directories)" -d "Target repository directory"
 complete -c oa -n "__fish_seen_subcommand_from ledger status discover" -l json -d "Emit raw JSON output"
 complete -c oa -n "__fish_seen_subcommand_from ledger status discover" -s h -l help -d "Show help"
@@ -1126,7 +1148,7 @@ Register-ArgumentCompleter -Native -CommandName oa -ScriptBlock {
         'checkpoint'   = @('--keep', '--revert', '--hypothesis', '--dead-end', '--force', '--path', '--json', '--help')
         'verify'       = @('--metric', '--max-rss-regression', '--max-wall-regression', '--pairs', '--warmup', '--min-speedup', '--alpha', '--timeout', '--path', '--json', '--help')
         'status'       = @('--path', '--json', '--help')
-        'ledger'       = @('--path', '--json', '--help')
+        'ledger'       = @('--format', '--decision', '--kept', '--reverted', '--pareto', '--limit', '--csv', '-o', '--out', '--path', '--json', '--help')
         'report'       = @('--format', '--theme', '--svg', '--html', '--csv', '--sarif', '--junit', '-o', '--out', '--path', '--help')
         'diff'         = @('--format', '--out', '--patch', '--stat', '--path', '--json', '--help')
         'clean'        = @('--refs', '--path', '--json', '--help')

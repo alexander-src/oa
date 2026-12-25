@@ -27,12 +27,14 @@ use crate::runner::{
 };
 use crate::session::{
     checkpoint_session, clean_session, compare_commands_with_snapshot, compare_git_matrix,
-    compare_git_revs_with_snapshot, compare_matrix, evaluate_session, export_diff, get_ledger,
-    init_session, profile_session, render_compare_csv, render_compare_markdown_with_footer,
-    render_compare_sarif, render_markdown_report, render_matrix_markdown_with_footer,
-    render_matrix_sarif, render_matrix_summary_csv, render_svg_report, session_status,
-    verify_session, CheckpointAction, CheckpointParams, CompareGitMatrixParams, CompareGitParams,
-    CompareMatrixParams, CompareParams, EvaluateParams, InitParams, MetricTarget, ProfileParams,
+    compare_git_revs_with_snapshot, compare_matrix, evaluate_session, export_diff,
+    filter_ledger_response, get_ledger, init_session, profile_session, render_compare_csv,
+    render_compare_markdown_with_footer, render_compare_sarif, render_ledger_csv,
+    render_ledger_markdown, render_ledger_text, render_markdown_report,
+    render_matrix_markdown_with_footer, render_matrix_sarif, render_matrix_summary_csv,
+    render_svg_report, session_status, verify_session, CheckpointAction, CheckpointParams,
+    CompareGitMatrixParams, CompareGitParams, CompareMatrixParams, CompareParams, EvaluateParams,
+    InitParams, LedgerDecision, LedgerFormat, LedgerQuery, MetricTarget, ProfileParams,
     VerifyParams,
 };
 use crate::suite::{
@@ -281,11 +283,15 @@ fn tool_schemas() -> Value {
         }),
         json!({
             "name": "oa_ledger",
-            "description": "Return the full optimization experiment ledger, Pareto frontier IDs, cumulative speedup, and ruled-out dead ends.",
+            "description": "Return the optimization experiment ledger, Pareto frontier IDs, cumulative speedup, and ruled-out dead ends, with optional decision/Pareto filtering and format export.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string" }
+                    "path": { "type": "string" },
+                    "format": { "type": "string", "enum": ["json", "text", "markdown", "md", "csv"], "description": "Output format (default json)." },
+                    "decision": { "type": "string", "enum": ["all", "keep", "revert"], "description": "Filter ledger entries by decision (default all)." },
+                    "pareto_only": { "type": "boolean", "description": "Keep only Pareto-frontier experiments." },
+                    "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of entries to return." }
                 }
             }
         }),
@@ -759,8 +765,48 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
         }
         "oa_ledger" => {
             let path = str_arg(args, "path");
-            let res = get_ledger(path.as_deref())?;
-            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+            let format = match str_arg(args, "format") {
+                Some(f) => LedgerFormat::parse_str(&f)?,
+                None => LedgerFormat::Json,
+            };
+            let decision = match str_arg(args, "decision") {
+                Some(d) => LedgerDecision::parse_str(&d)?,
+                None => LedgerDecision::All,
+            };
+            let pareto_only = args
+                .get("pareto_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let limit = match args.get("limit") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let n = v
+                        .as_u64()
+                        .and_then(|u| usize::try_from(u).ok())
+                        .ok_or_else(|| "limit must be a positive integer".to_string())?;
+                    if n == 0 {
+                        return Err("limit must be at least 1".to_string());
+                    }
+                    Some(n)
+                }
+            };
+            let raw = get_ledger(path.as_deref())?;
+            let filtered = filter_ledger_response(
+                &raw,
+                &LedgerQuery {
+                    decision,
+                    pareto_only,
+                    limit,
+                },
+            );
+            match format {
+                LedgerFormat::Json => {
+                    serde_json::to_string_pretty(&filtered).map_err(|e| e.to_string())
+                }
+                LedgerFormat::Text => Ok(render_ledger_text(&filtered)),
+                LedgerFormat::Markdown => Ok(render_ledger_markdown(&filtered)),
+                LedgerFormat::Csv => Ok(render_ledger_csv(&filtered)),
+            }
         }
         "oa_report" => {
             let path = str_arg(args, "path");

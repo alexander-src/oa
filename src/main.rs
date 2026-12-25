@@ -35,14 +35,16 @@ use oa::runner::{
 };
 use oa::session::{
     checkpoint_session, clean_session, compare_commands_with_snapshot, compare_git_matrix,
-    compare_git_revs_with_snapshot, compare_matrix, evaluate_session, export_diff, get_ledger,
-    init_session, parse_env_pair, profile_session, render_compare_csv,
-    render_compare_markdown_with_footer, render_compare_sarif, render_csv_report,
-    render_html_report, render_junit_report, render_markdown_report, render_matrix_csv,
+    compare_git_revs_with_snapshot, compare_matrix, evaluate_session, export_diff,
+    filter_ledger_response, get_ledger, init_session, parse_env_pair, profile_session,
+    render_compare_csv, render_compare_markdown_with_footer, render_compare_sarif,
+    render_csv_report, render_html_report, render_junit_report, render_ledger_csv,
+    render_ledger_markdown, render_ledger_text, render_markdown_report, render_matrix_csv,
     render_matrix_markdown_with_footer, render_matrix_sarif, render_matrix_summary_csv,
     render_sarif_report, render_svg_report, session_status, verify_session, CheckpointAction,
     CheckpointParams, CompareGitMatrixParams, CompareGitParams, CompareMatrixParams, CompareParams,
-    EvalVerdict, EvaluateParams, InitParams, MetricTarget, ProfileParams, VerifyParams,
+    EvalVerdict, EvaluateParams, InitParams, LedgerDecision, LedgerFormat, LedgerQuery,
+    MetricTarget, ProfileParams, VerifyParams,
 };
 use oa::setup;
 use oa::stats::BenchVerdict;
@@ -119,7 +121,7 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
             "USAGE:\n  oa checkpoint (--keep | --revert) --hypothesis <TEXT> [OPTIONS]\n\nOPTIONS:\n  --keep                 Keep verified working tree as refs/oa/best\n  --revert               Revert working tree to refs/oa/best and record dead end\n  --hypothesis <TEXT>    Short description of the change (required)\n  --dead-end <TEXT>      Reason a reverted experiment failed\n  --force                Override a non-KEEP_RECOMMENDED verdict (never overrides Cheat Guard)\n  --path <DIR>           Target repository directory\n  --json                 Emit raw JSON output"
         ),
         "ledger" => println!(
-            "USAGE:\n  oa ledger [--path <DIR>] [--json]"
+            "USAGE:\n  oa ledger [OPTIONS]\n\nOPTIONS:\n  --format <text|json|md|csv>  Output format (default text)\n  --decision <all|keep|revert> Filter entries by checkpoint action (default all)\n  --kept                       Shortcut for --decision keep\n  --reverted                   Shortcut for --decision revert\n  --pareto                     Keep only Pareto-frontier experiments\n  --limit <N>                  Maximum number of entries to show\n  --csv <FILE>                 Also write RFC 4180 CSV ledger to FILE\n  -o, --out <FILE>             Write formatted output to FILE\n  --path <DIR>                 Target repository directory\n  --json                       Shortcut for --format json"
         ),
         "report" => println!(
             "USAGE:\n  oa report [--format md|markdown|json|svg|html|csv|sarif|junit] [--junit <FILE>] [--theme dark|light] [--out <FILE>] [--path <DIR>]"
@@ -1082,7 +1084,12 @@ fn run_cli() -> Result<ExitCode, String> {
         }
         "ledger" => {
             let mut path = None;
-            let mut as_json = false;
+            let mut format = LedgerFormat::Text;
+            let mut decision = LedgerDecision::All;
+            let mut pareto_only = false;
+            let mut limit: Option<usize> = None;
+            let mut csv_path: Option<String> = None;
+            let mut out_path: Option<String> = None;
             let mut i = 0;
             while i < rest.len() {
                 let (flag, inline) = split_flag_arg(&rest[i]);
@@ -1093,41 +1100,86 @@ fn run_cli() -> Result<ExitCode, String> {
                         return Ok(ExitCode::SUCCESS);
                     }
                     "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
+                    "--format" => {
+                        let v = take_val(rest, &mut i, inline, "--format")?;
+                        format = LedgerFormat::parse_str(&v)?;
+                    }
+                    "--decision" => {
+                        let v = take_val(rest, &mut i, inline, "--decision")?;
+                        decision = LedgerDecision::parse_str(&v)?;
+                    }
+                    "--kept" => {
+                        reject_bool_value(flag, inline)?;
+                        decision = LedgerDecision::Kept;
+                    }
+                    "--reverted" => {
+                        reject_bool_value(flag, inline)?;
+                        decision = LedgerDecision::Reverted;
+                    }
+                    "--pareto" => {
+                        reject_bool_value(flag, inline)?;
+                        pareto_only = true;
+                    }
+                    "--limit" => {
+                        let v = take_val(rest, &mut i, inline, "--limit")?;
+                        let n: usize = v
+                            .parse()
+                            .map_err(|_| format!("invalid --limit value '{v}'"))?;
+                        if n == 0 {
+                            return Err("--limit must be at least 1".to_string());
+                        }
+                        limit = Some(n);
+                    }
+                    "--csv" => csv_path = Some(take_val(rest, &mut i, inline, "--csv")?),
+                    "-o" | "--out" => out_path = Some(take_val(rest, &mut i, inline, flag)?),
                     "--json" => {
                         reject_bool_value(flag, inline)?;
-                        as_json = true;
+                        format = LedgerFormat::Json;
                     }
                     _ => return Err(format!("unknown option '{}' for ledger", rest[i])),
                 }
                 i += 1;
             }
-            let res = get_ledger(path.as_deref())?;
-            let stdout = io::stdout();
-            let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
-            if as_json {
-                serde_json::to_writer_pretty(&mut out, &res).map_err(|e| e.to_string())?;
-                out.write_all(b"\n").map_err(|e| e.to_string())?;
-            } else {
-                writeln!(
-                    out,
-                    "oa ledger: {:.2} ms -> {:.2} ms ({:.2}x cumulative, {} kept / {} reverted)",
-                    res.baseline_median_ms,
-                    res.best_median_ms,
-                    res.cumulative_speedup,
-                    res.kept_count,
-                    res.reverted_count
-                )
-                .map_err(|e| e.to_string())?;
-                for e in &res.entries {
-                    write!(out, "  #{:<2} {:<8} ", e.id, e.action).map_err(|e| e.to_string())?;
-                    match e.speedup_vs_prev {
-                        Some(v) => write!(out, "{:>5.2}x", v).map_err(|e| e.to_string())?,
-                        None => out.write_all(b"     -").map_err(|e| e.to_string())?,
-                    }
-                    writeln!(out, "  {}", e.hypothesis).map_err(|e| e.to_string())?;
-                }
+            let raw = get_ledger(path.as_deref())?;
+            let filtered = filter_ledger_response(
+                &raw,
+                &LedgerQuery {
+                    decision,
+                    pareto_only,
+                    limit,
+                },
+            );
+            if let Some(ref file) = csv_path {
+                let csv = render_ledger_csv(&filtered);
+                write_output_file(file, &csv, "ledger CSV")?;
             }
-            out.flush().map_err(|e| e.to_string())?;
+            let rendered = match format {
+                LedgerFormat::Text => {
+                    let mut text = render_ledger_text(&filtered);
+                    if let Some(ref file) = csv_path {
+                        text.push_str(&format!("CSV     : {file}\n"));
+                    }
+                    text
+                }
+                LedgerFormat::Json => {
+                    let mut j =
+                        serde_json::to_string_pretty(&filtered).map_err(|e| e.to_string())?;
+                    j.push('\n');
+                    j
+                }
+                LedgerFormat::Markdown => render_ledger_markdown(&filtered),
+                LedgerFormat::Csv => render_ledger_csv(&filtered),
+            };
+            if let Some(ref file) = out_path {
+                write_output_file(file, &rendered, "ledger")?;
+                println!("Wrote ledger to {file}");
+            } else {
+                let stdout = io::stdout();
+                let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
+                out.write_all(rendered.as_bytes())
+                    .map_err(|e| e.to_string())?;
+                out.flush().map_err(|e| e.to_string())?;
+            }
             Ok(ExitCode::SUCCESS)
         }
         "report" => {
