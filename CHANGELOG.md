@@ -2,6 +2,14 @@
 
 All notable changes to `oa` are documented in this file.
 
+## [0.23.0] - 2026-12-30
+
+### Multi-format and CI sidecar export parity for `oa verify`
+- Added `VerifyFormat` (`text`, `json`, `md`/`markdown`, `csv`, `sarif`, `junit`), `render_verify_text`, `render_verify_markdown`, `render_verify_markdown_with_footer`, `render_verify_csv`, and `render_verify_sarif` to `src/session.rs` (sharing `append_eval_sarif_results` with `render_session_sarif`), plus `render_verify_junit` in `src/junit.rs`.
+- Added `--format <text|json|md|csv|sarif|junit>`, `--markdown`/`--md`, `--no-footer`, `--csv <FILE>`, `--sarif <FILE>`, `--junit <FILE>`, and `-o`/`--out <FILE>` to `oa verify` in `src/main.rs` while preserving exit code `2` when verification fails.
+- Added optional `format` and `no_footer` parameters to MCP tool `oa_verify` in `src/mcp.rs` while keeping default JSON output backward-compatible.
+- Updated `oa verify` help, all 4 shell completions (`bash`, `zsh`, `fish`, `powershell`), `oa(1)` man page, `README.md`, unit tests, and integration tests (`tests/cli_e2e.rs`, `tests/mcp_protocol.rs`).
+
 ## [0.22.0] - 2026-12-25
 
 ### Filtered `oa ledger` queries and CSV/Markdown/file export parity

@@ -230,7 +230,7 @@ _oa_completions() {
             COMPREPLY=( $(compgen -W "--agent --agent-cmd --bench --test --build --prepare --cleanup --profile-cmd --heap-track --metric --max-rss-regression --max-wall-regression --max-iters --max-stale --pairs --warmup --min-speedup --alpha --pin-core --timeout --allow-dirty --dry-run --path --json --help" -- "${cur}") )
             ;;
         verify)
-            COMPREPLY=( $(compgen -W "--metric --max-rss-regression --max-wall-regression --pairs --warmup --min-speedup --alpha --timeout --path --json --help" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "--metric --max-rss-regression --max-wall-regression --pairs --warmup --min-speedup --alpha --timeout --format --markdown --md --no-footer --csv --sarif --junit -o --out --path --json --help" -- "${cur}") )
             ;;
         status)
             COMPREPLY=( $(compgen -W "--path --json --help" -- "${cur}") )
@@ -508,8 +508,16 @@ _oa() {
                 '--min-speedup=[Minimum 95% CI lower bound]:ratio:' \
                 '--alpha=[Mann-Whitney U alpha threshold]:alpha:' \
                 '--timeout=[Per-run command timeout in seconds (e.g. 30, 500ms)]:secs:' \
+                '--format=[Output format]:format:(text json md markdown csv sarif junit)' \
+                '--markdown[Shorthand for --format md]' \
+                '--md[Shorthand for --format md]' \
+                '--no-footer[Omit attribution footer from Markdown output]' \
+                '--csv=[Write RFC 4180 CSV summary to file]:file:_files' \
+                '--sarif=[Write SARIF 2.1.0 report to file]:file:_files' \
+                '--junit=[Write JUnit XML report to file]:file:_files' \
+                '(-o --out)'{-o,--out}'=[Write formatted output to file]:file:_files' \
                 '--path=[Target repository directory]:directory:_directories' \
-                '--json[Emit raw JSON output]' \
+                '--json[Shorthand for --format json]' \
                 '(-h --help)'{-h,--help}'[Show help]'
             ;;
         compare)
@@ -908,8 +916,16 @@ complete -c oa -n "__fish_seen_subcommand_from verify" -l warmup -r -d "Warmup p
 complete -c oa -n "__fish_seen_subcommand_from verify" -l min-speedup -r -d "Minimum 95% CI lower bound"
 complete -c oa -n "__fish_seen_subcommand_from verify" -l alpha -r -d "Mann-Whitney U alpha"
 complete -c oa -n "__fish_seen_subcommand_from verify" -l timeout -r -d "Per-run command timeout in seconds"
+complete -c oa -n "__fish_seen_subcommand_from verify" -l format -x -a "text json md markdown csv sarif junit" -d "Output format"
+complete -c oa -n "__fish_seen_subcommand_from verify" -l markdown -d "Shorthand for --format md"
+complete -c oa -n "__fish_seen_subcommand_from verify" -l md -d "Shorthand for --format md"
+complete -c oa -n "__fish_seen_subcommand_from verify" -l no-footer -d "Omit Markdown attribution footer"
+complete -c oa -n "__fish_seen_subcommand_from verify" -l csv -r -F -d "Write RFC 4180 CSV summary to file"
+complete -c oa -n "__fish_seen_subcommand_from verify" -l sarif -r -F -d "Write SARIF 2.1.0 report to file"
+complete -c oa -n "__fish_seen_subcommand_from verify" -l junit -r -F -d "Write JUnit XML report to file"
+complete -c oa -n "__fish_seen_subcommand_from verify" -s o -l out -r -F -d "Write formatted output to file"
 complete -c oa -n "__fish_seen_subcommand_from verify" -l path -r -a "(__fish_complete_directories)" -d "Target repository directory"
-complete -c oa -n "__fish_seen_subcommand_from verify" -l json -d "Emit raw JSON output"
+complete -c oa -n "__fish_seen_subcommand_from verify" -l json -d "Shorthand for --format json"
 complete -c oa -n "__fish_seen_subcommand_from verify" -s h -l help -d "Show help"
 
 # compare
@@ -1146,7 +1162,7 @@ Register-ArgumentCompleter -Native -CommandName oa -ScriptBlock {
         'evaluate'     = @('--against', '--metric', '--max-rss-regression', '--max-wall-regression', '--pairs', '--warmup', '--min-speedup', '--alpha', '--timeout', '--path', '--json', '--help')
         'bench'        = @('--against', '--metric', '--max-rss-regression', '--max-wall-regression', '--pairs', '--warmup', '--min-speedup', '--alpha', '--timeout', '--path', '--json', '--help')
         'checkpoint'   = @('--keep', '--revert', '--hypothesis', '--dead-end', '--force', '--path', '--json', '--help')
-        'verify'       = @('--metric', '--max-rss-regression', '--max-wall-regression', '--pairs', '--warmup', '--min-speedup', '--alpha', '--timeout', '--path', '--json', '--help')
+        'verify'       = @('--metric', '--max-rss-regression', '--max-wall-regression', '--pairs', '--warmup', '--min-speedup', '--alpha', '--timeout', '--format', '--markdown', '--md', '--no-footer', '--csv', '--sarif', '--junit', '-o', '--out', '--path', '--json', '--help')
         'status'       = @('--path', '--json', '--help')
         'ledger'       = @('--format', '--decision', '--kept', '--reverted', '--pareto', '--limit', '--csv', '-o', '--out', '--path', '--json', '--help')
         'report'       = @('--format', '--theme', '--svg', '--html', '--csv', '--sarif', '--junit', '-o', '--out', '--path', '--help')

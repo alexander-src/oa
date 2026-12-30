@@ -266,6 +266,15 @@ fn mcp_ndjson_roundtrip_and_tools() {
             "{tool_name} schema missing 'timeout_secs'"
         );
     }
+    let verify_props = find_tool("oa_verify")["inputSchema"]["properties"]
+        .as_object()
+        .unwrap();
+    for key in ["format", "no_footer"] {
+        assert!(
+            verify_props.contains_key(key),
+            "oa_verify schema missing '{key}'"
+        );
+    }
     let trend_props = find_tool("oa_trend")["inputSchema"]["properties"]
         .as_object()
         .unwrap();
@@ -587,7 +596,102 @@ fn mcp_ndjson_roundtrip_and_tools() {
         .unwrap()
         .contains("invalid format 'yaml'"));
 
-    // 8. Call oa_compare standalone via MCP
+    // 8. Call oa_verify (md, csv, sarif, junit, and invalid format)
+    let verify_md = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 120,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_verify",
+                "arguments": {
+                    "path": dir.to_string_lossy(),
+                    "pairs": 2,
+                    "warmup": 0,
+                    "format": "md",
+                    "no_footer": true
+                }
+            }
+        }),
+    );
+    assert_eq!(verify_md["result"]["isError"], false);
+    let verify_md_text = verify_md["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(verify_md_text.contains("### oa verify ("));
+    assert!(!verify_md_text.contains("Verified with"));
+
+    let verify_csv = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 121,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_verify",
+                "arguments": {
+                    "path": dir.to_string_lossy(),
+                    "pairs": 2,
+                    "warmup": 0,
+                    "format": "csv"
+                }
+            }
+        }),
+    );
+    assert_eq!(verify_csv["result"]["isError"], false);
+    assert!(verify_csv["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("passed,verdict,metric,reference_commit,"));
+
+    let verify_junit = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 122,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_verify",
+                "arguments": {
+                    "path": dir.to_string_lossy(),
+                    "pairs": 2,
+                    "warmup": 0,
+                    "format": "junit"
+                }
+            }
+        }),
+    );
+    assert_eq!(verify_junit["result"]["isError"], false);
+    assert!(verify_junit["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("name=\"oa.verify\""));
+
+    let verify_invalid = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 123,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_verify",
+                "arguments": {
+                    "path": dir.to_string_lossy(),
+                    "format": "toml"
+                }
+            }
+        }),
+    );
+    assert_eq!(verify_invalid["result"]["isError"], true);
+    assert!(verify_invalid["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("invalid --format 'toml' for verify"));
+
+    // 8b. Call oa_compare standalone via MCP
     let compare_tool = send_recv(
         &mut stdin,
         &mut reader,

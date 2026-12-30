@@ -2648,6 +2648,138 @@ fn build_sarif_envelope(results: Vec<serde_json::Value>) -> String {
     serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string())
 }
 
+fn append_eval_sarif_results(
+    results: &mut Vec<serde_json::Value>,
+    ev: &EvalRecord,
+    baseline_sha256: Option<&str>,
+    reported_tamper_paths: &mut std::collections::BTreeSet<String>,
+    include_build_and_test_failures: bool,
+) {
+    let primary_uri = ev.changed_files.first().map(String::as_str).unwrap_or(".");
+    match ev.verdict {
+        EvalVerdict::CheatBlocked => {
+            if ev.tamper_violations.is_empty() && reported_tamper_paths.is_empty() {
+                results.push(sarif_result_entry(
+                    "OA004",
+                    "error",
+                    &ev.reason,
+                    primary_uri,
+                    serde_json::json!({ "verdict": "CHEAT_BLOCKED" }),
+                ));
+            } else {
+                for v in &ev.tamper_violations {
+                    if reported_tamper_paths.insert(v.path.clone()) {
+                        results.push(sarif_result_entry(
+                            "OA004",
+                            "error",
+                            &format!("Cheat Guard violation on '{}': {}", v.path, v.reason),
+                            &v.path,
+                            serde_json::json!({
+                                "path": v.path,
+                                "reason": v.reason
+                            }),
+                        ));
+                    }
+                }
+            }
+        }
+        EvalVerdict::BuildFail | EvalVerdict::TestsFail if include_build_and_test_failures => {
+            let verdict_label = match ev.verdict {
+                EvalVerdict::BuildFail => "BUILD_FAIL",
+                EvalVerdict::TestsFail => "TESTS_FAIL",
+                _ => "FAIL",
+            };
+            results.push(sarif_result_entry(
+                "OA004",
+                "error",
+                &ev.reason,
+                primary_uri,
+                serde_json::json!({
+                    "verdict": verdict_label,
+                    "changed_files": ev.changed_files,
+                }),
+            ));
+        }
+        EvalVerdict::EquivalenceFail => {
+            let details = ev
+                .equivalence
+                .as_ref()
+                .map(|e| e.details.as_str())
+                .unwrap_or(&ev.reason);
+            let mut props = serde_json::json!({
+                "verdict": "EQUIVALENCE_FAIL",
+                "changed_files": ev.changed_files,
+            });
+            if let Some(sha) = baseline_sha256 {
+                props["baseline_sha256"] =
+                    serde_json::Value::String(guard::hash_prefix(sha, 16).to_string());
+            }
+            results.push(sarif_result_entry(
+                "OA003",
+                "error",
+                &format!("Equivalence gate failed: {details}"),
+                primary_uri,
+                props,
+            ));
+        }
+        EvalVerdict::RegressionReject => {
+            let reason_lower = ev.reason.to_ascii_lowercase();
+            let is_rss = ev.metric == MetricTarget::Rss
+                || reason_lower.contains("rss")
+                || ev
+                    .secondary_stats
+                    .as_ref()
+                    .map(|s| s.verdict == BenchVerdict::Slower)
+                    .unwrap_or(false);
+            let is_wall = (ev.metric == MetricTarget::Wall
+                && !reason_lower.starts_with("rss guardrail rejected"))
+                || (ev.metric == MetricTarget::Rss && reason_lower.contains("wall guardrail"))
+                || (ev.metric == MetricTarget::Pareto
+                    && (reason_lower.contains("wall")
+                        || ev
+                            .stats
+                            .as_ref()
+                            .map(|s| s.verdict == BenchVerdict::Slower)
+                            .unwrap_or(false)));
+
+            let stats_props = ev.stats.as_ref().map(|st| {
+                serde_json::json!({
+                    "paired_ratio_median": sanitize_sarif_f64(st.paired_ratio_median, 1.0),
+                    "ci95_low": sanitize_sarif_f64(st.ci95_low, 1.0),
+                    "ci95_high": sanitize_sarif_f64(st.ci95_high, 1.0),
+                    "mann_whitney_p": sanitize_sarif_f64(st.mann_whitney_p, 1.0),
+                    "baseline_median": sanitize_sarif_f64(st.baseline.median_ms, 0.0),
+                    "candidate_median": sanitize_sarif_f64(st.candidate.median_ms, 0.0),
+                    "changed_files": ev.changed_files,
+                })
+            });
+            if is_wall || !is_rss {
+                results.push(sarif_result_entry(
+                    "OA001",
+                    "error",
+                    &ev.reason,
+                    primary_uri,
+                    stats_props.clone().unwrap_or_else(|| serde_json::json!({})),
+                ));
+            }
+            if is_rss {
+                results.push(sarif_result_entry(
+                    "OA002",
+                    "error",
+                    &ev.reason,
+                    primary_uri,
+                    serde_json::json!({
+                        "reference_peak_rss_kb": ev.reference_peak_rss_kb,
+                        "candidate_peak_rss_kb": ev.candidate_peak_rss_kb,
+                        "changed_files": ev.changed_files,
+                    }),
+                ));
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Renders active session findings (Cheat Guard locks, equivalence failures, wall/RSS regressions) as SARIF 2.1.0 JSON.
 pub fn render_session_sarif(
     config: &SessionConfig,
@@ -2674,108 +2806,13 @@ pub fn render_session_sarif(
     }
 
     if let Some(ev) = last_eval {
-        let primary_uri = ev.changed_files.first().map(String::as_str).unwrap_or(".");
-        match ev.verdict {
-            EvalVerdict::CheatBlocked => {
-                if ev.tamper_violations.is_empty() && reported_tamper_paths.is_empty() {
-                    results.push(sarif_result_entry(
-                        "OA004",
-                        "error",
-                        &ev.reason,
-                        primary_uri,
-                        serde_json::json!({ "verdict": "CHEAT_BLOCKED" }),
-                    ));
-                } else {
-                    for v in &ev.tamper_violations {
-                        if reported_tamper_paths.insert(v.path.clone()) {
-                            results.push(sarif_result_entry(
-                                "OA004",
-                                "error",
-                                &format!("Cheat Guard violation on '{}': {}", v.path, v.reason),
-                                &v.path,
-                                serde_json::json!({
-                                    "path": v.path,
-                                    "reason": v.reason
-                                }),
-                            ));
-                        }
-                    }
-                }
-            }
-            EvalVerdict::EquivalenceFail => {
-                let details = ev
-                    .equivalence
-                    .as_ref()
-                    .map(|e| e.details.as_str())
-                    .unwrap_or(&ev.reason);
-                results.push(sarif_result_entry(
-                    "OA003",
-                    "error",
-                    &format!("Equivalence gate failed: {details}"),
-                    primary_uri,
-                    serde_json::json!({
-                        "verdict": "EQUIVALENCE_FAIL",
-                        "changed_files": ev.changed_files,
-                        "baseline_sha256": guard::hash_prefix(&baseline.output_snapshot.stdout_sha256, 16),
-                    }),
-                ));
-            }
-            EvalVerdict::RegressionReject => {
-                let reason_lower = ev.reason.to_ascii_lowercase();
-                let is_rss = ev.metric == MetricTarget::Rss
-                    || reason_lower.contains("rss")
-                    || ev
-                        .secondary_stats
-                        .as_ref()
-                        .map(|s| s.verdict == BenchVerdict::Slower)
-                        .unwrap_or(false);
-                let is_wall = (ev.metric == MetricTarget::Wall
-                    && !reason_lower.starts_with("rss guardrail rejected"))
-                    || (ev.metric == MetricTarget::Rss && reason_lower.contains("wall guardrail"))
-                    || (ev.metric == MetricTarget::Pareto
-                        && (reason_lower.contains("wall")
-                            || ev
-                                .stats
-                                .as_ref()
-                                .map(|s| s.verdict == BenchVerdict::Slower)
-                                .unwrap_or(false)));
-
-                let stats_props = ev.stats.as_ref().map(|st| {
-                    serde_json::json!({
-                        "paired_ratio_median": sanitize_sarif_f64(st.paired_ratio_median, 1.0),
-                        "ci95_low": sanitize_sarif_f64(st.ci95_low, 1.0),
-                        "ci95_high": sanitize_sarif_f64(st.ci95_high, 1.0),
-                        "mann_whitney_p": sanitize_sarif_f64(st.mann_whitney_p, 1.0),
-                        "baseline_median": sanitize_sarif_f64(st.baseline.median_ms, 0.0),
-                        "candidate_median": sanitize_sarif_f64(st.candidate.median_ms, 0.0),
-                        "changed_files": ev.changed_files,
-                    })
-                });
-                if is_wall || !is_rss {
-                    results.push(sarif_result_entry(
-                        "OA001",
-                        "error",
-                        &ev.reason,
-                        primary_uri,
-                        stats_props.clone().unwrap_or_else(|| serde_json::json!({})),
-                    ));
-                }
-                if is_rss {
-                    results.push(sarif_result_entry(
-                        "OA002",
-                        "error",
-                        &ev.reason,
-                        primary_uri,
-                        serde_json::json!({
-                            "reference_peak_rss_kb": ev.reference_peak_rss_kb,
-                            "candidate_peak_rss_kb": ev.candidate_peak_rss_kb,
-                            "changed_files": ev.changed_files,
-                        }),
-                    ));
-                }
-            }
-            _ => {}
-        }
+        append_eval_sarif_results(
+            &mut results,
+            ev,
+            Some(&baseline.output_snapshot.stdout_sha256),
+            &mut reported_tamper_paths,
+            false,
+        );
     } else if config.metric == MetricTarget::Wall
         && ledger.baseline_median_ms > 1e-9
         && ledger.best_median_ms > ledger.baseline_median_ms * 1.05
@@ -2942,6 +2979,275 @@ pub fn verify_session(params: VerifyParams) -> Result<VerifyReport, String> {
         cheat_guard_ok,
         evaluation: eval,
     })
+}
+
+/// Output format for `oa verify`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyFormat {
+    Text,
+    Json,
+    Markdown,
+    Csv,
+    Sarif,
+    Junit,
+}
+
+impl VerifyFormat {
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "text" | "table" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            "md" | "markdown" => Ok(Self::Markdown),
+            "csv" => Ok(Self::Csv),
+            "sarif" => Ok(Self::Sarif),
+            "junit" => Ok(Self::Junit),
+            other => Err(format!(
+                "invalid --format '{other}' for verify: expected text, json, md, markdown, csv, sarif, or junit"
+            )),
+        }
+    }
+}
+
+fn verify_verdict_label(v: EvalVerdict) -> &'static str {
+    match v {
+        EvalVerdict::KeepRecommended => "KEEP_RECOMMENDED",
+        EvalVerdict::NoiseReject => "NOISE_REJECT",
+        EvalVerdict::RegressionReject => "REGRESSION_REJECT",
+        EvalVerdict::EquivalenceFail => "EQUIVALENCE_FAIL",
+        EvalVerdict::TestsFail => "TESTS_FAIL",
+        EvalVerdict::BuildFail => "BUILD_FAIL",
+        EvalVerdict::CheatBlocked => "CHEAT_BLOCKED",
+    }
+}
+
+fn verify_metric_label(m: MetricTarget) -> &'static str {
+    match m {
+        MetricTarget::Wall => "wall",
+        MetricTarget::Rss => "rss",
+        MetricTarget::Pareto => "pareto",
+    }
+}
+
+/// Renders an `oa verify` report in compact human-readable text.
+pub fn render_verify_text(rep: &VerifyReport) -> String {
+    let mut out = String::with_capacity(rep.badge.len() + 128);
+    let _ = writeln!(out, "{}", rep.badge);
+    for w in &rep.evaluation.warnings {
+        let _ = writeln!(out, "Warning: {w}");
+    }
+    out
+}
+
+/// Renders an `oa verify` report as paste-ready GitHub Markdown with attribution footer.
+pub fn render_verify_markdown(rep: &VerifyReport) -> String {
+    render_verify_markdown_with_footer(rep, true)
+}
+
+/// Renders an `oa verify` report as GitHub Markdown with an optional one-line attribution footer.
+pub fn render_verify_markdown_with_footer(rep: &VerifyReport, include_footer: bool) -> String {
+    let ev = &rep.evaluation;
+    let status = if rep.passed { "VERIFIED" } else { "FAILED" };
+    let unit = ev.metric.unit();
+    let mut out = String::with_capacity(768);
+    let _ = writeln!(out, "### oa verify (`{status}`)\n");
+    let _ = writeln!(out, "Badge: {}\n", format_md_code_span(&rep.badge, false));
+    let _ = writeln!(
+        out,
+        "- Verdict: `{}` (metric `{}` vs `{}` `{}`)",
+        verify_verdict_label(ev.verdict),
+        verify_metric_label(ev.metric),
+        ev.compare_against,
+        guard::hash_prefix(&ev.reference_commit, 10)
+    );
+    let guard_state = if rep.cheat_guard_ok {
+        "OK"
+    } else {
+        "VIOLATION"
+    };
+    let _ = writeln!(
+        out,
+        "- Cheat Guard: `{guard_state}` ({} locked file(s))",
+        rep.locked_files_count
+    );
+    let _ = write!(out, "- Changed files: ");
+    write_md_files_code_span(&mut out, &ev.changed_files);
+    out.push('\n');
+
+    let _ = writeln!(
+        out,
+        "\n| Metric | Baseline | HEAD | Result |\n| --- | ---: | ---: | ---: |"
+    );
+    if let Some(ref st) = ev.stats {
+        let _ = writeln!(
+            out,
+            "| Median ({unit}) | {:.2} | {:.2} | **{:.2}x** |",
+            st.baseline.median_ms, st.candidate.median_ms, st.paired_ratio_median
+        );
+        let _ = writeln!(
+            out,
+            "| p95 / MAD ({unit}) | {:.2} / {:.2} | {:.2} / {:.2} | 95% CI [{:.2}x, {:.2}x], p = {:.4} |",
+            st.baseline.p95_ms,
+            st.baseline.mad_ms,
+            st.candidate.p95_ms,
+            st.candidate.mad_ms,
+            st.ci95_low,
+            st.ci95_high,
+            st.mann_whitney_p
+        );
+    }
+    if let Some(ref sec) = ev.secondary_stats {
+        let sec_unit = if ev.metric == MetricTarget::Rss {
+            "ms"
+        } else {
+            "KiB"
+        };
+        let _ = writeln!(
+            out,
+            "| Secondary median ({sec_unit}) | {:.2} | {:.2} | {:.2}x (p = {:.4}) |",
+            sec.baseline.median_ms,
+            sec.candidate.median_ms,
+            sec.paired_ratio_median,
+            sec.mann_whitney_p
+        );
+    }
+    if let (Some(r), Some(c)) = (ev.reference_peak_rss_kb, ev.candidate_peak_rss_kb) {
+        let pct_str = if r > 0 {
+            let pct = ((c as f64 - r as f64) / r as f64) * 100.0;
+            format!("{pct:+.1}%")
+        } else {
+            "n/a".to_string()
+        };
+        let _ = writeln!(out, "| Peak RSS | {r} KiB | {c} KiB | {pct_str} |");
+    }
+    let eq_cell = match ev.equivalence {
+        Some(ref eq) => {
+            let state = if eq.passed { "identical" } else { "mismatch" };
+            format!(
+                "{state} ({})",
+                format_md_code_span(&collapse_md_newlines(&eq.details), true)
+            )
+        }
+        None => "not run".to_string(),
+    };
+    let _ = writeln!(out, "| Equivalence | - | - | {eq_cell} |");
+
+    if !rep.passed {
+        let _ = writeln!(out, "\nReason: {}", collapse_md_newlines(&ev.reason));
+    }
+    if !ev.tamper_violations.is_empty() {
+        let _ = writeln!(out, "\n#### Cheat Guard Violations\n");
+        for v in &ev.tamper_violations {
+            let _ = writeln!(
+                out,
+                "- {}: {}",
+                format_md_code_span(&v.path, false),
+                collapse_md_newlines(&v.reason)
+            );
+        }
+    }
+    if !ev.warnings.is_empty() {
+        let _ = writeln!(out, "\n#### Warnings\n");
+        for w in &ev.warnings {
+            let _ = writeln!(out, "- {}", collapse_md_newlines(w));
+        }
+    }
+    if include_footer {
+        out.push_str(
+            "\n<sub>Verified with <a href=\"https://github.com/alexander-src/oa\">oa</a> \
+             (Cheat Guard, interleaved A/B, Mann-Whitney U, SHA-256 output check).</sub>\n",
+        );
+    }
+    out
+}
+
+/// Renders an `oa verify` report as strict RFC 4180 CSV.
+pub fn render_verify_csv(rep: &VerifyReport) -> String {
+    let ev = &rep.evaluation;
+    let wall_stats = if ev.metric == MetricTarget::Rss {
+        ev.secondary_stats.as_ref()
+    } else {
+        ev.stats.as_ref()
+    };
+    let rss_delta_pct = match (ev.reference_peak_rss_kb, ev.candidate_peak_rss_kb) {
+        (Some(r), Some(c)) if r > 0 => Some(((c as f64 - r as f64) / r as f64) * 100.0),
+        _ => None,
+    };
+    let mut out = String::with_capacity(384);
+    out.push_str(
+        "passed,verdict,metric,reference_commit,speedup_vs_baseline,baseline_median_ms,candidate_median_ms,ci95_low,ci95_high,mann_whitney_p,reference_peak_rss_kb,candidate_peak_rss_kb,rss_delta_pct,equivalence_passed,locked_files_count,cheat_guard_ok,tamper_violations,changed_files,reason\n",
+    );
+    let _ = write!(out, "{},", rep.passed);
+    out.push_str(verify_verdict_label(ev.verdict));
+    out.push(',');
+    out.push_str(verify_metric_label(ev.metric));
+    out.push(',');
+    write_csv_field(&mut out, &ev.reference_commit);
+    out.push(',');
+    write_csv_opt_f64(
+        &mut out,
+        ev.speedup_vs_baseline
+            .or_else(|| ev.stats.as_ref().map(|s| s.paired_ratio_median)),
+        4,
+    );
+    out.push(',');
+    write_csv_opt_f64(&mut out, wall_stats.map(|s| s.baseline.median_ms), 4);
+    out.push(',');
+    write_csv_opt_f64(&mut out, wall_stats.map(|s| s.candidate.median_ms), 4);
+    out.push(',');
+    write_csv_opt_f64(&mut out, ev.stats.as_ref().map(|s| s.ci95_low), 4);
+    out.push(',');
+    write_csv_opt_f64(&mut out, ev.stats.as_ref().map(|s| s.ci95_high), 4);
+    out.push(',');
+    write_csv_opt_f64(&mut out, ev.stats.as_ref().map(|s| s.mann_whitney_p), 6);
+    out.push(',');
+    if let Some(kb) = ev.reference_peak_rss_kb {
+        let _ = write!(out, "{kb}");
+    }
+    out.push(',');
+    if let Some(kb) = ev.candidate_peak_rss_kb {
+        let _ = write!(out, "{kb}");
+    }
+    out.push(',');
+    write_csv_opt_f64(&mut out, rss_delta_pct, 2);
+    out.push(',');
+    if let Some(ref eq) = ev.equivalence {
+        let _ = write!(out, "{}", eq.passed);
+    }
+    out.push(',');
+    let _ = write!(
+        out,
+        "{},{},{},",
+        rep.locked_files_count,
+        rep.cheat_guard_ok,
+        ev.tamper_violations.len()
+    );
+    write_csv_field(&mut out, &ev.changed_files.join(";"));
+    out.push(',');
+    write_csv_field(&mut out, &ev.reason);
+    out.push('\n');
+    out
+}
+
+/// Renders an `oa verify` report as SARIF 2.1.0 JSON.
+pub fn render_verify_sarif(rep: &VerifyReport) -> String {
+    let mut results = Vec::new();
+    let mut reported_tamper_paths = std::collections::BTreeSet::new();
+    let ev = &rep.evaluation;
+    append_eval_sarif_results(&mut results, ev, None, &mut reported_tamper_paths, true);
+    if !rep.passed && results.is_empty() {
+        let primary_uri = ev.changed_files.first().map(String::as_str).unwrap_or(".");
+        results.push(sarif_result_entry(
+            "OA001",
+            "error",
+            &ev.reason,
+            primary_uri,
+            serde_json::json!({
+                "verdict": verify_verdict_label(ev.verdict),
+                "changed_files": ev.changed_files,
+            }),
+        ));
+    }
+    build_sarif_envelope(results)
 }
 
 pub(crate) fn collect_noise_warnings(cmp: &ComparisonStats, metric: MetricTarget) -> Vec<String> {
@@ -6078,5 +6384,120 @@ mod tests {
         let text = render_ledger_text(&ledger);
         assert!(text
             .contains("oa ledger: 100.00 ms -> 50.00 ms (2.00x cumulative, 1 kept / 1 reverted)"));
+    }
+
+    #[test]
+    fn verify_format_and_renderers_cover_pass_fail_and_escaping() {
+        assert_eq!(VerifyFormat::parse_str("text").unwrap(), VerifyFormat::Text);
+        assert_eq!(
+            VerifyFormat::parse_str("markdown").unwrap(),
+            VerifyFormat::Markdown
+        );
+        assert_eq!(VerifyFormat::parse_str("csv").unwrap(), VerifyFormat::Csv);
+        assert_eq!(
+            VerifyFormat::parse_str("sarif").unwrap(),
+            VerifyFormat::Sarif
+        );
+        assert_eq!(
+            VerifyFormat::parse_str("junit").unwrap(),
+            VerifyFormat::Junit
+        );
+        assert!(VerifyFormat::parse_str("xml").is_err());
+
+        let rep = VerifyReport {
+            passed: false,
+            badge: "FAILED (EquivalenceFail): stdout mismatch".to_string(),
+            locked_files_count: 2,
+            cheat_guard_ok: true,
+            evaluation: EvalRecord {
+                evaluated_at_unix: 1_700_000_100,
+                tree_fingerprint: "deadbeef".to_string(),
+                compare_against: "baseline".to_string(),
+                metric: MetricTarget::Wall,
+                reference_commit: "1234567890abcdef".to_string(),
+                verdict: EvalVerdict::EquivalenceFail,
+                reason: "stdout, \"sha\" mismatch\nline2".to_string(),
+                tamper_violations: Vec::new(),
+                build_passed: Some(true),
+                tests_passed: Some(true),
+                equivalence: Some(EquivalenceResult {
+                    passed: false,
+                    exit_code_match: true,
+                    stdout_match: false,
+                    files_match: true,
+                    oracle_passed: None,
+                    candidate_stdout_sha256: "b".repeat(64),
+                    details: "sha256 | mismatch".to_string(),
+                }),
+                stats: Some(ComparisonStats {
+                    baseline: SampleSummary {
+                        count: 15,
+                        mean_ms: 100.0,
+                        median_ms: 100.0,
+                        mad_ms: 1.5,
+                        iqr_ms: 3.0,
+                        min_ms: 96.0,
+                        max_ms: 105.0,
+                        p95_ms: 104.0,
+                        cv_pct: 2.0,
+                    },
+                    candidate: SampleSummary {
+                        count: 15,
+                        mean_ms: 50.0,
+                        median_ms: 50.0,
+                        mad_ms: 0.7,
+                        iqr_ms: 1.5,
+                        min_ms: 48.0,
+                        max_ms: 52.0,
+                        p95_ms: 51.5,
+                        cv_pct: 2.0,
+                    },
+                    speedup_median: 2.0,
+                    paired_ratio_median: f64::NAN,
+                    ci95_low: 1.9,
+                    ci95_high: 2.1,
+                    mann_whitney_p: 0.0001,
+                    verdict: BenchVerdict::Faster,
+                    reason: "faster".to_string(),
+                }),
+                secondary_stats: None,
+                speedup_vs_baseline: Some(2.0),
+                candidate_peak_rss_kb: Some(4096),
+                reference_peak_rss_kb: Some(4096),
+                changed_files: vec!["src/lib.rs".to_string()],
+                warnings: vec!["high variance".to_string()],
+            },
+        };
+
+        let txt = render_verify_text(&rep);
+        assert!(txt.contains("FAILED (EquivalenceFail)"));
+        assert!(txt.contains("Warning: high variance"));
+
+        let md = render_verify_markdown_with_footer(&rep, false);
+        assert!(md.contains("### oa verify (`FAILED`)"));
+        assert!(md.contains("`EQUIVALENCE_FAIL`"));
+        assert!(md.contains("sha256 \\| mismatch"));
+        assert!(!md.contains("Verified with"));
+
+        let md_foot = render_verify_markdown(&rep);
+        assert!(md_foot
+            .contains("Verified with <a href=\"https://github.com/alexander-src/oa\">oa</a>"));
+
+        let csv = render_verify_csv(&rep);
+        assert!(csv.starts_with("passed,verdict,metric,reference_commit,"));
+        assert!(
+            csv.contains("false,EQUIVALENCE_FAIL,wall,1234567890abcdef,2.0000,100.0000,50.0000,")
+        );
+        assert!(csv.contains("\"stdout, \"\"sha\"\" mismatch\nline2\""));
+        assert!(!csv.contains("NaN"));
+
+        let sarif: serde_json::Value = serde_json::from_str(&render_verify_sarif(&rep)).unwrap();
+        assert_eq!(sarif["version"], "2.1.0");
+        assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "OA003");
+        assert_eq!(
+            sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]
+                ["uri"],
+            "src/lib.rs"
+        );
     }
 }

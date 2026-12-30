@@ -69,7 +69,7 @@ oa checkpoint --keep --hypothesis "pack parser events in Int32Array tape"
 oa checkpoint --revert --hypothesis "switch lexer to finditer" --dead-end "0.96x regression"
 
 # End-to-end verification gate (exits non-zero on tamper, test failure, or noise)
-oa verify --pairs 20
+oa verify --pairs 20 --format md --junit verify.xml --sarif verify.sarif
 
 # Export Markdown, SVG, offline HTML, RFC 4180 CSV, SARIF 2.1.0, JUnit XML, and a clean git patch
 oa report --out REPORT.md
@@ -305,7 +305,7 @@ Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`, single-
 | `oa_profile` | `oa profile` | Profile current tree (or standalone `--cmd`), classify bottleneck, list live `--heap-track` / heap sites and `pahole` struct padding, diff vs `baseline` or `best` |
 | `oa_evaluate` | `oa evaluate` (`bench`) | Enforce Cheat Guard, build, run tests, check SHA-256 equivalence, run interleaved A/B pairs (`wall`, `rss`, or `pareto` with regression guardrails) |
 | `oa_checkpoint` | `oa checkpoint` | Advance `refs/oa/best` on verified wins or revert working tree and log dead ends |
-| `oa_verify` | `oa verify` | Fresh end-to-end verification of `HEAD` vs `refs/oa/baseline` with CI exit code and badge |
+| `oa_verify` | `oa verify` | Fresh end-to-end verification of `HEAD` vs `refs/oa/baseline` (`text\|json\|md\|csv\|sarif\|junit`, sidecars, CI exit code) |
 | `oa_status` | `oa status` | Live session metric, cumulative gain, Cheat Guard lock health, dirty files, diff stat |
 | `oa_ledger` | `oa ledger` | Filter/export experiment history (`--decision`, `--pareto`, `--limit`, `text\|json\|md\|csv`) |
 | `oa_report` | `oa report` | Export Markdown, JSON, dark/light SVG, offline HTML, RFC 4180 CSV, SARIF 2.1.0, or JUnit XML (`--format md\|json\|svg\|html\|csv\|sarif\|junit`) |

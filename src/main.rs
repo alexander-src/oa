@@ -23,6 +23,7 @@ use oa::html::{
 };
 use oa::junit::{
     render_compare_junit, render_matrix_junit, render_suite_junit, render_trend_junit,
+    render_verify_junit,
 };
 use oa::manpage::generate_manpage;
 use oa::mcp;
@@ -41,10 +42,11 @@ use oa::session::{
     render_csv_report, render_html_report, render_junit_report, render_ledger_csv,
     render_ledger_markdown, render_ledger_text, render_markdown_report, render_matrix_csv,
     render_matrix_markdown_with_footer, render_matrix_sarif, render_matrix_summary_csv,
-    render_sarif_report, render_svg_report, session_status, verify_session, CheckpointAction,
+    render_sarif_report, render_svg_report, render_verify_csv, render_verify_markdown_with_footer,
+    render_verify_sarif, render_verify_text, session_status, verify_session, CheckpointAction,
     CheckpointParams, CompareGitMatrixParams, CompareGitParams, CompareMatrixParams, CompareParams,
     EvalVerdict, EvaluateParams, InitParams, LedgerDecision, LedgerFormat, LedgerQuery,
-    MetricTarget, ProfileParams, VerifyParams,
+    MetricTarget, ProfileParams, VerifyFormat, VerifyParams,
 };
 use oa::setup;
 use oa::stats::BenchVerdict;
@@ -142,7 +144,7 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
             "USAGE:\n  oa run [OPTIONS]\n\nOPTIONS:\n  --agent <claude|codex|gemini|opencode|cmd>  Agent CLI adapter (default claude)\n  --agent-cmd <CMD>                           Custom command invoked each iteration (receives OA_PROMPT_FILE, OA_ITER)\n  --bench <CMD>                               Benchmark command (auto-discovered or synthesized via oa benchgen if omitted)\n  --test <CMD>                                Test suite command (auto-discovered if omitted)\n  --build <CMD>                               Build command (auto-discovered if omitted)\n  --prepare <CMD>                             Shell command run before each warmup and timed run (not timed)\n  --cleanup <CMD>                             Shell command run after each warmup and timed run (not timed)\n  --profile-cmd <CMD>                         Optional profiler command\n  --heap-track                                Linux: attach native LD_PRELOAD peak-live heap tracker during profiling\n  --metric <wall|rss|pareto>                  Objective metric (default pareto)\n  --max-rss-regression <RATIO>                Max allowed peak RSS ratio vs reference (default 1.05 under pareto)\n  --max-wall-regression <RATIO>               Max allowed wall ratio vs reference (default 1.05 under pareto)\n  --max-iters <N>                             Maximum optimization iterations (default 6)\n  --max-stale <N>                             Stop early after N consecutive non-kept iterations (default 2)\n  --pairs <N>                                 Interleaved A/B pairs per evaluation (default 10)\n  --warmup <N>                                Warmup pairs (default 2)\n  --min-speedup <RATIO>                       Minimum 95% CI lower bound to keep (default 1.03)\n  --alpha <P>                                 Mann-Whitney U alpha (default 0.01)\n  --pin-core <ID>                             Pin benchmark runs to Linux CPU core\n  --timeout <SECS>                            Kill any command run exceeding SECS (e.g. 5, 0.5, 500ms)\n  --allow-dirty                               Allow starting on a dirty working tree\n  --dry-run                                   Initialize, profile, and write iteration 1 prompt without invoking the agent\n  --path <DIR>                                Target repository directory\n  --json                                      Emit raw JSON output"
         ),
         "verify" => println!(
-            "USAGE:\n  oa verify [OPTIONS]\n\nOPTIONS:\n  --metric <wall|rss|pareto>     Override metric (wall, rss, or pareto)\n  --max-rss-regression <RATIO>   Reject if peak RSS exceeds RATIO x reference\n  --max-wall-regression <RATIO>  Reject if wall time exceeds RATIO x reference\n  --pairs <N>                    Interleaved A/B pairs vs baseline (default 15)\n  --warmup <N>                   Warmup pairs\n  --min-speedup <RATIO>          Override minimum 95% CI lower bound\n  --alpha <P>                    Override Mann-Whitney alpha\n  --timeout <SECS>               Kill any command run exceeding SECS (e.g. 5, 0.5, 500ms)\n  --path <DIR>                   Target repository directory\n  --json                         Emit raw JSON output"
+            "USAGE:\n  oa verify [OPTIONS]\n\nOPTIONS:\n  --metric <wall|rss|pareto>                     Override metric (wall, rss, or pareto)\n  --max-rss-regression <RATIO>                   Reject if peak RSS exceeds RATIO x reference\n  --max-wall-regression <RATIO>                  Reject if wall time exceeds RATIO x reference\n  --pairs <N>                                    Interleaved A/B pairs vs baseline (default 15)\n  --warmup <N>                                   Warmup pairs\n  --min-speedup <RATIO>                          Override minimum 95% CI lower bound\n  --alpha <P>                                    Override Mann-Whitney alpha\n  --timeout <SECS>                               Kill any command run exceeding SECS (e.g. 5, 0.5, 500ms)\n  --format <text|json|md|csv|sarif|junit>        Output format (default text; md/markdown accepted)\n  --markdown, --md                               Shorthand for --format md\n  --no-footer                                    Omit the one-line attribution footer from Markdown output\n  --csv <FILE>                                   Also write RFC 4180 CSV verification summary to FILE\n  --sarif <FILE>                                 Also write SARIF 2.1.0 verification report to FILE\n  --junit <FILE>                                 Also write JUnit XML verification report to FILE\n  -o, --out <FILE>                               Write formatted output to FILE instead of stdout\n  --path <DIR>                                   Target repository directory\n  --json                                         Shorthand for --format json"
         ),
         "status" => println!(
             "USAGE:\n  oa status [--path <DIR>] [--json]"
@@ -1415,7 +1417,12 @@ fn run_cli() -> Result<ExitCode, String> {
             let mut alpha = None;
             let mut timeout_secs = None;
             let mut path = None;
-            let mut as_json = false;
+            let mut format = VerifyFormat::Text;
+            let mut no_footer = false;
+            let mut out_path: Option<String> = None;
+            let mut csv_out_path: Option<String> = None;
+            let mut sarif_out_path: Option<String> = None;
+            let mut junit_out_path: Option<String> = None;
 
             let mut i = 0;
             while i < rest.len() {
@@ -1476,10 +1483,26 @@ fn run_cli() -> Result<ExitCode, String> {
                         let v = take_val(rest, &mut i, inline, "--timeout")?;
                         timeout_secs = Some(parse_timeout_secs(&v)?);
                     }
+                    "--format" => {
+                        let v = take_val(rest, &mut i, inline, "--format")?;
+                        format = VerifyFormat::parse_str(&v)?;
+                    }
+                    "--markdown" | "--md" => {
+                        reject_bool_value(flag, inline)?;
+                        format = VerifyFormat::Markdown;
+                    }
+                    "--no-footer" => {
+                        reject_bool_value(flag, inline)?;
+                        no_footer = true;
+                    }
+                    "--csv" => csv_out_path = Some(take_val(rest, &mut i, inline, "--csv")?),
+                    "--sarif" => sarif_out_path = Some(take_val(rest, &mut i, inline, "--sarif")?),
+                    "--junit" => junit_out_path = Some(take_val(rest, &mut i, inline, "--junit")?),
+                    "-o" | "--out" => out_path = Some(take_val(rest, &mut i, inline, flag)?),
                     "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
                     "--json" => {
                         reject_bool_value(flag, inline)?;
-                        as_json = true;
+                        format = VerifyFormat::Json;
                     }
                     _ => return Err(format!("unknown option '{}' for verify", rest[i])),
                 }
@@ -1498,16 +1521,45 @@ fn run_cli() -> Result<ExitCode, String> {
                 alpha,
             })?;
 
-            if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-                );
-            } else {
-                println!("{}", rep.badge);
-                for w in &rep.evaluation.warnings {
-                    println!("Warning: {w}");
+            if let Some(ref file) = csv_out_path {
+                write_output_file(file, &render_verify_csv(&rep), "verify CSV report")?;
+            }
+            if let Some(ref file) = sarif_out_path {
+                write_output_file(file, &render_verify_sarif(&rep), "verify SARIF report")?;
+            }
+            if let Some(ref file) = junit_out_path {
+                write_output_file(file, &render_verify_junit(&rep), "verify JUnit report")?;
+            }
+
+            let rendered = match format {
+                VerifyFormat::Text => {
+                    let mut text = render_verify_text(&rep);
+                    if let Some(ref file) = csv_out_path {
+                        text.push_str(&format!("CSV    : {file}\n"));
+                    }
+                    if let Some(ref file) = sarif_out_path {
+                        text.push_str(&format!("SARIF  : {file}\n"));
+                    }
+                    if let Some(ref file) = junit_out_path {
+                        text.push_str(&format!("JUnit  : {file}\n"));
+                    }
+                    text
                 }
+                VerifyFormat::Json => format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+                ),
+                VerifyFormat::Markdown => render_verify_markdown_with_footer(&rep, !no_footer),
+                VerifyFormat::Csv => render_verify_csv(&rep),
+                VerifyFormat::Sarif => render_verify_sarif(&rep),
+                VerifyFormat::Junit => render_verify_junit(&rep),
+            };
+
+            if let Some(ref file) = out_path {
+                write_output_file(file, &rendered, "verify report")?;
+                println!("Wrote verify report to {file}");
+            } else {
+                print!("{rendered}");
             }
             if rep.passed {
                 Ok(ExitCode::SUCCESS)

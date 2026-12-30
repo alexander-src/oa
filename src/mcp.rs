@@ -17,6 +17,7 @@ use crate::html::{
 };
 use crate::junit::{
     render_compare_junit, render_matrix_junit, render_suite_junit, render_trend_junit,
+    render_verify_junit,
 };
 use crate::profile_diff::{
     render_profile_diff_csv, render_profile_diff_markdown, render_profile_diff_text,
@@ -32,10 +33,11 @@ use crate::session::{
     render_compare_markdown_with_footer, render_compare_sarif, render_ledger_csv,
     render_ledger_markdown, render_ledger_text, render_markdown_report,
     render_matrix_markdown_with_footer, render_matrix_sarif, render_matrix_summary_csv,
-    render_svg_report, session_status, verify_session, CheckpointAction, CheckpointParams,
+    render_svg_report, render_verify_csv, render_verify_markdown_with_footer, render_verify_sarif,
+    render_verify_text, session_status, verify_session, CheckpointAction, CheckpointParams,
     CompareGitMatrixParams, CompareGitParams, CompareMatrixParams, CompareParams, EvaluateParams,
     InitParams, LedgerDecision, LedgerFormat, LedgerQuery, MetricTarget, ProfileParams,
-    VerifyParams,
+    VerifyFormat, VerifyParams,
 };
 use crate::suite::{
     list_suite, render_suite_csv, render_suite_list_csv, render_suite_list_markdown,
@@ -262,7 +264,9 @@ fn tool_schemas() -> Value {
                     "warmup": { "type": "integer" },
                     "min_speedup": { "type": "number" },
                     "alpha": { "type": "number" },
-                    "timeout_secs": { "type": "number", "description": "Optional per-run command timeout in seconds (must be > 0)." }
+                    "timeout_secs": { "type": "number", "description": "Optional per-run command timeout in seconds (must be > 0)." },
+                    "format": { "type": "string", "enum": ["json", "text", "md", "markdown", "csv", "sarif", "junit"], "description": "Output format: json (default), text, md, csv, sarif, or junit." },
+                    "no_footer": { "type": "boolean", "description": "Omit the one-line attribution footer when format is 'md' or 'markdown'." }
                 }
             }
         }),
@@ -505,7 +509,9 @@ fn tool_schemas() -> Value {
                     "warmup": { "type": "integer" },
                     "min_speedup": { "type": "number" },
                     "alpha": { "type": "number" },
-                    "timeout_secs": { "type": "number", "description": "Optional per-run command timeout in seconds (must be > 0)." }
+                    "timeout_secs": { "type": "number", "description": "Optional per-run command timeout in seconds (must be > 0)." },
+                    "format": { "type": "string", "enum": ["json", "text", "md", "markdown", "csv", "sarif", "junit"], "description": "Output format: json (default), text, md, csv, sarif, or junit." },
+                    "no_footer": { "type": "boolean", "description": "Omit the one-line attribution footer when format is 'md' or 'markdown'." }
                 }
             }
         }),
@@ -1507,6 +1513,19 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 Some(m) => Some(MetricTarget::parse_str(&m)?),
                 None => None,
             };
+            let format = match args.get("format") {
+                None | Some(Value::Null) => VerifyFormat::Json,
+                Some(Value::String(s)) => VerifyFormat::parse_str(s)?,
+                Some(other) => {
+                    return Err(format!(
+                        "invalid format {other}: expected json, text, md, markdown, csv, sarif, or junit"
+                    ));
+                }
+            };
+            let no_footer = args
+                .get("no_footer")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let params = VerifyParams {
                 path: str_arg(args, "path"),
                 metric,
@@ -1524,7 +1543,14 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
                 alpha: args.get("alpha").and_then(|v| v.as_f64()),
             };
             let res = verify_session(params)?;
-            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+            match format {
+                VerifyFormat::Json => serde_json::to_string_pretty(&res).map_err(|e| e.to_string()),
+                VerifyFormat::Text => Ok(render_verify_text(&res)),
+                VerifyFormat::Markdown => Ok(render_verify_markdown_with_footer(&res, !no_footer)),
+                VerifyFormat::Csv => Ok(render_verify_csv(&res)),
+                VerifyFormat::Sarif => Ok(render_verify_sarif(&res)),
+                VerifyFormat::Junit => Ok(render_verify_junit(&res)),
+            }
         }
         "oa_diff" => {
             let path = str_arg(args, "path");

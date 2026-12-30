@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use crate::guard::{hash_prefix, TamperViolation};
 use crate::session::{
     BaselineRecord, CompareMatrixResult, CompareResult, EvalRecord, EvalVerdict, LedgerResponse,
-    MetricTarget, SessionConfig,
+    MetricTarget, SessionConfig, VerifyReport,
 };
 use crate::stats::BenchVerdict;
 use crate::suite::{SuiteBenchStatus, SuiteReport};
@@ -1380,6 +1380,227 @@ pub fn render_session_junit(
     render_junit_document("oa session", &[suite])
 }
 
+/// Renders an `oa verify` gate report as JUnit XML (`oa verify --format junit` / `--junit <FILE>`).
+pub fn render_verify_junit(rep: &VerifyReport) -> String {
+    let ev = &rep.evaluation;
+    let wall_stats = if ev.metric == MetricTarget::Rss {
+        ev.secondary_stats.as_ref()
+    } else {
+        ev.stats.as_ref()
+    };
+
+    let mut suite_props = Vec::new();
+    push_prop(&mut suite_props, "passed", rep.passed.to_string());
+    push_prop(&mut suite_props, "verdict", eval_verdict_str(ev.verdict));
+    push_prop(&mut suite_props, "metric", metric_str(ev.metric));
+    push_prop(&mut suite_props, "reference_commit", &ev.reference_commit);
+    push_prop(
+        &mut suite_props,
+        "locked_files_count",
+        rep.locked_files_count.to_string(),
+    );
+    push_prop(
+        &mut suite_props,
+        "cheat_guard_ok",
+        rep.cheat_guard_ok.to_string(),
+    );
+    if let Some(ref st) = ev.stats {
+        push_prop(
+            &mut suite_props,
+            "paired_ratio_median",
+            format!("{:.4}", sanitize_f64(st.paired_ratio_median, 1.0)),
+        );
+        push_prop(
+            &mut suite_props,
+            "ci95_low",
+            format!("{:.4}", sanitize_f64(st.ci95_low, 1.0)),
+        );
+        push_prop(
+            &mut suite_props,
+            "ci95_high",
+            format!("{:.4}", sanitize_f64(st.ci95_high, 1.0)),
+        );
+        push_prop(
+            &mut suite_props,
+            "mann_whitney_p",
+            format!("{:.6}", sanitize_f64(st.mann_whitney_p, 1.0)),
+        );
+    }
+    if let Some(ra) = ev.reference_peak_rss_kb {
+        push_prop(&mut suite_props, "reference_peak_rss_kb", ra.to_string());
+    }
+    if let Some(rb) = ev.candidate_peak_rss_kb {
+        push_prop(&mut suite_props, "candidate_peak_rss_kb", rb.to_string());
+    }
+
+    let mut cases = Vec::with_capacity(4);
+
+    // 1. Cheat Guard integrity check.
+    let guard_failed = !rep.cheat_guard_ok
+        || !ev.tamper_violations.is_empty()
+        || ev.verdict == EvalVerdict::CheatBlocked;
+    let guard_outcome = if guard_failed {
+        let details = if ev.tamper_violations.is_empty() {
+            ev.reason.clone()
+        } else {
+            ev.tamper_violations
+                .iter()
+                .map(|v| format!("OA004: Cheat Guard violation on '{}': {}", v.path, v.reason))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let message = details.lines().next().unwrap_or(&ev.reason).to_string();
+        JunitOutcome::Failed {
+            rule_type: "OA004".to_string(),
+            message,
+            details,
+        }
+    } else {
+        JunitOutcome::Passed
+    };
+    cases.push(JunitTestCase {
+        classname: "oa.verify".to_string(),
+        name: "cheat-guard".to_string(),
+        time_secs: 0.0,
+        properties: vec![(
+            "locked_files_count".to_string(),
+            rep.locked_files_count.to_string(),
+        )],
+        outcome: guard_outcome,
+    });
+
+    // 2. Build and test suite gate.
+    let build_or_test_failed =
+        matches!(ev.verdict, EvalVerdict::BuildFail | EvalVerdict::TestsFail)
+            || ev.build_passed == Some(false)
+            || ev.tests_passed == Some(false);
+    let build_outcome = if build_or_test_failed {
+        JunitOutcome::Failed {
+            rule_type: "OA004".to_string(),
+            message: ev.reason.clone(),
+            details: ev.reason.clone(),
+        }
+    } else if ev.build_passed.is_none() && ev.tests_passed.is_none() {
+        JunitOutcome::Skipped {
+            message: "no build or test command configured".to_string(),
+        }
+    } else {
+        JunitOutcome::Passed
+    };
+    cases.push(JunitTestCase {
+        classname: "oa.verify".to_string(),
+        name: "build-and-tests".to_string(),
+        time_secs: 0.0,
+        properties: Vec::new(),
+        outcome: build_outcome,
+    });
+
+    // 3. Behavioral equivalence gate.
+    let eq_outcome = if let Some(ref eq) = ev.equivalence {
+        if eq.passed && ev.verdict != EvalVerdict::EquivalenceFail {
+            JunitOutcome::Passed
+        } else {
+            let msg = format!("Equivalence gate failed: {}", eq.details);
+            JunitOutcome::Failed {
+                rule_type: "OA003".to_string(),
+                message: msg.clone(),
+                details: msg,
+            }
+        }
+    } else if ev.verdict == EvalVerdict::EquivalenceFail {
+        JunitOutcome::Failed {
+            rule_type: "OA003".to_string(),
+            message: ev.reason.clone(),
+            details: ev.reason.clone(),
+        }
+    } else {
+        JunitOutcome::Skipped {
+            message: "equivalence check not executed before earlier gate failure".to_string(),
+        }
+    };
+    let mut eq_props = Vec::new();
+    if let Some(ref eq) = ev.equivalence {
+        push_prop(&mut eq_props, "stdout_sha256", &eq.candidate_stdout_sha256);
+    }
+    cases.push(JunitTestCase {
+        classname: "oa.verify".to_string(),
+        name: "equivalence".to_string(),
+        time_secs: 0.0,
+        properties: eq_props,
+        outcome: eq_outcome,
+    });
+
+    // 4. Statistical performance / regression gate.
+    let perf_time_secs = wall_stats
+        .map(|s| sanitize_f64(s.candidate.median_ms, 0.0) / 1000.0)
+        .unwrap_or(0.0);
+    let mut perf_props = Vec::new();
+    if let Some(w) = wall_stats {
+        push_prop(
+            &mut perf_props,
+            "baseline_median_ms",
+            format!("{:.4}", sanitize_f64(w.baseline.median_ms, 0.0)),
+        );
+        push_prop(
+            &mut perf_props,
+            "candidate_median_ms",
+            format!("{:.4}", sanitize_f64(w.candidate.median_ms, 0.0)),
+        );
+    }
+    let perf_outcome = if rep.passed {
+        JunitOutcome::Passed
+    } else if ev.verdict == EvalVerdict::RegressionReject {
+        let primary_slower = ev
+            .stats
+            .as_ref()
+            .map(|s| s.verdict == BenchVerdict::Slower)
+            .unwrap_or(false);
+        let sec_slower = ev
+            .secondary_stats
+            .as_ref()
+            .map(|s| s.verdict == BenchVerdict::Slower)
+            .unwrap_or(false);
+        let (is_wall, is_rss) =
+            classify_compare_regression_rules(ev.metric, &ev.reason, primary_slower, sec_slower);
+        let rule_type = if is_wall {
+            "OA001"
+        } else if is_rss {
+            "OA002"
+        } else {
+            "OA001"
+        };
+        JunitOutcome::Failed {
+            rule_type: rule_type.to_string(),
+            message: ev.reason.clone(),
+            details: ev.reason.clone(),
+        }
+    } else if ev.verdict == EvalVerdict::NoiseReject {
+        JunitOutcome::Failed {
+            rule_type: "OA001".to_string(),
+            message: ev.reason.clone(),
+            details: ev.reason.clone(),
+        }
+    } else {
+        JunitOutcome::Skipped {
+            message: format!("skipped after {}", eval_verdict_str(ev.verdict)),
+        }
+    };
+    cases.push(JunitTestCase {
+        classname: "oa.verify".to_string(),
+        name: "performance-gate".to_string(),
+        time_secs: perf_time_secs,
+        properties: perf_props,
+        outcome: perf_outcome,
+    });
+
+    let suite = JunitSuite {
+        name: "oa.verify".to_string(),
+        properties: suite_props,
+        cases,
+    };
+    render_junit_document("oa verify", &[suite])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1884,5 +2105,63 @@ mod tests {
         );
         assert!(tamper_xml.contains("tests=\"4\" failures=\"1\" errors=\"0\" skipped=\"1\""));
         assert!(tamper_xml.contains("<failure type=\"OA004\""));
+    }
+
+    #[test]
+    fn render_verify_junit_covers_pass_and_regression_failure() {
+        let mut rep = crate::session::VerifyReport {
+            passed: true,
+            badge: "VERIFIED: 2.00x wall".to_string(),
+            locked_files_count: 1,
+            cheat_guard_ok: true,
+            evaluation: crate::session::EvalRecord {
+                evaluated_at_unix: 1_700_000_200,
+                tree_fingerprint: "deadbeef".to_string(),
+                compare_against: "baseline".to_string(),
+                metric: MetricTarget::Wall,
+                reference_commit: "aaa".to_string(),
+                verdict: EvalVerdict::KeepRecommended,
+                reason: "verified".to_string(),
+                tamper_violations: Vec::new(),
+                build_passed: Some(true),
+                tests_passed: Some(true),
+                equivalence: Some(crate::guard::EquivalenceResult {
+                    passed: true,
+                    exit_code_match: true,
+                    stdout_match: true,
+                    files_match: true,
+                    oracle_passed: None,
+                    candidate_stdout_sha256: "a".repeat(64),
+                    details: "exact".to_string(),
+                }),
+                stats: Some(ComparisonStats {
+                    baseline: sample_summary(20.0, 15),
+                    candidate: sample_summary(10.0, 15),
+                    speedup_median: 2.0,
+                    paired_ratio_median: 2.0,
+                    ci95_low: 1.85,
+                    ci95_high: 2.15,
+                    mann_whitney_p: 0.0001,
+                    verdict: BenchVerdict::Faster,
+                    reason: "faster".to_string(),
+                }),
+                secondary_stats: None,
+                speedup_vs_baseline: Some(2.0),
+                candidate_peak_rss_kb: Some(4096),
+                reference_peak_rss_kb: Some(4096),
+                changed_files: vec!["src/lib.rs".to_string()],
+                warnings: Vec::new(),
+            },
+        };
+        let ok_xml = render_verify_junit(&rep);
+        assert!(ok_xml.contains("name=\"oa.verify\""));
+        assert!(ok_xml.contains("tests=\"4\" failures=\"0\" errors=\"0\" skipped=\"0\""));
+
+        rep.passed = false;
+        rep.evaluation.verdict = EvalVerdict::RegressionReject;
+        rep.evaluation.reason = "RSS guardrail rejected candidate".to_string();
+        let fail_xml = render_verify_junit(&rep);
+        assert!(fail_xml.contains("tests=\"4\" failures=\"1\" errors=\"0\" skipped=\"0\""));
+        assert!(fail_xml.contains("<failure type=\"OA002\""));
     }
 }

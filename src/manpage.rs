@@ -4,7 +4,7 @@ pub fn generate_manpage() -> String {
     MANPAGE_TEMPLATE.replace("{{VERSION}}", version)
 }
 
-const MANPAGE_TEMPLATE: &str = r#".TH OA 1 "2026-12-25" "oa {{VERSION}}" "User Commands"
+const MANPAGE_TEMPLATE: &str = r#".TH OA 1 "2026-12-30" "oa {{VERSION}}" "User Commands"
 .SH NAME
 oa \- Optimize Anything: cross-language profiling, equivalence-gated benchmarking, regression bisection, and MCP harness
 .SH SYNOPSIS
@@ -200,8 +200,15 @@ Run a fresh end-to-end verification of HEAD against
 .B refs/oa/baseline
 (default 15 interleaved pairs) suitable for CI and pull-request merge gates.
 Supports
+.BR \-\-format " (" text|json|md|markdown|csv|sarif|junit ),
+.BR \-\-markdown ,
+.BR \-\-no\-footer ,
+.BR \-\-csv ,
+.BR \-\-sarif ,
+.BR \-\-junit ,
+.BR \-o / \-\-out ,
 .BR \-\-timeout
-for per-run command bounds.
+for per-run command bounds, and standard metric/threshold options.
 Exits non-zero (code 2) if any gate fails.
 .TP
 .B status [\-\-path \fIDIR\fR] [\-\-json]

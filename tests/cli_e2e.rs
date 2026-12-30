@@ -3990,3 +3990,108 @@ fn cli_ledger_filters_formats_and_writes_csv_and_markdown_files() {
     ]);
     assert!(!bad.status.success());
 }
+
+#[test]
+fn cli_verify_exports_markdown_csv_sarif_junit_and_preserves_exit_code() {
+    let dir = TempDir::new("verify_formats");
+    dir.init_git_repo();
+    let py = python_bin();
+
+    dir.write(
+        "work.py",
+        "val = sum(i * i for i in range(500))\nprint(val)\n",
+    );
+    dir.git(&["add", "work.py"]);
+    dir.git(&["commit", "-m", "add work.py"]);
+
+    let bench_cmd = format!("{py} work.py");
+    let init = run_oa(&[
+        "init",
+        "--path",
+        &dir.path.to_string_lossy(),
+        "--bench",
+        &bench_cmd,
+        "--pairs",
+        "3",
+        "--warmup",
+        "0",
+        "--json",
+    ]);
+    assert!(
+        init.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    // Break stdout equivalence so verify fails (exit code 2) and emits structured failure artifacts
+    dir.write("work.py", "print(0)\n");
+    let md_out = dir.path.join("ci/verify.md");
+    let csv_sidecar = dir.path.join("ci/verify.csv");
+    let sarif_sidecar = dir.path.join("ci/verify.sarif");
+    let junit_sidecar = dir.path.join("ci/verify.xml");
+
+    let verify_fail = run_oa(&[
+        "verify",
+        "--path",
+        &dir.path.to_string_lossy(),
+        "--pairs",
+        "3",
+        "--warmup",
+        "0",
+        "--format",
+        "md",
+        "--no-footer",
+        "--csv",
+        &csv_sidecar.to_string_lossy(),
+        "--sarif",
+        &sarif_sidecar.to_string_lossy(),
+        "--junit",
+        &junit_sidecar.to_string_lossy(),
+        "-o",
+        &md_out.to_string_lossy(),
+    ]);
+    assert_eq!(verify_fail.status.code(), Some(2));
+
+    let md_text = fs::read_to_string(&md_out).unwrap();
+    assert!(md_text.contains("### oa verify (`FAILED`)"));
+    assert!(md_text.contains("`EQUIVALENCE_FAIL`"));
+    assert!(!md_text.contains("Verified with"));
+
+    let csv_text = fs::read_to_string(&csv_sidecar).unwrap();
+    assert!(csv_text.starts_with("passed,verdict,metric,reference_commit,"));
+    assert!(csv_text.contains("false,EQUIVALENCE_FAIL,wall,"));
+
+    let sarif: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&sarif_sidecar).unwrap()).unwrap();
+    assert_eq!(sarif["version"], "2.1.0");
+    assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "OA003");
+
+    let junit_text = fs::read_to_string(&junit_sidecar).unwrap();
+    assert!(junit_text.contains("name=\"oa.verify\""));
+    assert!(junit_text.contains("<failure type=\"OA003\""));
+
+    // Emit JUnit directly to stdout via --format junit
+    let verify_junit_stdout = run_oa(&[
+        "verify",
+        "--path",
+        &dir.path.to_string_lossy(),
+        "--pairs",
+        "3",
+        "--warmup",
+        "0",
+        "--format",
+        "junit",
+    ]);
+    assert_eq!(verify_junit_stdout.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&verify_junit_stdout.stdout).contains("name=\"equivalence\""));
+
+    // Invalid --format returns usage error (exit 1)
+    let bad_fmt = run_oa(&[
+        "verify",
+        "--path",
+        &dir.path.to_string_lossy(),
+        "--format",
+        "toml",
+    ]);
+    assert_eq!(bad_fmt.status.code(), Some(1));
+}
