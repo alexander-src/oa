@@ -4095,3 +4095,63 @@ fn cli_verify_exports_markdown_csv_sarif_junit_and_preserves_exit_code() {
     ]);
     assert_eq!(bad_fmt.status.code(), Some(1));
 }
+
+#[test]
+fn cli_doctor_and_discover_export_markdown_csv_and_out_files() {
+    let dir = TempDir::new("doctor_discover_formats");
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname=\"demo\"\nversion=\"0.1.0\"\n",
+    );
+    dir.write("benches/bench.py", "print('ok')\n");
+
+    let disc_md = dir.path.join("out/discover.md");
+    let disc_csv = dir.path.join("out/discover.csv");
+    let disc_out = run_oa(&[
+        "discover",
+        "--path",
+        &dir.path.to_string_lossy(),
+        "--format",
+        "md",
+        "--csv",
+        &disc_csv.to_string_lossy(),
+        "-o",
+        &disc_md.to_string_lossy(),
+    ]);
+    assert!(
+        disc_out.status.success(),
+        "discover failed: {}",
+        String::from_utf8_lossy(&disc_out.stderr)
+    );
+    let d_md = fs::read_to_string(&disc_md).unwrap();
+    assert!(d_md.contains("### oa discover"));
+    assert!(d_md.contains("#### Benchmark Candidates"));
+    let d_csv = fs::read_to_string(&disc_csv).unwrap();
+    assert!(d_csv.starts_with("repo_root,languages,build_system,"));
+    assert!(d_csv.contains("rust"));
+
+    let doc_md = dir.path.join("out/doctor.md");
+    let doc_csv = dir.path.join("out/doctor.csv");
+    let doc_out = run_oa(&[
+        "doctor",
+        "--markdown",
+        "--csv",
+        &doc_csv.to_string_lossy(),
+        "--out",
+        &doc_md.to_string_lossy(),
+    ]);
+    assert!(
+        doc_out.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
+    let doc_md_raw = fs::read_to_string(&doc_md).unwrap();
+    assert!(doc_md_raw.contains("#### Tooling & Profilers"));
+    assert!(doc_md_raw.contains("| `rust:cargo` | `ok` |"));
+    let doc_csv_raw = fs::read_to_string(&doc_csv).unwrap();
+    assert!(doc_csv_raw.starts_with("section,name,status,available,detail\n"));
+    assert!(doc_csv_raw.contains("check,rust:cargo,ok,true,"));
+
+    let bad_doc = run_oa(&["doctor", "--format", "sarif"]);
+    assert_eq!(bad_doc.status.code(), Some(1));
+}

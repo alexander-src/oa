@@ -1786,6 +1786,60 @@ fn mcp_matrix_bisect_trend_and_snapshots() {
     .unwrap();
     assert_eq!(prep_ok_json["outputs_identical"], true);
 
+    // oa_discover and oa_doctor optional format (md, csv, and invalid rejection)
+    let disc_md = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 19,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_discover",
+                "arguments": { "path": dir.to_string_lossy(), "format": "md" }
+            }
+        }),
+    );
+    assert_eq!(disc_md["result"]["isError"], false);
+    assert!(disc_md["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("### oa discover"));
+
+    let doc_csv = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_doctor",
+                "arguments": { "format": "csv" }
+            }
+        }),
+    );
+    assert_eq!(doc_csv["result"]["isError"], false);
+    assert!(doc_csv["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("section,name,status,available,detail\n"));
+
+    let doc_bad = send_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "oa_doctor",
+                "arguments": { "format": "xml" }
+            }
+        }),
+    );
+    assert_eq!(doc_bad["result"]["isError"], true);
+
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }
