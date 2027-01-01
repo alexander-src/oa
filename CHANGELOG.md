@@ -2,6 +2,13 @@
 
 All notable changes to `oa` are documented in this file.
 
+## [0.24.0] - 2027-01-01
+
+### Multi-format and file export parity for `oa doctor` and `oa discover`
+- Added `DoctorFormat` (`text`, `json`, `md`/`markdown`, `csv`), `render_doctor_text`, `render_doctor_markdown`, and strict RFC 4180 `render_doctor_csv` in `src/doctor.rs`, plus `DiscoverFormat`, `render_discover_text`, `render_discover_markdown`, and `render_discover_csv` in `src/discover.rs` (reusing `session::escape_csv_field` and `session::format_md_code_span`).
+- Added `--format <text|json|md|csv>`, `--markdown`/`--md`, `--csv <FILE>`, `-o`/`--out <FILE>`, and `--json` parity to `oa doctor` and `oa discover` in `src/main.rs`, and added optional `format` (`json`, `text`, `md`/`markdown`, `csv`) to MCP tools `oa_doctor` and `oa_discover` in `src/mcp.rs` while keeping default JSON output backward-compatible.
+- Updated CLI help, all 4 shell completions (`bash`, `zsh`, `fish`, `powershell`), `oa(1)` man page (`2027-01-01`), `README.md`, unit tests, and integration tests (`tests/cli_e2e.rs`, `tests/mcp_protocol.rs`).
+
 ## [0.23.0] - 2026-12-30
 
 ### Multi-format and CI sidecar export parity for `oa verify`

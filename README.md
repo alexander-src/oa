@@ -40,6 +40,7 @@ Check local profiler backends (`python`, `node`, `go`, `cargo`, `perf`, `pahole`
 
 ```bash
 oa doctor
+oa doctor --format md -o doctor.md
 ```
 
 ### Connect your agent (MCP)
@@ -299,7 +300,7 @@ Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`, single-
 
 | MCP Tool | CLI Equivalent | Purpose |
 | --- | --- | --- |
-| `oa_discover` | `oa discover` | Zero-config repo scanner inferring languages, build/test commands, and benchmark candidates |
+| `oa_discover` | `oa discover` | Zero-config repo scanner inferring languages, build/test commands, and benchmark candidates (`json`, `text`, `md`, `csv`) |
 | `oa_benchgen` | `oa benchgen` | Generate a deterministic benchmark harness when a repo has no ready-made benchmark |
 | `oa_init` | `oa init` | Lock test/bench files, snapshot `refs/oa/baseline`, capture output SHA-256 and baseline profile |
 | `oa_profile` | `oa profile` | Profile current tree (or standalone `--cmd`), classify bottleneck, list live `--heap-track` / heap sites and `pahole` struct padding, diff vs `baseline` or `best` |
@@ -317,7 +318,7 @@ Also supports `mode: compare` (any two commands via `cmd-a` and `cmd-b`, single-
 | `oa_snapshot_diff` | `oa snapshot-diff` | Offline statistical diff of two saved benchmark JSON snapshots without executing commands (text, JSON, Markdown, HTML, JUnit XML, SARIF, CSV, SVG) |
 | `oa_profile_diff` | `oa profile-diff` | Side-by-side hotspot diff across two `oa profile` JSON reports or folded stack files (text, JSON, Markdown, CSV, HTML) |
 | `oa_suite` | `oa suite` | Run or validate (`--list` / `list_only`) a declarative multi-benchmark suite and absolute wall/RSS budgets from `oa.toml` (`--summary`, `--fail-fast`, text, JSON, Markdown, CSV, HTML, SARIF, JUnit XML) |
-| `oa_doctor` | `oa doctor` | Inspect local hardware, profilers (`python`, `node`, `go`, `cargo`, `perf`, `pahole`, `sample`), RSS support, host stability audit, and agent MCP/skill configs |
+| `oa_doctor` | `oa doctor` | Inspect local hardware, profilers (`python`, `node`, `go`, `cargo`, `perf`, `pahole`, `sample`), RSS support, host stability audit, and agent MCP/skill configs (`json`, `text`, `md`, `csv`) |
 | `oa_clean` | `oa clean [--refs]` | Remove `.oa/` shadow worktrees and session state (requires `confirm: true` via MCP, preserves working tree edits) |
 
 Additional CLI commands (all supporting both `--flag value` and `--flag=value`): `oa snapshot-info` (offline metadata and distribution summary for 1+ saved snapshot JSON files or directories with `--sort-by name|median|rss|timestamp`, `--format text|json|md|csv`, and `--csv`), `oa snapshot-diff` (offline statistical diff of two saved snapshot JSON files with `--max-regression-pct`, `--max-rss-pct`, `--min-effect-pct`, `--check-output`, `--fail-on-regression`, and `--format text|json|md|html|junit|sarif|csv|svg`), `oa trend` (longitudinal wall/RSS trend analysis and HTML/CSV/SARIF/JUnit export across saved snapshot JSON files or directories with `--sort`, `--threshold`, `--fail-on-regression`, and `--format text|json|md|csv|html|sarif|junit`), `oa bisect` (statistical `O(log N)` git regression bisection with `--good`, `--bad`, `--bench`, `--threshold`, `--max-rss-regression`, `--markdown`, `--html`), `oa run` (autonomous `discover -> benchgen -> profile -> agent -> evaluate -> keep/revert` loop with `--agent claude|codex|gemini|opencode|cmd`, `--metric pareto`, and `--heap-track`), `oa completions <bash|zsh|fish|powershell>` (shell completions), `oa man [-o <FILE>]` (Unix `man(1)` roff manual page), `oa demo` (self-contained walkthrough), `oa doctor` (local profiler & agent check), `oa setup` (auto-configure MCP + `SKILL.md`), and `oa clean [--refs]`.
