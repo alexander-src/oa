@@ -1,11 +1,13 @@
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Serialize;
 
-use crate::env_audit::{collect_env_audit, EnvAuditReport};
+use crate::env_audit::{collect_env_audit, AuditSeverity, EnvAuditReport};
 use crate::runner::{collect_host_info, command_exists, HostInfo};
+use crate::session::{escape_csv_field, format_md_code_span};
 use crate::setup::{codex_has_oa_mcp, discover_targets, AgentTarget};
 
 #[derive(Debug, Clone, Serialize)]
@@ -296,6 +298,178 @@ pub fn run_doctor() -> DoctorReport {
     }
 }
 
+/// Output format for `oa doctor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoctorFormat {
+    Text,
+    Json,
+    Markdown,
+    Csv,
+}
+
+impl DoctorFormat {
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "text" | "table" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            "md" | "markdown" => Ok(Self::Markdown),
+            "csv" => Ok(Self::Csv),
+            other => Err(format!(
+                "invalid --format '{other}' for doctor: expected text, json, md, markdown, or csv"
+            )),
+        }
+    }
+}
+
+fn md_table_cell(raw: &str) -> String {
+    raw.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
+/// Renders an `oa doctor` report in human-readable plain text.
+pub fn render_doctor_text(rep: &DoctorReport) -> String {
+    let mut out = String::with_capacity(1024);
+    let _ = writeln!(
+        out,
+        "oa {} doctor ({} {} | {}, {} CPUs)",
+        rep.version, rep.host.os, rep.host.arch, rep.host.cpu_model, rep.host.logical_cpus
+    );
+    out.push_str("\nTooling & profilers:\n");
+    for c in &rep.checks {
+        let mark = if c.available { "ok" } else { "--" };
+        let _ = writeln!(out, "  [{mark}] {:<28} {}", c.name, c.detail);
+    }
+    out.push_str("\nCoding agents:\n");
+    for a in &rep.agents {
+        let mark = if a.available { "ok" } else { "--" };
+        let _ = writeln!(out, "  [{mark}] {:<14} {}", a.name, a.detail);
+    }
+    let _ = writeln!(
+        out,
+        "\nEnvironment stability audit ({}):",
+        if rep.env_audit.stable {
+            "stable"
+        } else {
+            "warnings detected"
+        }
+    );
+    for f in &rep.env_audit.findings {
+        let mark = match f.severity {
+            AuditSeverity::Ok => "ok",
+            AuditSeverity::Warning => "warn",
+            AuditSeverity::Info => "info",
+        };
+        let _ = writeln!(out, "  [{mark:<4}] {:<18} {}", f.check, f.message);
+    }
+    out
+}
+
+/// Renders an `oa doctor` report as GitHub-Flavored Markdown.
+pub fn render_doctor_markdown(rep: &DoctorReport) -> String {
+    let mut out = String::with_capacity(1536);
+    let _ = writeln!(out, "### oa {} doctor\n", md_table_cell(&rep.version));
+    let _ = writeln!(
+        out,
+        "- Host: `{}` `{}` | {} ({} CPUs)",
+        md_table_cell(&rep.host.os),
+        md_table_cell(&rep.host.arch),
+        format_md_code_span(&rep.host.cpu_model, false),
+        rep.host.logical_cpus
+    );
+    let _ = writeln!(
+        out,
+        "- Environment: `{}`\n",
+        if rep.env_audit.stable {
+            "stable"
+        } else {
+            "warnings detected"
+        }
+    );
+
+    out.push_str("#### Tooling & Profilers\n\n| Check | Status | Detail |\n| --- | --- | --- |\n");
+    for c in &rep.checks {
+        let _ = writeln!(
+            out,
+            "| {} | `{}` | {} |",
+            format_md_code_span(&c.name, true),
+            if c.available { "ok" } else { "missing" },
+            md_table_cell(&c.detail)
+        );
+    }
+
+    out.push_str("\n#### Coding Agents\n\n| Agent | Status | Detail |\n| --- | --- | --- |\n");
+    for a in &rep.agents {
+        let _ = writeln!(
+            out,
+            "| {} | `{}` | {} |",
+            format_md_code_span(&a.name, true),
+            if a.available { "ok" } else { "not configured" },
+            md_table_cell(&a.detail)
+        );
+    }
+
+    out.push_str(
+        "\n#### Environment Stability\n\n| Check | Severity | Message |\n| --- | --- | --- |\n",
+    );
+    for f in &rep.env_audit.findings {
+        let sev = match f.severity {
+            AuditSeverity::Ok => "ok",
+            AuditSeverity::Warning => "warn",
+            AuditSeverity::Info => "info",
+        };
+        let _ = writeln!(
+            out,
+            "| {} | `{sev}` | {} |",
+            format_md_code_span(&f.check, true),
+            md_table_cell(&f.message)
+        );
+    }
+    out
+}
+
+/// Renders an `oa doctor` report as strict RFC 4180 CSV (`section,name,status,available,detail`).
+pub fn render_doctor_csv(rep: &DoctorReport) -> String {
+    let mut out = String::with_capacity(1024);
+    out.push_str("section,name,status,available,detail\n");
+    for c in &rep.checks {
+        let status = if c.available { "ok" } else { "missing" };
+        let _ = writeln!(
+            out,
+            "check,{},{},{},{}",
+            escape_csv_field(&c.name),
+            status,
+            c.available,
+            escape_csv_field(&c.detail)
+        );
+    }
+    for a in &rep.agents {
+        let status = if a.available { "ok" } else { "not_configured" };
+        let _ = writeln!(
+            out,
+            "agent,{},{},{},{}",
+            escape_csv_field(&a.name),
+            status,
+            a.available,
+            escape_csv_field(&a.detail)
+        );
+    }
+    for f in &rep.env_audit.findings {
+        let (status, ok) = match f.severity {
+            AuditSeverity::Ok => ("ok", true),
+            AuditSeverity::Warning => ("warn", false),
+            AuditSeverity::Info => ("info", true),
+        };
+        let _ = writeln!(
+            out,
+            "env,{},{},{},{}",
+            escape_csv_field(&f.check),
+            status,
+            ok,
+            escape_csv_field(&f.message)
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -578,5 +752,25 @@ command = \"/usr/bin/other\"
 
         #[cfg(target_os = "macos")]
         assert!(names.contains("macos:sample"));
+    }
+
+    #[test]
+    fn doctor_format_renders_text_markdown_and_csv() {
+        let rep = run_doctor();
+        assert_eq!(DoctorFormat::parse_str("md"), Ok(DoctorFormat::Markdown));
+        assert_eq!(DoctorFormat::parse_str("CSV"), Ok(DoctorFormat::Csv));
+        assert!(DoctorFormat::parse_str("xml").is_err());
+
+        let text = render_doctor_text(&rep);
+        assert!(text.contains("Tooling & profilers:"));
+        assert!(text.contains("rust:cargo"));
+
+        let md = render_doctor_markdown(&rep);
+        assert!(md.contains("#### Tooling & Profilers"));
+        assert!(md.contains("| `rust:cargo` | `ok` |"));
+
+        let csv = render_doctor_csv(&rep);
+        assert!(csv.starts_with("section,name,status,available,detail\n"));
+        assert!(csv.contains("check,rust:cargo,ok,true,"));
     }
 }
