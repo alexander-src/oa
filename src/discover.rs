@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -5,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::git;
+use crate::session::{escape_csv_field, format_md_code_span};
 
 /// A candidate benchmark or workload command discovered in a repository.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1160,6 +1162,167 @@ pub fn discover_repo(path: Option<&str>) -> Result<DiscoverReport, String> {
     })
 }
 
+/// Output format for `oa discover`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoverFormat {
+    Text,
+    Json,
+    Markdown,
+    Csv,
+}
+
+impl DiscoverFormat {
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "text" | "table" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            "md" | "markdown" => Ok(Self::Markdown),
+            "csv" => Ok(Self::Csv),
+            other => Err(format!(
+                "invalid --format '{other}' for discover: expected text, json, md, markdown, or csv"
+            )),
+        }
+    }
+}
+
+fn md_table_cell(raw: &str) -> String {
+    raw.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
+/// Renders an `oa discover` report in human-readable plain text.
+pub fn render_discover_text(rep: &DiscoverReport) -> String {
+    let mut out = String::with_capacity(512);
+    let _ = writeln!(out, "Discovered repository: {}", rep.repo_root);
+    let _ = writeln!(out, "  Languages   : {}", rep.languages.join(", "));
+    if let Some(ref bs) = rep.build_system {
+        let _ = writeln!(out, "  Build system: {bs}");
+    }
+    if let Some(ref b) = rep.suggested_build_cmd {
+        let _ = writeln!(out, "  Build cmd   : {b}");
+    }
+    if let Some(ref t) = rep.suggested_test_cmd {
+        let _ = writeln!(out, "  Test cmd    : {t}");
+    }
+    if !rep.bench_candidates.is_empty() {
+        out.push_str("  Bench candidates:\n");
+        for c in &rep.bench_candidates {
+            let _ = writeln!(
+                out,
+                "    - [{}] {}  ({} from {})",
+                c.confidence, c.cmd, c.kind, c.source
+            );
+        }
+    }
+    let _ = writeln!(out, "  Init cmd    : {}", rep.recommended_init_cmd);
+    let _ = writeln!(out, "  Auto run    : {}", rep.recommended_run_cmd);
+    for n in &rep.notes {
+        let _ = writeln!(out, "  Note: {n}");
+    }
+    out
+}
+
+/// Renders an `oa discover` report as GitHub-Flavored Markdown.
+pub fn render_discover_markdown(rep: &DiscoverReport) -> String {
+    let mut out = String::with_capacity(1024);
+    out.push_str("### oa discover\n\n");
+    let _ = writeln!(
+        out,
+        "- Repository: {}",
+        format_md_code_span(&rep.repo_root, false)
+    );
+    let langs = if rep.languages.is_empty() {
+        "none".to_string()
+    } else {
+        rep.languages.join(", ")
+    };
+    let _ = writeln!(out, "- Languages: `{}`", md_table_cell(&langs));
+    if let Some(ref bs) = rep.build_system {
+        let _ = writeln!(out, "- Build system: {}", format_md_code_span(bs, false));
+    }
+    if let Some(ref b) = rep.suggested_build_cmd {
+        let _ = writeln!(out, "- Build cmd: {}", format_md_code_span(b, false));
+    }
+    if let Some(ref t) = rep.suggested_test_cmd {
+        let _ = writeln!(out, "- Test cmd: {}", format_md_code_span(t, false));
+    }
+    let _ = writeln!(
+        out,
+        "- Init cmd: {}",
+        format_md_code_span(&rep.recommended_init_cmd, false)
+    );
+    let _ = writeln!(
+        out,
+        "- Auto run: {}",
+        format_md_code_span(&rep.recommended_run_cmd, false)
+    );
+
+    if !rep.bench_candidates.is_empty() {
+        out.push_str("\n#### Benchmark Candidates\n\n| Confidence | Command | Kind | Source |\n| --- | --- | --- | --- |\n");
+        for c in &rep.bench_candidates {
+            let _ = writeln!(
+                out,
+                "| `{}` | {} | `{}` | {} |",
+                md_table_cell(&c.confidence),
+                format_md_code_span(&c.cmd, true),
+                md_table_cell(&c.kind),
+                format_md_code_span(&c.source, true)
+            );
+        }
+    }
+    if !rep.notes.is_empty() {
+        out.push_str("\n#### Notes\n\n");
+        for n in &rep.notes {
+            let _ = writeln!(out, "- {}", md_table_cell(n));
+        }
+    }
+    out
+}
+
+/// Renders an `oa discover` report as strict RFC 4180 CSV (`repo_root,languages,build_system,confidence,kind,source,cmd,suggested_build_cmd,suggested_test_cmd,recommended_init_cmd,recommended_run_cmd`).
+pub fn render_discover_csv(rep: &DiscoverReport) -> String {
+    let mut out = String::with_capacity(512);
+    out.push_str(
+        "repo_root,languages,build_system,confidence,kind,source,cmd,suggested_build_cmd,suggested_test_cmd,recommended_init_cmd,recommended_run_cmd\n",
+    );
+    let langs = rep.languages.join(";");
+    let bs = rep.build_system.as_deref().unwrap_or("");
+    let bcmd = rep.suggested_build_cmd.as_deref().unwrap_or("");
+    let tcmd = rep.suggested_test_cmd.as_deref().unwrap_or("");
+
+    if rep.bench_candidates.is_empty() {
+        let _ = writeln!(
+            out,
+            "{},{},{},,,,,{},{},{},{}",
+            escape_csv_field(&rep.repo_root),
+            escape_csv_field(&langs),
+            escape_csv_field(bs),
+            escape_csv_field(bcmd),
+            escape_csv_field(tcmd),
+            escape_csv_field(&rep.recommended_init_cmd),
+            escape_csv_field(&rep.recommended_run_cmd),
+        );
+    } else {
+        for c in &rep.bench_candidates {
+            let _ = writeln!(
+                out,
+                "{},{},{},{},{},{},{},{},{},{},{}",
+                escape_csv_field(&rep.repo_root),
+                escape_csv_field(&langs),
+                escape_csv_field(bs),
+                escape_csv_field(&c.confidence),
+                escape_csv_field(&c.kind),
+                escape_csv_field(&c.source),
+                escape_csv_field(&c.cmd),
+                escape_csv_field(bcmd),
+                escape_csv_field(tcmd),
+                escape_csv_field(&rep.recommended_init_cmd),
+                escape_csv_field(&rep.recommended_run_cmd),
+            );
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1533,5 +1696,34 @@ bench:: app
             p.extension().and_then(|e| e.to_str()) == Some("py")
         });
         assert!(via_symlink_subdir.is_empty());
+    }
+
+    #[test]
+    fn discover_format_renders_text_markdown_and_csv() {
+        let repo = TempRepoDir::new("render_fmt");
+        repo.write(
+            &["Cargo.toml"],
+            "[package]\nname=\"demo\"\nversion=\"0.1.0\"\n",
+        );
+        repo.write(&["benches", "bench.py"], "print('ok')\n");
+        let rep = discover_repo(Some(&repo.path_str())).expect("discover");
+
+        assert_eq!(
+            DiscoverFormat::parse_str("MD"),
+            Ok(DiscoverFormat::Markdown)
+        );
+        assert_eq!(DiscoverFormat::parse_str("csv"), Ok(DiscoverFormat::Csv));
+        assert!(DiscoverFormat::parse_str("yaml").is_err());
+
+        let text = render_discover_text(&rep);
+        assert!(text.contains("Discovered repository:"));
+
+        let md = render_discover_markdown(&rep);
+        assert!(md.contains("### oa discover"));
+        assert!(md.contains("#### Benchmark Candidates"));
+
+        let csv = render_discover_csv(&rep);
+        assert!(csv.starts_with("repo_root,languages,build_system,"));
+        assert!(csv.contains("rust"));
     }
 }
