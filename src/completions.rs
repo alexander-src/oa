@@ -88,6 +88,7 @@ _oa_completions() {
                     suite) choices="text json md markdown csv html sarif junit" ;;
                     trend) choices="text json md markdown csv html sarif junit" ;;
                     profile-diff) choices="text json md markdown csv html" ;;
+                    discover|doctor) choices="text json md markdown csv" ;;
                     diff) choices="patch json stat" ;;
                 esac
                 ;;
@@ -161,6 +162,7 @@ _oa_completions() {
                 trend) COMPREPLY=( $(compgen -W "text json md markdown csv html sarif junit" -- "${cur}") ) ;;
                 bisect) COMPREPLY=( $(compgen -W "text json md markdown csv html" -- "${cur}") ) ;;
                 profile-diff) COMPREPLY=( $(compgen -W "text json md markdown csv html" -- "${cur}") ) ;;
+                discover|doctor) COMPREPLY=( $(compgen -W "text json md markdown csv" -- "${cur}") ) ;;
                 diff) COMPREPLY=( $(compgen -W "patch json stat" -- "${cur}") ) ;;
             esac
             return 0
@@ -221,7 +223,7 @@ _oa_completions() {
             COMPREPLY=( $(compgen -W "--refs --path --json --help" -- "${cur}") )
             ;;
         discover)
-            COMPREPLY=( $(compgen -W "--path --json --help" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "--path --format --markdown --md --csv -o --out --json --help" -- "${cur}") )
             ;;
         benchgen)
             COMPREPLY=( $(compgen -W "--target-ms --out --force --skip-verify --path --json --help" -- "${cur}") )
@@ -273,7 +275,7 @@ _oa_completions() {
             COMPREPLY=( $(compgen -W "--json --help" -- "${cur}") )
             ;;
         doctor)
-            COMPREPLY=( $(compgen -W "--json --help" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "--format --markdown --md --csv -o --out --json --help" -- "${cur}") )
             ;;
         setup)
             COMPREPLY=( $(compgen -W "--agent --dry-run --json --yes --help" -- "${cur}") )
@@ -424,9 +426,20 @@ _oa() {
                 '--json[Shortcut for --format json]' \
                 '(-h --help)'{-h,--help}'[Show help]'
             ;;
-        status|discover)
+        status)
             _arguments \
                 '--path=[Target repository directory]:directory:_directories' \
+                '--json[Emit raw JSON output]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        discover)
+            _arguments \
+                '--path=[Target repository directory]:directory:_directories' \
+                '--format=[Output format]:format:(text json md markdown csv)' \
+                '--markdown[Shortcut for --format markdown]' \
+                '--md[Shortcut for --format markdown]' \
+                '--csv=[Write RFC 4180 CSV candidate summary to file]:file:_files' \
+                '(-o --out)'{-o,--out}'=[Write output to file]:file:_files' \
                 '--json[Emit raw JSON output]' \
                 '(-h --help)'{-h,--help}'[Show help]'
             ;;
@@ -689,8 +702,18 @@ _oa() {
                 '--json[Emit raw JSON output]' \
                 '(-h --help)'{-h,--help}'[Show help]'
             ;;
-        demo|doctor)
+        demo)
             _arguments \
+                '--json[Emit raw JSON output]' \
+                '(-h --help)'{-h,--help}'[Show help]'
+            ;;
+        doctor)
+            _arguments \
+                '--format=[Output format]:format:(text json md markdown csv)' \
+                '--markdown[Shortcut for --format markdown]' \
+                '--md[Shortcut for --format markdown]' \
+                '--csv=[Write RFC 4180 CSV check/agent/env rows to file]:file:_files' \
+                '(-o --out)'{-o,--out}'=[Write output to file]:file:_files' \
                 '--json[Emit raw JSON output]' \
                 '(-h --help)'{-h,--help}'[Show help]'
             ;;
@@ -840,9 +863,16 @@ complete -c oa -n "__fish_seen_subcommand_from ledger" -l pareto -d "Keep only P
 complete -c oa -n "__fish_seen_subcommand_from ledger" -l limit -r -d "Maximum entries"
 complete -c oa -n "__fish_seen_subcommand_from ledger" -l csv -r -F -d "Write RFC 4180 CSV ledger to file"
 complete -c oa -n "__fish_seen_subcommand_from ledger" -s o -l out -r -F -d "Write output to file"
-complete -c oa -n "__fish_seen_subcommand_from ledger status discover" -l path -r -a "(__fish_complete_directories)" -d "Target repository directory"
-complete -c oa -n "__fish_seen_subcommand_from ledger status discover" -l json -d "Emit raw JSON output"
-complete -c oa -n "__fish_seen_subcommand_from ledger status discover" -s h -l help -d "Show help"
+complete -c oa -n "__fish_seen_subcommand_from ledger status" -l path -r -a "(__fish_complete_directories)" -d "Target repository directory"
+complete -c oa -n "__fish_seen_subcommand_from ledger status" -l json -d "Emit raw JSON output"
+complete -c oa -n "__fish_seen_subcommand_from ledger status" -s h -l help -d "Show help"
+complete -c oa -n "__fish_seen_subcommand_from discover" -l path -r -a "(__fish_complete_directories)" -d "Target repository directory"
+complete -c oa -n "__fish_seen_subcommand_from discover" -l format -x -a "text json md markdown csv" -d "Output format"
+complete -c oa -n "__fish_seen_subcommand_from discover" -l markdown -l md -d "Shortcut for --format markdown"
+complete -c oa -n "__fish_seen_subcommand_from discover" -l csv -r -F -d "Write RFC 4180 CSV summary to file"
+complete -c oa -n "__fish_seen_subcommand_from discover" -s o -l out -r -F -d "Write output to file"
+complete -c oa -n "__fish_seen_subcommand_from discover" -l json -d "Emit raw JSON output"
+complete -c oa -n "__fish_seen_subcommand_from discover" -s h -l help -d "Show help"
 
 # report
 complete -c oa -n "__fish_seen_subcommand_from report" -l format -x -a "md markdown json svg html csv sarif junit" -d "Output format"
@@ -1089,8 +1119,14 @@ complete -c oa -n "__fish_seen_subcommand_from bisect" -l json -d "Emit raw JSON
 complete -c oa -n "__fish_seen_subcommand_from bisect" -s h -l help -d "Show help"
 
 # demo / doctor
-complete -c oa -n "__fish_seen_subcommand_from demo doctor" -l json -d "Emit raw JSON output"
-complete -c oa -n "__fish_seen_subcommand_from demo doctor" -s h -l help -d "Show help"
+complete -c oa -n "__fish_seen_subcommand_from demo" -l json -d "Emit raw JSON output"
+complete -c oa -n "__fish_seen_subcommand_from demo" -s h -l help -d "Show help"
+complete -c oa -n "__fish_seen_subcommand_from doctor" -l format -x -a "text json md markdown csv" -d "Output format"
+complete -c oa -n "__fish_seen_subcommand_from doctor" -l markdown -l md -d "Shortcut for --format markdown"
+complete -c oa -n "__fish_seen_subcommand_from doctor" -l csv -r -F -d "Write RFC 4180 CSV rows to file"
+complete -c oa -n "__fish_seen_subcommand_from doctor" -s o -l out -r -F -d "Write output to file"
+complete -c oa -n "__fish_seen_subcommand_from doctor" -l json -d "Emit raw JSON output"
+complete -c oa -n "__fish_seen_subcommand_from doctor" -s h -l help -d "Show help"
 
 # setup
 complete -c oa -n "__fish_seen_subcommand_from setup" -l agent -x -a "all claude antigravity cursor gemini codex" -d "Target coding agent"
@@ -1154,7 +1190,7 @@ Register-ArgumentCompleter -Native -CommandName oa -ScriptBlock {
 
     $subcommandFlags = @{
         'init'         = @('--bench', '--test', '--build', '--prepare', '--cleanup', '--profile-cmd', '--metric', '--max-rss-regression', '--max-wall-regression', '--output-file', '--lock', '--no-auto-lock', '--ignore-line', '--oracle', '--min-speedup', '--alpha', '--warmup', '--pairs', '--pin-core', '--allow-dirty', '--path', '--json', '--help')
-        'discover'     = @('--path', '--json', '--help')
+        'discover'     = @('--path', '--format', '--markdown', '--md', '--csv', '-o', '--out', '--json', '--help')
         'benchgen'     = @('--target-ms', '--out', '--force', '--skip-verify', '--path', '--json', '--help')
         'run'          = @('--agent', '--agent-cmd', '--bench', '--test', '--build', '--prepare', '--cleanup', '--profile-cmd', '--heap-track', '--metric', '--max-rss-regression', '--max-wall-regression', '--max-iters', '--max-stale', '--pairs', '--warmup', '--min-speedup', '--alpha', '--pin-core', '--timeout', '--allow-dirty', '--dry-run', '--path', '--json', '--help')
         'profile'      = @('--cmd', '--mode', '--heap-track', '--top', '--diff-from', '--svg', '--theme', '--skip-build', '--timeout', '--path', '--json', '--help')
@@ -1175,7 +1211,7 @@ Register-ArgumentCompleter -Native -CommandName oa -ScriptBlock {
         'trend'        = @('--sort', '--metric', '--threshold', '--alpha', '--fail-on-regression', '--format', '--csv', '--html', '--sarif', '--junit', '--theme', '-o', '--out', '--json', '--help')
         'bisect'       = @('--good', '--bad', '--bench', '--build', '--prepare', '--cleanup', '--runs', '--warmup', '--threshold', '--alpha', '--max-rss-regression', '--check-output', '--pin-core', '--timeout', '--copy', '--env', '--format', '--markdown', '--csv', '--html', '--theme', '-o', '--out', '--path', '--json', '--help')
         'demo'         = @('--json', '--help')
-        'doctor'       = @('--json', '--help')
+        'doctor'       = @('--format', '--markdown', '--md', '--csv', '-o', '--out', '--json', '--help')
         'setup'        = @('--agent', '--dry-run', '--json', '--yes', '--help')
         'completions'  = @('bash', 'zsh', 'fish', 'powershell', '--out', '--help')
         'man'          = @('-o', '--out', '--help')
@@ -1228,6 +1264,8 @@ Register-ArgumentCompleter -Native -CommandName oa -ScriptBlock {
                     'suite'         { return @('text', 'json', 'md', 'markdown', 'csv', 'html', 'sarif', 'junit') }
                     'trend'         { return @('text', 'json', 'md', 'markdown', 'csv', 'html', 'sarif', 'junit') }
                     'profile-diff'  { return @('text', 'json', 'md', 'markdown', 'csv', 'html') }
+                    'discover'      { return @('text', 'json', 'md', 'markdown', 'csv') }
+                    'doctor'        { return @('text', 'json', 'md', 'markdown', 'csv') }
                     'diff'          { return @('patch', 'json', 'stat') }
                     default         { return @() }
                 }

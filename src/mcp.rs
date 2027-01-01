@@ -8,8 +8,13 @@ use crate::bisect::{
     bisect_regression, render_bisect_csv, render_bisect_markdown, render_bisect_text, BisectFormat,
     BisectParams,
 };
-use crate::discover::discover_repo;
-use crate::doctor::run_doctor;
+use crate::discover::{
+    discover_repo, render_discover_csv, render_discover_markdown, render_discover_text,
+    DiscoverFormat,
+};
+use crate::doctor::{
+    render_doctor_csv, render_doctor_markdown, render_doctor_text, run_doctor, DoctorFormat,
+};
 use crate::guard::EquivalencePolicy;
 use crate::html::{
     render_bisect_html, render_compare_html, render_profile_diff_html, render_suite_html,
@@ -532,7 +537,8 @@ fn tool_schemas() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Repository path (defaults to current working directory)." }
+                    "path": { "type": "string", "description": "Repository path (defaults to current working directory)." },
+                    "format": { "type": "string", "enum": ["json", "text", "md", "markdown", "csv"], "description": "Output format: json (default), text, md/markdown, or csv." }
                 }
             }
         }),
@@ -555,7 +561,9 @@ fn tool_schemas() -> Value {
             "description": "Inspect local host hardware, profilers (Python, Node, Go, Cargo, perf, pahole, sample), peak RSS support, and coding agent MCP/SKILL.md configs.",
             "inputSchema": {
                 "type": "object",
-                "properties": {}
+                "properties": {
+                    "format": { "type": "string", "enum": ["json", "text", "md", "markdown", "csv"], "description": "Output format: json (default), text, md/markdown, or csv." }
+                }
             }
         }),
         json!({
@@ -1574,8 +1582,19 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
         }
         "oa_discover" => {
             let path = str_arg(args, "path");
+            let fmt = match str_arg(args, "format") {
+                Some(raw) => DiscoverFormat::parse_str(&raw)?,
+                None => DiscoverFormat::Json,
+            };
             let res = discover_repo(path.as_deref())?;
-            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+            match fmt {
+                DiscoverFormat::Json => {
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+                }
+                DiscoverFormat::Text => Ok(render_discover_text(&res)),
+                DiscoverFormat::Markdown => Ok(render_discover_markdown(&res)),
+                DiscoverFormat::Csv => Ok(render_discover_csv(&res)),
+            }
         }
         "oa_benchgen" => {
             let params = BenchGenParams {
@@ -1592,8 +1611,17 @@ fn handle_tool_call(name: &str, args: &Value) -> Result<String, String> {
             serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
         }
         "oa_doctor" => {
+            let fmt = match str_arg(args, "format") {
+                Some(raw) => DoctorFormat::parse_str(&raw)?,
+                None => DoctorFormat::Json,
+            };
             let res = run_doctor();
-            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+            match fmt {
+                DoctorFormat::Json => serde_json::to_string_pretty(&res).map_err(|e| e.to_string()),
+                DoctorFormat::Text => Ok(render_doctor_text(&res)),
+                DoctorFormat::Markdown => Ok(render_doctor_markdown(&res)),
+                DoctorFormat::Csv => Ok(render_doctor_csv(&res)),
+            }
         }
         "oa_clean" => {
             let confirm = match args.get("confirm") {

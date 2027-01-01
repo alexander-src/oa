@@ -4,7 +4,7 @@ pub fn generate_manpage() -> String {
     MANPAGE_TEMPLATE.replace("{{VERSION}}", version)
 }
 
-const MANPAGE_TEMPLATE: &str = r#".TH OA 1 "2026-12-30" "oa {{VERSION}}" "User Commands"
+const MANPAGE_TEMPLATE: &str = r#".TH OA 1 "2027-01-01" "oa {{VERSION}}" "User Commands"
 .SH NAME
 oa \- Optimize Anything: cross-language profiling, equivalence-gated benchmarking, regression bisection, and MCP harness
 .SH SYNOPSIS
@@ -90,7 +90,7 @@ Supports
 and
 .BR \-\-json .
 .TP
-.B discover [\-\-path \fIDIR\fR] [\-\-json]
+.B discover [\-\-path \fIDIR\fR] [\-\-format \fItext|json|md|csv\fR] [\-\-markdown|\-\-md] [\-\-csv \fIFILE\fR] [\-o|\-\-out \fIFILE\fR] [\-\-json]
 Scan a repository to infer programming languages, build systems (Cargo, CMake, Meson, Make, Go, Node, Python), test suites, and benchmark candidates.
 .TP
 .B benchgen [OPTIONS]
@@ -488,7 +488,7 @@ and
 .B demo [\-\-json]
 Run a self-contained demonstration in a temporary git repository showcasing Cheat Guard blocking, Equivalence Gate blocking, and a verified speedup.
 .TP
-.B doctor [\-\-json]
+.B doctor [\-\-format \fItext|json|md|csv\fR] [\-\-markdown|\-\-md] [\-\-csv \fIFILE\fR] [\-o|\-\-out \fIFILE\fR] [\-\-json]
 Inspect local profilers (Python, Node, Go, perf, sample, pahole, C compiler), Peak RSS support, installed coding agent configurations, and host benchmarking stability (CPU scaling governor, turbo/boost state, load average, available memory headroom, and CI/virtualization markers).
 .TP
 .B setup [\-\-agent \fIall|claude|antigravity|cursor|gemini|codex\fR] [\-\-dry\-run] [\-\-json] [\-\-yes]

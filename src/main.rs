@@ -13,9 +13,13 @@ use oa::bisect::{
 };
 use oa::completions::{generate_completions, Shell};
 use oa::demo;
-use oa::discover::discover_repo;
-use oa::doctor;
-use oa::env_audit::AuditSeverity;
+use oa::discover::{
+    discover_repo, render_discover_csv, render_discover_markdown, render_discover_text,
+    DiscoverFormat,
+};
+use oa::doctor::{
+    self, render_doctor_csv, render_doctor_markdown, render_doctor_text, DoctorFormat,
+};
 use oa::guard::{hash_prefix, EquivalencePolicy};
 use oa::html::{
     render_bisect_html, render_compare_html, render_matrix_html, render_profile_diff_html,
@@ -135,7 +139,7 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
             "USAGE:\n  oa clean [--refs] [--path <DIR>] [--json]\n\nRemoves .oa/ shadow worktrees and session files without modifying working tree edits.\nPass --refs to also delete refs/oa/* git references."
         ),
         "discover" => println!(
-            "USAGE:\n  oa discover [--path <DIR>] [--json]\n\nScans a repository to detect languages, build/test commands, and benchmark candidates."
+            "USAGE:\n  oa discover [--path <DIR>] [--format text|json|md|csv] [--markdown|--md] [--csv <FILE>] [-o|--out <FILE>] [--json]\n\nScans a repository to detect languages, build/test commands, and benchmark candidates.\n\nOPTIONS:\n  --path <DIR>                 Repository path (defaults to current working directory)\n  --format <text|json|md|csv>  Output format (default text; md/markdown accepted)\n  --markdown, --md             Shortcut for --format markdown\n  --csv <FILE>                 Also write RFC 4180 CSV candidate summary to FILE\n  -o, --out <FILE>             Write primary output to FILE instead of stdout\n  --json                       Shorthand for --format json"
         ),
         "benchgen" => println!(
             "USAGE:\n  oa benchgen [OPTIONS]\n\nOPTIONS:\n  --target-ms <N>   Target workload duration in ms (default 200)\n  --out <PATH>      Optional relative output path for generated harness\n  --force           Generate a fresh harness even if a benchmark already exists\n  --skip-verify     Skip 3-run SHA-256 determinism verification\n  --path <DIR>      Target repository directory\n  --json            Emit raw JSON output"
@@ -171,7 +175,7 @@ fn print_subcommand_help_if_known(cmd: &str) -> bool {
             "USAGE:\n  oa demo [--json]\n\nRuns a self-contained 4-second demo in a temporary git repository and cleans up on exit."
         ),
         "doctor" => println!(
-            "USAGE:\n  oa doctor [--json]"
+            "USAGE:\n  oa doctor [--format text|json|md|csv] [--markdown|--md] [--csv <FILE>] [-o|--out <FILE>] [--json]\n\nInspects local host hardware, profilers, Peak RSS support, environment stability, and coding agent configs.\n\nOPTIONS:\n  --format <text|json|md|csv>  Output format (default text; md/markdown accepted)\n  --markdown, --md             Shortcut for --format markdown\n  --csv <FILE>                 Also write RFC 4180 CSV check/agent/env rows to FILE\n  -o, --out <FILE>             Write primary output to FILE instead of stdout\n  --json                       Shorthand for --format json"
         ),
         "setup" => println!(
             "USAGE:\n  oa setup [--agent all|claude|antigravity|cursor|gemini|codex] [--dry-run] [--json]"
@@ -3441,7 +3445,9 @@ fn run_cli() -> Result<ExitCode, String> {
         }
         "discover" => {
             let mut path = None;
-            let mut as_json = false;
+            let mut format = DiscoverFormat::Text;
+            let mut csv_file: Option<String> = None;
+            let mut out_file: Option<String> = None;
             let mut i = 0;
             while i < rest.len() {
                 let (flag, inline) = split_flag_arg(&rest[i]);
@@ -3452,46 +3458,42 @@ fn run_cli() -> Result<ExitCode, String> {
                         return Ok(ExitCode::SUCCESS);
                     }
                     "--path" => path = Some(take_val(rest, &mut i, inline, "--path")?),
+                    "--format" => {
+                        let v = take_val(rest, &mut i, inline, "--format")?;
+                        format = DiscoverFormat::parse_str(&v)?;
+                    }
+                    "--markdown" | "--md" => {
+                        reject_bool_value(flag, inline)?;
+                        format = DiscoverFormat::Markdown;
+                    }
+                    "--csv" => csv_file = Some(take_val(rest, &mut i, inline, "--csv")?),
+                    "-o" | "--out" => out_file = Some(take_val(rest, &mut i, inline, flag)?),
                     "--json" => {
                         reject_bool_value(flag, inline)?;
-                        as_json = true;
+                        format = DiscoverFormat::Json;
                     }
                     _ => return Err(format!("unknown option '{}' for discover", rest[i])),
                 }
                 i += 1;
             }
             let rep = discover_repo(path.as_deref())?;
-            if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-                );
-            } else {
-                println!("Discovered repository: {}", rep.repo_root);
-                println!("  Languages   : {}", rep.languages.join(", "));
-                if let Some(ref bs) = rep.build_system {
-                    println!("  Build system: {bs}");
+            if let Some(ref csv_path) = csv_file {
+                write_output_file(csv_path, &render_discover_csv(&rep), "discover CSV")?;
+            }
+            let body = match format {
+                DiscoverFormat::Text => render_discover_text(&rep),
+                DiscoverFormat::Json => {
+                    let mut s = serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?;
+                    s.push('\n');
+                    s
                 }
-                if let Some(ref b) = rep.suggested_build_cmd {
-                    println!("  Build cmd   : {b}");
-                }
-                if let Some(ref t) = rep.suggested_test_cmd {
-                    println!("  Test cmd    : {t}");
-                }
-                if !rep.bench_candidates.is_empty() {
-                    println!("  Bench candidates:");
-                    for c in &rep.bench_candidates {
-                        println!(
-                            "    - [{}] {}  ({} from {})",
-                            c.confidence, c.cmd, c.kind, c.source
-                        );
-                    }
-                }
-                println!("  Init cmd    : {}", rep.recommended_init_cmd);
-                println!("  Auto run    : {}", rep.recommended_run_cmd);
-                for n in &rep.notes {
-                    println!("  Note: {n}");
-                }
+                DiscoverFormat::Markdown => render_discover_markdown(&rep),
+                DiscoverFormat::Csv => render_discover_csv(&rep),
+            };
+            if let Some(ref file) = out_file {
+                write_output_file(file, &body, "discover output")?;
+            } else if csv_file.is_none() || !matches!(format, DiscoverFormat::Text) {
+                print!("{body}");
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -3804,63 +3806,54 @@ fn run_cli() -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "doctor" => {
-            let mut as_json = false;
-            for arg in rest {
-                let (flag, inline) = split_flag_arg(arg);
+            let mut format = DoctorFormat::Text;
+            let mut csv_file: Option<String> = None;
+            let mut out_file: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag_arg(&rest[i]);
                 match flag {
                     "-h" | "--help" => {
                         reject_bool_value(flag, inline)?;
                         print_subcommand_help(cmd);
                         return Ok(ExitCode::SUCCESS);
                     }
+                    "--format" => {
+                        let v = take_val(rest, &mut i, inline, "--format")?;
+                        format = DoctorFormat::parse_str(&v)?;
+                    }
+                    "--markdown" | "--md" => {
+                        reject_bool_value(flag, inline)?;
+                        format = DoctorFormat::Markdown;
+                    }
+                    "--csv" => csv_file = Some(take_val(rest, &mut i, inline, "--csv")?),
+                    "-o" | "--out" => out_file = Some(take_val(rest, &mut i, inline, flag)?),
                     "--json" => {
                         reject_bool_value(flag, inline)?;
-                        as_json = true;
+                        format = DoctorFormat::Json;
                     }
-                    _ => return Err(format!("unknown option '{arg}' for doctor")),
+                    _ => return Err(format!("unknown option '{}' for doctor", rest[i])),
                 }
+                i += 1;
             }
             let rep = doctor::run_doctor();
-            if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-                );
-            } else {
-                println!(
-                    "oa {} doctor ({} {} | {}, {} CPUs)",
-                    rep.version,
-                    rep.host.os,
-                    rep.host.arch,
-                    rep.host.cpu_model,
-                    rep.host.logical_cpus
-                );
-                println!("\nTooling & profilers:");
-                for c in &rep.checks {
-                    let mark = if c.available { "ok" } else { "--" };
-                    println!("  [{mark}] {:<28} {}", c.name, c.detail);
+            if let Some(ref csv_path) = csv_file {
+                write_output_file(csv_path, &render_doctor_csv(&rep), "doctor CSV")?;
+            }
+            let body = match format {
+                DoctorFormat::Text => render_doctor_text(&rep),
+                DoctorFormat::Json => {
+                    let mut s = serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?;
+                    s.push('\n');
+                    s
                 }
-                println!("\nCoding agents:");
-                for a in &rep.agents {
-                    let mark = if a.available { "ok" } else { "--" };
-                    println!("  [{mark}] {:<14} {}", a.name, a.detail);
-                }
-                println!(
-                    "\nEnvironment stability audit ({}):",
-                    if rep.env_audit.stable {
-                        "stable"
-                    } else {
-                        "warnings detected"
-                    }
-                );
-                for f in &rep.env_audit.findings {
-                    let mark = match f.severity {
-                        AuditSeverity::Ok => "ok",
-                        AuditSeverity::Warning => "warn",
-                        AuditSeverity::Info => "info",
-                    };
-                    println!("  [{mark:<4}] {:<18} {}", f.check, f.message);
-                }
+                DoctorFormat::Markdown => render_doctor_markdown(&rep),
+                DoctorFormat::Csv => render_doctor_csv(&rep),
+            };
+            if let Some(ref file) = out_file {
+                write_output_file(file, &body, "doctor output")?;
+            } else if csv_file.is_none() || !matches!(format, DoctorFormat::Text) {
+                print!("{body}");
             }
             Ok(ExitCode::SUCCESS)
         }
